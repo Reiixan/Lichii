@@ -263,6 +263,9 @@ struct ImageDescriptor {
     /// Index in Info::handle_programs when the handle is computed at draw time (read from a
     /// storage buffer), ~0 when it is the constant buffer word.
     u32 handle_program{~0U};
+    /// Format a typeless read declares, and its storage view takes, on hosts without formatless
+    /// storage image reads (see TypelessReadFormat)
+    std::optional<TexturePixelFormat> read_format{};
 
     auto operator<=>(const ImageDescriptor&) const = default;
 };
@@ -349,6 +352,9 @@ struct Info {
     /// Set when a barrier in divergent control flow lost its execution barrier, see
     /// ConditionalBarrierPass.
     bool demoted_conditional_barrier{};
+    /// Set when WarpSharedOrderPass ordered a shared load after stores with no barrier between: the
+    /// program relies on its guest warp running in step.
+    bool orders_warp_shared_memory{};
     /// Set when ConditionalBarrierPass made barriers wait only while the workgroup's branches agree
     bool uses_barrier_vote{};
     bool uses_subgroup_mask{};

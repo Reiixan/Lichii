@@ -94,8 +94,7 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     : device{device_}, memory_allocator{memory_allocator_}, scheduler{scheduler_}, clock{clock_},
       stream_buffer_size{Common::AlignDown(GetStreamBufferSize(device) / stream_divisor,
                                            MAX_ALIGNMENT)},
-      region_size{stream_buffer_size /
-                                                                   StagingBufferPool::NUM_SYNCS} {
+      stream_ring{stream_buffer_size, MAX_ALIGNMENT} {
     VkBufferCreateInfo stream_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
@@ -141,18 +140,16 @@ bool StagingBufferPool::IsFree(u64 tick) const noexcept {
 }
 
 StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
-    if (!deferred && usage == MemoryUsage::Upload && size <= region_size) {
+    if (!deferred && usage == MemoryUsage::Upload && size <= stream_ring.RegionSize()) {
         return GetStreamBuffer(size);
     }
     return GetStagingBuffer(size, usage, deferred);
 }
 
-void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
+void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) noexcept {
     StagingBuffers& cache_level = GetCache(ref.usage)[ref.log2_level];
-    auto node = cache_level.deferred.extract(ref.index);
-    ASSERT(!node.empty());
-    node.mapped().tick = Now();
-    cache_level.entries.push_back(std::move(node.mapped()));
+    const bool retired = cache_level.RetireDeferred(ref.index, Now());
+    ASSERT(retired);
 }
 
 void StagingBufferPool::TickFrame() {
@@ -163,52 +160,32 @@ void StagingBufferPool::TickFrame() {
     ReleaseCache(MemoryUsage::Download);
 }
 
+template <typename F>
+auto StagingBufferPool::WithRegionFree(F&& f) const {
+    if (!clock) {
+        const u64 gpu_tick = scheduler.GetMasterSemaphore().KnownGpuTick();
+        return f([gpu_tick](u64 tick) { return gpu_tick >= tick; });
+    }
+    return f([this](u64 tick) { return IsFree(tick); });
+}
+
 StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
-    if (AreRegionsActive(Region(free_iterator) + 1,
-                         (std::min)(Region(iterator + size) + 1, NUM_SYNCS))) {
+    const std::optional<size_t> offset = WithRegionFree(
+        [&](const auto& is_free) { return stream_ring.Allocate(size, Now(), is_free); });
+    if (!offset) {
         // Avoid waiting for the previous usages to be free
         return GetStagingBuffer(size, MemoryUsage::Upload);
     }
-    const u64 current_tick = Now();
-    std::fill(sync_ticks.begin() + Region(used_iterator), sync_ticks.begin() + Region(iterator),
-              current_tick);
-    used_iterator = iterator;
-    free_iterator = (std::max)(free_iterator, iterator + size);
-
-    if (iterator + size >= stream_buffer_size) {
-        std::fill(sync_ticks.begin() + Region(used_iterator), sync_ticks.begin() + NUM_SYNCS,
-                  current_tick);
-        used_iterator = 0;
-        iterator = 0;
-        free_iterator = size;
-
-        if (AreRegionsActive(0, Region(size) + 1)) {
-            // Avoid waiting for the previous usages to be free
-            return GetStagingBuffer(size, MemoryUsage::Upload);
-        }
-    }
-    const size_t offset = iterator;
-    iterator = Common::AlignUp(iterator + size, MAX_ALIGNMENT);
     return StagingBufferRef{
         .buffer = *stream_buffer,
         .device_address = stream_buffer_address,
-        .offset = static_cast<VkDeviceSize>(offset),
-        .mapped_span = stream_pointer.subspan(offset, size),
+        .offset = static_cast<VkDeviceSize>(*offset),
+        .mapped_span = stream_pointer.subspan(*offset, size),
         .usage{},
         .log2_level{},
         .index{},
     };
 }
-
-bool StagingBufferPool::AreRegionsActive(size_t region_begin, size_t region_end) const {
-    if (!clock) {
-        const u64 gpu_tick = scheduler.GetMasterSemaphore().KnownGpuTick();
-        return std::any_of(sync_ticks.begin() + region_begin, sync_ticks.begin() + region_end,
-                           [gpu_tick](u64 sync_tick) { return gpu_tick < sync_tick; });
-    }
-    return std::any_of(sync_ticks.begin() + region_begin, sync_ticks.begin() + region_end,
-                       [this](u64 sync_tick) { return !IsFree(sync_tick); });
-};
 
 StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage usage,
                                                      bool deferred) {
@@ -290,11 +267,14 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         if (logged++ == 0) {
             LogMemoryTrace(device);
         }
-        // The submitted ticks are done, so the stream buffer after its last range is free unless
-        // the open tick wrapped into it. The ranges before it may hold data for commands not
-        // recorded yet, so it does not wrap.
-        if (usage != MemoryUsage::Upload || deferred || iterator + size >= stream_buffer_size ||
-            AreRegionsActive(Region(iterator), Region(iterator + size) + 1)) {
+        // The stream buffer at its cursor, without wrapping (StreamRing::TakeAtCursor).
+        const std::optional<size_t> offset =
+            usage != MemoryUsage::Upload || deferred
+                ? std::nullopt
+                : WithRegionFree([&](const auto& is_free) {
+                      return stream_ring.TakeAtCursor(size, is_free);
+                  });
+        if (!offset) {
             LOG_CRITICAL(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})", size,
                          static_cast<u32>(usage));
             throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -303,14 +283,11 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
             LOG_ERROR(Render_Vulkan,
                       "No memory for a {} byte upload buffer; using the stream buffer", size);
         }
-        const size_t offset = iterator;
-        free_iterator = (std::max)(free_iterator, offset + size);
-        iterator = Common::AlignUp(offset + size, MAX_ALIGNMENT);
         return StagingBufferRef{
             .buffer = *stream_buffer,
             .device_address = stream_buffer_address,
-            .offset = static_cast<VkDeviceSize>(offset),
-            .mapped_span = stream_pointer.subspan(offset, size),
+            .offset = static_cast<VkDeviceSize>(*offset),
+            .mapped_span = stream_pointer.subspan(*offset, size),
             .usage{},
             .log2_level{},
             .index{},
@@ -380,10 +357,12 @@ void StagingBufferPool::ReleaseMemory() {
 }
 
 void StagingBufferPool::ReleaseIdleBuffers() {
+    const auto is_free = [this](u64 tick) { return IsFree(tick); };
     for (StagingBuffersCache* const cache : {&device_local_cache, &upload_cache, &download_cache}) {
         for (StagingBuffers& staging : *cache) {
-            std::erase_if(staging.entries, [this](const StagingBuffer& entry) {
-                return IsFree(entry.tick);
+            staging.ReapRetired(is_free);
+            std::erase_if(staging.entries, [&is_free](const StagingBuffer& entry) {
+                return is_free(entry.tick);
             });
             staging.delete_index = 0;
             staging.iterate_index = 0;
@@ -398,6 +377,7 @@ void StagingBufferPool::ReleaseCache(MemoryUsage usage) {
 void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     constexpr size_t deletions_per_tick = 16;
     auto& staging = cache[log2];
+    staging.ReapRetired([this](u64 tick) { return IsFree(tick); });
     auto& entries = staging.entries;
     const size_t old_size = entries.size();
 

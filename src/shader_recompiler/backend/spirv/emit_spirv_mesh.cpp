@@ -147,7 +147,8 @@ void TaskEpilogue(EmitContext& ctx) {
         return;
     }
     Barrier(ctx);
-    const Id count{ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, ctx.Const(1U)))};
+    const Id raw_count{ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, ctx.Const(1U)))};
+    const Id count{ctx.OpUMin(ctx.U32[1], raw_count, ctx.Const(65535U))};
     const Id one{ctx.Const(1U)};
     // Marker for OpEmitMeshTasksEXT count, 1, 1, payload (PatchMeshInstructions).
     ctx.OpStore(count, one);
@@ -208,12 +209,11 @@ void ComputeMeshEpilogue(EmitContext& ctx) {
             copy();
         }
     }
-    // Primitive p: its k vertex indices (map bytes 4 + k * p). Past the count: 0 0 0 for a
-    // triangle (degenerate), MESH_EMULATION_UNUSED_VERTEX for a point or a line. Its lines
-    // follow all the indices, at p * primitive_lines + l.
+    // Primitive p: its k vertex indices (map bytes 4 + k * p). Its lines follow all the
+    // indices, at p * primitive_lines + l.
     const u32 corners{mesh.PrimitiveVertices()};
-    const Id unused_vertex{corners == 3 ? ctx.u32_zero_value
-                                        : ctx.Const(MESH_EMULATION_UNUSED_VERTEX)};
+    const Id unused_vertex{ctx.Const(MESH_EMULATION_UNUSED_VERTEX)};
+    const Id max_vertices{ctx.Const(mesh.max_vertices)};
     const Id index_base{ctx.OpIAdd(ctx.U32[1], block, ctx.Const(vertex_words))};
     const u32 primitive_lines{static_cast<u32>(mesh.primitive_lines.size())};
     const Id primitive_line_base{
@@ -221,18 +221,23 @@ void ComputeMeshEpilogue(EmitContext& ctx) {
     for (u32 first = 0; first < mesh.max_primitives; first += threads) {
         const Id primitive{ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))};
         const auto write = [&] {
-            const Id used{ctx.OpULessThan(ctx.U1, primitive, count)};
+            Id used{ctx.OpULessThan(ctx.U1, primitive, count)};
             const Id offset{ctx.OpIMul(ctx.U32[1], primitive, ctx.Const(corners))};
             const Id byte{ctx.OpIAdd(ctx.U32[1], offset, ctx.Const(4U))};
             const Id destination{ctx.OpIAdd(ctx.U32[1], index_base, offset)};
+            std::array<Id, 3> indices;
             for (u32 element = 0; element < corners; ++element) {
                 const Id map_index{
                     Clamped(ctx, ctx.OpIAdd(ctx.U32[1], byte, ctx.Const(element)),
                             ctx.mesh_map_bytes)};
-                const Id value{ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, map_index))};
+                indices[element] = ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, map_index));
+                const Id in_range{ctx.OpULessThan(ctx.U1, indices[element], max_vertices)};
+                used = ctx.OpLogicalAnd(ctx.U1, used, in_range);
+            }
+            for (u32 element = 0; element < corners; ++element) {
                 ctx.OpStore(
                     OutputWord(ctx, ctx.OpIAdd(ctx.U32[1], destination, ctx.Const(element))),
-                    ctx.OpSelect(ctx.U32[1], used, value, unused_vertex));
+                    ctx.OpSelect(ctx.U32[1], used, indices[element], unused_vertex));
             }
             if (primitive_lines == 0) {
                 return;
@@ -320,9 +325,16 @@ void MeshEpilogue(EmitContext& ctx) {
                 ctx.U32[1], ctx.OpIMul(ctx.U32[1], primitive, ctx.Const(primitive_vertices)),
                 ctx.Const(4U))};
             std::array<Id, 3> indices;
+            Id out_of_bounds{ctx.false_value};
             for (u32 element = 0; element < primitive_vertices; ++element) {
                 const Id address{ctx.OpIAdd(ctx.U32[1], byte, ctx.Const(element))};
                 indices[element] = ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, address));
+                const Id invalid{ctx.OpUGreaterThanEqual(ctx.U1, indices[element], max_vertices)};
+                out_of_bounds = ctx.OpLogicalOr(ctx.U1, out_of_bounds, invalid);
+            }
+            for (u32 element = 0; element < primitive_vertices; ++element) {
+                indices[element] =
+                    ctx.OpSelect(ctx.U32[1], out_of_bounds, ctx.u32_zero_value, indices[element]);
             }
             const Id index_type{ctx.U32[primitive_vertices]};
             const Id output_indices{ctx.TypePointer(spv::StorageClass::Output, index_type)};
@@ -332,6 +344,9 @@ void MeshEpilogue(EmitContext& ctx) {
                             : ctx.OpCompositeConstruct(
                                   index_type,
                                   std::span<const Id>(indices.data(), primitive_vertices)));
+            const Id output_bool{ctx.TypePointer(spv::StorageClass::Output, ctx.U1)};
+            ctx.OpStore(ctx.OpAccessChain(output_bool, ctx.mesh_cull_primitive, primitive),
+                        out_of_bounds);
             CopyLines(ctx, primitive, ctx.mesh_primitive_base, primitive_lines,
                       ctx.mesh_primitive_targets);
         });
@@ -394,6 +409,48 @@ void EmitIsbeWriteMapU32(EmitContext& ctx, const IR::Value& address, Id value) {
     ctx.OpStore(ctx.mesh_primitive_count, value);
 }
 
+void EmitContext::DefineMeshTaskLookup() {
+    const Id u32_type{U32[1]};
+    const Id one{Const(1U)};
+    const Id function_u32{TypePointer(spv::StorageClass::Function, u32_type)};
+    mesh_task_lookup =
+        OpFunction(u32_type, spv::FunctionControlMask::Inline, TypeFunction(u32_type, u32_type));
+    const Id global{OpFunctionParameter(u32_type)};
+    AddLabel();
+    const Id task_var{AddLocalVariable(function_u32, spv::StorageClass::Function)};
+    const Id remaining_var{AddLocalVariable(function_u32, spv::StorageClass::Function)};
+    const Id tasks{OpLoad(u32_type, BufferWord(*this, mesh_task_args_buffer,
+                                             Const(MESH_EMULATION_ARGS_TASKS)))};
+    const Id last_task{OpISub(u32_type, OpUMax(u32_type, tasks, one), one)};
+    OpStore(task_var, u32_zero_value);
+    OpStore(remaining_var, tasks);
+
+    const Id header{OpLabel()};
+    const Id body{OpLabel()};
+    const Id merge{OpLabel()};
+    OpBranch(header);
+    AddLabel(header);
+    const Id remaining{OpLoad(u32_type, remaining_var)};
+    const Id more{OpUGreaterThan(U1, remaining, one)};
+    OpLoopMerge(merge, body, spv::LoopControlMask::MaskNone);
+    OpBranchConditional(more, body, merge);
+
+    // Culled tasks share the next task's offset. Keep the last task whose offset is <= global.
+    AddLabel(body);
+    const Id task{OpLoad(u32_type, task_var)};
+    const Id half{OpShiftRightLogical(u32_type, remaining, one)};
+    const Id room{OpISub(u32_type, last_task, task)};
+    const Id middle{OpIAdd(u32_type, task, OpUMin(u32_type, half, room))};
+    const Id first{OpLoad(u32_type, BufferWord(*this, mesh_task_offsets_buffer, middle))};
+    OpStore(task_var, OpSelect(u32_type, OpULessThanEqual(U1, first, global), middle, task));
+    OpStore(remaining_var, OpISub(u32_type, remaining, half));
+    OpBranch(header);
+
+    AddLabel(merge);
+    OpReturnValue(OpLoad(u32_type, task_var));
+    OpFunctionEnd();
+}
+
 void EmitMeshPrologue(EmitContext& ctx) {
     // No branches here: the entry block's label is a phi predecessor for later blocks.
     const bool as_compute{ctx.runtime_info.mesh_as_compute};
@@ -420,25 +477,8 @@ void EmitMeshPrologue(EmitContext& ctx) {
             // Mesh emulation with a task: find this workgroup's task and its index within the
             // task's mesh workgroups, and copy the task's payload into the input region. Words
             // past the payload are clamped to its last one, so every store writes a real word.
-            // The task is the last one whose first mesh workgroup is not past this one: a
-            // branchless binary search of the offsets (tasks with no mesh workgroups share the
-            // next task's offset and lose to it), unrolled for up to 2^17 tasks.
             const Id global{WorkgroupX(ctx)};
-            const Id tasks{ctx.OpLoad(ctx.U32[1], BufferWord(ctx, ctx.mesh_task_args_buffer,
-                                                             ctx.Const(MESH_EMULATION_ARGS_TASKS)))};
-            const Id last_task{ctx.OpISub(ctx.U32[1], ctx.OpUMax(ctx.U32[1], tasks, ctx.Const(1U)),
-                                          ctx.Const(1U))};
-            Id task{ctx.u32_zero_value};
-            Id remaining{tasks};
-            for (u32 step_index = 0; step_index < 17; ++step_index) {
-                const Id half{ctx.OpShiftRightLogical(ctx.U32[1], remaining, ctx.Const(1U))};
-                const Id middle{ctx.OpUMin(ctx.U32[1], ctx.OpIAdd(ctx.U32[1], task, half), last_task)};
-                const Id first{ctx.OpLoad(ctx.U32[1],
-                                          BufferWord(ctx, ctx.mesh_task_offsets_buffer, middle))};
-                task = ctx.OpSelect(ctx.U32[1], ctx.OpULessThanEqual(ctx.U1, first, global), middle,
-                                    task);
-                remaining = ctx.OpISub(ctx.U32[1], remaining, half);
-            }
+            const Id task{ctx.OpFunctionCall(ctx.U32[1], ctx.mesh_task_lookup, global)};
             const Id first_group{
                 ctx.OpLoad(ctx.U32[1], BufferWord(ctx, ctx.mesh_task_offsets_buffer, task))};
             ctx.OpStore(ctx.mesh_group_index, ctx.OpISub(ctx.U32[1], global, first_group));
@@ -572,18 +612,13 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
         module.Decorate(point_size_output, spv::Decoration::BuiltIn, spv::BuiltIn::PointSize);
         interfaces.push_back(point_size_output);
     }
-    // Points and lines past the primitive count are culled with a clip distance: a repeated
-    // index is not degenerate for them, and a position outside the view volume alone still let
-    // RADV draw such points.
-    Id clip_distance{};
-    if (corners != 3) {
-        module.AddCapability(spv::Capability::ClipDistance);
-        const Id clip_array{module.TypeArray(f32_type, constant(1))};
-        clip_distance = module.AddGlobalVariable(
-            module.TypePointer(spv::StorageClass::Output, clip_array), spv::StorageClass::Output);
-        module.Decorate(clip_distance, spv::Decoration::BuiltIn, spv::BuiltIn::ClipDistance);
-        interfaces.push_back(clip_distance);
-    }
+    // A degenerate triangle can still rasterize, e.g. with conservative rasterization.
+    module.AddCapability(spv::Capability::ClipDistance);
+    const Id clip_array{module.TypeArray(f32_type, constant(1))};
+    const Id clip_distance{module.AddGlobalVariable(
+        module.TypePointer(spv::StorageClass::Output, clip_array), spv::StorageClass::Output)};
+    module.Decorate(clip_distance, spv::Decoration::BuiltIn, spv::BuiltIn::ClipDistance);
+    interfaces.push_back(clip_distance);
     std::array<Id, IR::NUM_GENERICS> generics{};
     const auto define_generic = [&](IR::Attribute attribute) {
         const u32 index{IR::GenericAttributeIndex(attribute)};
@@ -664,6 +699,7 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
         u32_type, module.OpIAdd(u32_type, block, constant(mesh.max_vertices * vertex_lines)),
         module.OpIAdd(u32_type, module.OpIMul(u32_type, primitive, constant(corners)), corner))};
     const Id index{load(index_word)};
+    const Id unused{module.OpIEqual(bool_type, index, constant(MESH_EMULATION_UNUSED_VERTEX))};
     const Id vertex{
         module.OpUMin(u32_type, index, constant((std::max)(mesh.max_vertices, 1U) - 1))};
     const Id vertex_base{
@@ -671,7 +707,8 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
 
     module.OpStore(position, default_vec4);
     if (Sirit::ValidId(point_size_output)) {
-        module.OpStore(point_size_output, module.Constant(f32_type, point_size));
+        module.OpStore(point_size_output, module.OpSelect(f32_type, unused, one_f,
+                                                          module.Constant(f32_type, point_size)));
     }
     for (const Id generic : generics) {
         if (Sirit::ValidId(generic)) {
@@ -698,7 +735,7 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                                 constant(IR::GenericAttributeElement(attribute))),
                            value);
         } else if (attribute == IR::Attribute::PointSize && Sirit::ValidId(point_size_output)) {
-            module.OpStore(point_size_output, value);
+            module.OpStore(point_size_output, module.OpSelect(f32_type, unused, one_f, value));
         }
     }
     // The primitive's lines, after all the block's indices: the same on each of its vertices.
@@ -721,7 +758,8 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                                 constant(IR::GenericAttributeElement(attribute))),
                            module.OpBitcast(f32_type, word));
         } else {
-            module.OpStore(primitive_targets[line], word);
+            module.OpStore(primitive_targets[line],
+                           module.OpSelect(u32_type, unused, constant(0), word));
         }
     }
     // OpenGL-style clip space, as the mesh epilogue's ConvertDepth: z = (z + w) / 2.
@@ -730,21 +768,15 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                  module.Constant(f32_type, 0.5f))};
         module.OpStore(module.OpAccessChain(output_f32, position, constant(2)), z);
     }
-    // A point or line past the primitive count: outside the clip volume (x and y beyond w), so
-    // nothing is drawn for it.
-    if (corners != 3) {
-        const Id outside{module.ConstantComposite(
-            vec4_type, std::array<Id, 4>{module.Constant(f32_type, 2.0f),
-                                         module.Constant(f32_type, 2.0f), zero_f, one_f})};
-        const Id unused{module.OpIEqual(bool_type, index, constant(MESH_EMULATION_UNUSED_VERTEX))};
-        const Id unused4{module.OpCompositeConstruct(module.TypeVector(bool_type, 4), unused,
-                                                     unused, unused, unused)};
-        module.OpStore(position, module.OpSelect(vec4_type, unused4, outside,
-                                                 module.OpLoad(vec4_type, position)));
-        module.OpStore(module.OpAccessChain(output_f32, clip_distance, constant(0)),
-                       module.OpSelect(f32_type, unused, module.Constant(f32_type, -1.0f),
-                                       one_f));
-    }
+    const Id outside{module.ConstantComposite(
+        vec4_type, std::array<Id, 4>{module.Constant(f32_type, 2.0f),
+                                     module.Constant(f32_type, 2.0f), zero_f, one_f})};
+    const Id unused4{module.OpCompositeConstruct(module.TypeVector(bool_type, 4), unused, unused,
+                                                 unused, unused)};
+    module.OpStore(
+        position, module.OpSelect(vec4_type, unused4, outside, module.OpLoad(vec4_type, position)));
+    module.OpStore(module.OpAccessChain(output_f32, clip_distance, constant(0)),
+                   module.OpSelect(f32_type, unused, module.Constant(f32_type, -1.0f), one_f));
     module.OpReturn();
     module.OpFunctionEnd();
     module.AddEntryPoint(spv::ExecutionModel::Vertex, main, "main", interfaces);
@@ -843,7 +875,9 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
                                                   module.OpIMul(u32_type, task, payload_words),
                                                   constant(1))))};
         module.OpStore(word(offsets, task), total);
-        module.OpStore(total_var, module.OpIAdd(u32_type, total, requested));
+        const Id sum{module.OpIAdd(u32_type, total, requested)};
+        module.OpStore(total_var, module.OpSelect(u32_type, module.OpULessThan(bool_type, sum, total),
+                                                  constant(~0U), sum));
     }
     module.OpBranch(continue_label);
     module.AddLabel(continue_label);
@@ -854,10 +888,18 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     // The draw's blocks are allocated from the arena every draw of the submission shares. The
     // passes of consecutive draws are ordered by barriers, so a plain read and write allocate.
     // The counter keeps growing past the end, so the host sees how much the submission needed.
+    // It saturates instead of wrapping, which would hand later draws blocks already given out.
     const Id total{module.OpLoad(u32_type, total_var)};
     const Id base{module.OpLoad(u32_type, word(counter, constant(0)))};
+    const Id headroom{module.OpISub(u32_type, constant(~0U), base)};
     module.OpStore(word(counter, constant(0)),
-                   module.OpIAdd(u32_type, base, module.OpIMul(u32_type, total, block_words)));
+                   module.OpSelect(u32_type,
+                                   module.OpUGreaterThan(bool_type, total,
+                                                         module.OpUDiv(u32_type, headroom,
+                                                                       block_words)),
+                                   constant(~0U),
+                                   module.OpIAdd(u32_type, base,
+                                                 module.OpIMul(u32_type, total, block_words))));
     const Id room{module.OpSelect(u32_type, module.OpULessThan(bool_type, base, capacity_words),
                                   module.OpISub(u32_type, capacity_words, base), constant(0))};
     const Id dispatched{module.OpUMin(

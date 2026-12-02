@@ -231,6 +231,9 @@ public:
             instance.WaitRender(site);
         }
     }
+    [[nodiscard]] static bool BackHasPendingRender() {
+        return on_back_thread && instance.RenderPending();
+    }
     /// EDEN_NX2_RENDER_OWNS=1: on the back, every call into GPURender's objects (the scheduler,
     /// the texture cache, the guest descriptor queue, the query cache) is lent to it.
     [[nodiscard]] static bool LendsToRender() {
@@ -343,12 +346,29 @@ public:
         ++soft_releases;
     }
     /// EDEN_NX2_RENDER_PAYLOAD_E (needs EDEN_NX2_RENDER_UNLEND=1): a payload release with no fence
-    /// flag below High accuracy is written by the back at its place in the stream.
+    /// flag below High accuracy is written by the back at its place in the stream when GPURender
+    /// has played every earlier packet, and lent otherwise.
     [[nodiscard]] static bool PayloadsOnBack() {
         return on_back_thread && instance.payload_e;
     }
-    void NotePayloadOnBack(bool lent) {
-        ++(lent ? payloads.lent : payloads.written);
+    enum class PayloadWrite : u8 { OnBack, LentBehind, LentDownload };
+    void NotePayloadOnBack(PayloadWrite where) {
+        switch (where) {
+        case PayloadWrite::OnBack:
+            ++payloads.written;
+            break;
+        case PayloadWrite::LentBehind:
+            ++payloads.behind;
+            break;
+        case PayloadWrite::LentDownload:
+            ++payloads.lent;
+            break;
+        }
+    }
+    /// The back wrote an immediate payload release while GPURender had packets to play (must
+    /// be 0): the game could see it before the work it follows was recorded.
+    void NotePayloadAhead() {
+        ++payloads.ahead;
     }
     /// The back posted a sync while it held payload values to sync to the host (must be 0).
     void NotePayloadSyncsLeft() {
@@ -1456,7 +1476,9 @@ private:
     bool payload_e{};
     struct PayloadCounts {
         u64 written{};
+        u64 behind{};
         u64 lent{};
+        u64 ahead{};
         u64 syncs_left{};
     };
     PayloadCounts payloads;

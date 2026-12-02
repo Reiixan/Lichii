@@ -9,10 +9,11 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
-#include <vector>
 
 #include "common/common_types.h"
+#include "common/intrusive_list.h"
 
 namespace VideoCommon::GpuTrace {
 struct StateAccess;
@@ -84,6 +85,9 @@ public:
 
     void WaitHost(u32 syncpoint_id, u32 expected_value);
 
+    /// As WaitHost, until the value is reached or stop_token is stopped: true if it was reached.
+    bool WaitHost(u32 syncpoint_id, u32 expected_value, const std::stop_token& stop_token);
+
     bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
         return syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
     }
@@ -106,7 +110,7 @@ private:
     void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv, u32 expected_value);
 
     /// Due actions an Increment took out of storage and runs after releasing `guard`.
-    struct DueActions {
+    struct DueActions : Common::IntrusiveListBaseNode<DueActions> {
         std::list<RegisteredAction> pending; ///< Not started yet; a cancel removes them.
         ActionHandle running{};              ///< The one being called now, 0 between calls.
         std::thread::id thread{std::this_thread::get_id()};
@@ -120,8 +124,8 @@ private:
 
     std::mutex guard;
     u64 last_action_id{};
-    GuestMirror guest_mirror;             ///< Guarded by `guard`.
-    std::vector<DueActions*> due_actions; ///< Guarded by `guard`.
+    GuestMirror guest_mirror; ///< Guarded by `guard`.
+    Common::IntrusiveListBaseTraits<DueActions>::ListType due_actions; ///< Guarded by `guard`.
     std::condition_variable wait_guest_cv;
     std::condition_variable wait_host_cv;
     std::condition_variable action_done_cv;

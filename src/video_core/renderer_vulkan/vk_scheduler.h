@@ -88,6 +88,9 @@ public:
     bool DeferFlush();
     /// Submits deferred work (the split's back, from its idle hook).
     void FlushDeferred();
+    /// Whether the last submit is old enough, the GPU has completed it, and work is waiting
+    /// outside a render pass. Called by the recording thread before starting a draw or dispatch.
+    bool IdleGpuAwaitsWork();
     /// Threads other than the split's back: waits until tick is submitted, asking the back to
     /// submit deferred work (logged every 2 s while it waits). False only when the back thread
     /// is not running, so nothing will submit it: the caller then submits it itself.
@@ -189,6 +192,11 @@ public:
         return state.renderpass != VK_NULL_HANDLE;
     }
 
+    bool IsBetweenRenderPasses() const {
+        JoinRecorders();
+        return state.renderpass == VK_NULL_HANDLE && deferred_clear.framebuffer == nullptr;
+    }
+
     /// Changes whenever a render pass begins or ends.
     u64 RenderPassSerial() const {
         JoinRecorders();
@@ -248,7 +256,7 @@ public:
         }
         if (uploads_pending) {
             // Pending uploads precede every other recorded command, including upload-buffer work.
-            FlushUploads();
+            FlushUploads(location);
         }
         ++record_serial;
         if (Common::DkbFrameTrace::GpuSitesEnabled()) {
@@ -281,6 +289,11 @@ public:
     }
     /// Counts a flush skipped because nothing was recorded (GPU profile).
     static void CountSkippedFlush();
+    /// Counts buffer copies recorded into the frame's command buffer, by site (GPU profile).
+    static void CountCopy(u64 copies = 1,
+                          std::source_location location = std::source_location::current());
+    /// Counts an upload that waits in the batch until the next recorded command (GPU profile).
+    static void CountBatchedUpload(std::source_location location);
 
     /// Whether the recording thread submitted `tick` within 20 ms.
     [[nodiscard]] bool WaitForSubmission(u64 tick) const {
@@ -297,6 +310,11 @@ public:
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {
         return master_semaphore->CurrentTick();
+    }
+
+    /// Returns the last tick the GPU is known to have reached.
+    [[nodiscard]] u64 KnownGpuTick() const noexcept {
+        return master_semaphore->KnownGpuTick();
     }
 
     /// Changes whenever recorded command buffer state may have been reset (InvalidateState, the
@@ -388,6 +406,7 @@ public:
 
 private:
     std::chrono::steady_clock::time_point last_flush{};
+    std::chrono::steady_clock::time_point next_idle_gpu_check{};
     bool flush_pending{};
     u64 record_serial{};    ///< Commands recorded
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
@@ -557,7 +576,8 @@ private:
     std::unique_ptr<UploadBatch> upload_batch;
     bool uploads_pending{};
     /// Records pending uploads before another command, worker handoff, or submission tick.
-    void FlushUploads();
+    /// Records the batched uploads. `location` is the command that needs them first.
+    void FlushUploads(std::source_location location = std::source_location::current());
 
     vk::QueryPool trace_query_pool;
     static constexpr u32 TraceMaxSubmissions = 512;

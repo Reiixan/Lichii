@@ -32,6 +32,7 @@ void LowerFp64ToFp32(IR::Program& program);
 void LowerFp16ToFp32(IR::Program& program);
 void LowerInt64ToInt32(IR::Program& program);
 void RescalingPass(IR::Program& program);
+void SharedMemoryBoundsPass(IR::Program& program, u32 shared_memory_size);
 void SsaRewritePass(IR::Program& program);
 void PositionPass(Environment& env, IR::Program& program);
 void BlitConstantsPass(Environment& env, IR::Program& program);
@@ -49,6 +50,7 @@ void LimitSharedStageSampledTextureArrays(std::span<IR::Program* const> programs
 void LayerPass(IR::Program& program, const HostTranslateInfo& host_info);
 void VendorWorkaroundPass(IR::Program& program);
 void VerificationPass(const IR::Program& program);
+void WarpSharedOrderPass(IR::Program& program);
 bool HasBrokenPattern(const IR::Program& program);
 
 // Dual Vertex

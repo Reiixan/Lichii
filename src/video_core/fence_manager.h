@@ -28,6 +28,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
+#include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_interface.h"
@@ -89,16 +90,29 @@ public:
     }
 
     void SignalFence(std::function<void()>&& func) {
+        SignalFenceImpl(std::move(func), false);
+    }
+
+private:
+    /// `forced_wait`: the fence of WaitPendingFences(true), whose caller blocks until `func` runs.
+    /// It is always delayed: with fences that run their operation at once (Immediate, or Default
+    /// below High accuracy) `func` ran inside this call, so the forced wait returned without
+    /// waiting for anything, and the code after it read GPU results the host GPU had not made yet
+    /// (Fire Emblem: Fortune's Weave drew its lit scene black for a frame whenever the GPU ran
+    /// behind). Delayed, `func` runs on the fencing thread once this fence and every fence before
+    /// it have retired. Only the forced waits pay for it (about 20 a second in that title).
+    void SignalFenceImpl(std::function<void()>&& func, bool forced_wait) {
         Nx2Profile::Scope profile_scope{Nx2Profile::Zone::Fence};
         // A fence that writes a fence-flagged query report is never skipped as empty: a skipped
         // fence runs its operation at once, before the host GPU has run the work the report
         // follows, and Ocarina of Time then reads a wrong report (white flashes on leaves and walls
         // at low GPU accuracy).
-        const bool delay_fence = VideoCore::g_signaling_query_report_fence ||
-                                 (Settings::IsGPUFenceBehaviorDefault()
-                                      ? Settings::IsGPULevelHigh()
-                                      : Settings::IsGPUFenceBehaviorBalanced() ||
-                                            Settings::IsGPUFenceBehaviorAccurate());
+        const bool delay_by_setting = VideoCore::g_signaling_query_report_fence ||
+                                      (Settings::IsGPUFenceBehaviorDefault()
+                                           ? Settings::IsGPULevelHigh()
+                                           : Settings::IsGPUFenceBehaviorBalanced() ||
+                                                 Settings::IsGPUFenceBehaviorAccurate());
+        const bool delay_fence = delay_by_setting || forced_wait;
         if constexpr (!can_async_check) {
             TryReleasePendingFences<false>();
         }
@@ -153,12 +167,14 @@ public:
                 cv.notify_all();
             }
         }
-        if (delay_fence) {
+        // A forced wait's caller submits the deferred work itself right after this returns.
+        if (delay_by_setting) {
             SubmitDeferredWork();
         }
         rasterizer.InvalidateGPUCache();
     }
 
+public:
     void SignalSyncPoint(u32 value) {
         // The id comes from a command list (the 3D engine's sync method, the puller's fence
         // action). Past the syncpoint table, the increment would walk memory after it as an
@@ -170,6 +186,13 @@ public:
         syncpoint_manager.IncrementGuest(value);
         std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
         SignalFence(std::move(func));
+    }
+
+    /// Tests only: runs on the fencing thread, with guard held, each time it found no fences and
+    /// is about to sleep.
+    void SetFenceThreadSleepHookForTest(std::function<void()> hook) {
+        std::scoped_lock lock{guard};
+        fence_thread_sleep_hook = std::move(hook);
     }
 
     void WaitPendingFences([[maybe_unused]] bool force) {
@@ -187,7 +210,7 @@ public:
                 wait_finished.store(true, std::memory_order_relaxed);
                 wait_cv.notify_all();
             });
-            SignalFence(std::move(func));
+            SignalFenceImpl(std::move(func), true);
             // The fence's commands can be held back by a deferred flush that only this thread
             // submits. The fencing thread waits for that submission before releasing the fence,
             // so waiting here without submitting deadlocks (Ocarina of Time entering gameplay).
@@ -212,7 +235,31 @@ protected:
 
     virtual ~FenceManager() {
         if constexpr (can_async_check) {
-            fence_thread.request_stop();
+            if (fence_thread.joinable()) {
+                // Too late to be safe: the derived destructor has run, and IsFenceSignaled and
+                // WaitFence are pure again.
+                LOG_ERROR(HW_GPU, "The fencing thread outlived the derived fence manager's "
+                                  "destructor, which must call StopFenceThread first");
+            }
+        }
+        StopFenceThread();
+    }
+
+    /// Stops and joins the fencing thread; later calls do nothing. A derived class must call it
+    /// first in its destructor: the thread calls IsFenceSignaled and WaitFence while it releases
+    /// fences, and once the derived destructor has run they are this class's pure functions.
+    void StopFenceThread() {
+        if constexpr (can_async_check) {
+            if (!fence_thread.joinable()) {
+                return;
+            }
+            {
+                // Under guard, as the fencing thread reads it before it sleeps: requested between
+                // that read and the sleep, the stop and its notify were lost, and the join never
+                // returned (closing a game, and once in a while the split_fence_wait test).
+                std::scoped_lock lock{guard};
+                fence_thread.request_stop();
+            }
             cv.notify_all();
             fence_thread.join();
         }
@@ -301,10 +348,20 @@ private:
         while (!stop_token.stop_requested()) {
             {
                 std::unique_lock lock(guard);
-                cv.wait(lock, [&] {
+                const auto can_release = [&] {
                     fence_thread_waiting = !stop_token.stop_requested() && fences.empty();
+                    if (fence_thread_waiting && fence_thread_sleep_hook) {
+                        fence_thread_sleep_hook();
+                    }
                     return !fence_thread_waiting;
-                });
+                };
+                if (fence_thread_sleep_hook) {
+                    if (!cv.wait_for(lock, std::chrono::seconds{10}, can_release)) {
+                        continue;
+                    }
+                } else {
+                    cv.wait(lock, can_release);
+                }
                 fence_thread_waiting = false;
                 if (stop_token.stop_requested()) [[unlikely]] {
                     return;
@@ -330,6 +387,7 @@ private:
                 texture_pops += (released.flushes & TextureFlushes) != 0 ? 1 : 0;
                 buffer_pops += (released.flushes & BufferFlushes) != 0 ? 1 : 0;
             }
+            VideoCore::AsyncReadback::t_finished_reads_only = true;
             if (texture_pops != 0) {
                 std::scoped_lock lock{texture_cache.mutex};
                 for (size_t i = 0; i < texture_pops; ++i) {
@@ -342,6 +400,7 @@ private:
                     buffer_cache.PopAsyncFlushes();
                 }
             }
+            VideoCore::AsyncReadback::t_finished_reads_only = false;
             // Queries and operations keep their per-fence order.
             for (Released& released : batch) {
                 query_cache.PopAsyncFlushes();
@@ -520,6 +579,7 @@ private:
     std::mutex uncommitted_guard; ///< Guards uncommitted_operations
     std::condition_variable cv;
     bool fence_thread_waiting{}; ///< The fencing thread waits on cv for fences (guarded by guard)
+    std::function<void()> fence_thread_sleep_hook; ///< Tests only (guarded by guard)
 
     std::jthread fence_thread;
 
