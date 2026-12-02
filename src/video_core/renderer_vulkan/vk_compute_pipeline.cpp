@@ -213,12 +213,13 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                                  VideoCore::ShaderNotify* shader_notify, const Shader::Info& info_,
                                  vk::ShaderModule spv_module_, u64 shader_hash_,
                                  std::vector<u8> kept_spirv_,
-                                 std::function<vk::ShaderModule(std::vector<u8>&)> emit)
+                                 std::function<vk::ShaderModule(std::vector<u8>&, bool&)> emit)
     : device{device_},
       pipeline_cache(pipeline_cache_), binaries{binaries_}, binary_key{binary_key_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, info{info_},
-      shader_hash{shader_hash_}, spv_module(std::move(spv_module_)),
+      uses_cooperative_matrix{info_.uses_cooperative_matrix}, shader_hash{shader_hash_},
+      spv_module(std::move(spv_module_)),
       kept_spirv(std::move(kept_spirv_)) {
     if (shader_notify) {
         shader_notify->MarkShaderBuilding();
@@ -293,12 +294,14 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         // compile SIMD32, which can spill a register-heavy kernel for minutes (Mario Kart World).
         // A shader whose divergent barrier lost its execution barrier relies on a whole warp
         // running in step: at a smaller subgroup size it reads stale shared memory, which shows as
-        // banding over the image in Mario Kart World on Intel's Windows driver.
+        // banding over the image in Mario Kart World on Intel's Windows driver. So does one that
+        // reads shared words other threads of its warp stored with no barrier between.
         const bool uses_warp_ops = info.demoted_conditional_barrier ||
-                                   info.uses_subgroup_vote || info.uses_subgroup_invocation_id ||
+                                   info.orders_warp_shared_memory || info.uses_subgroup_vote ||
+                                   info.uses_subgroup_invocation_id ||
                                    info.uses_subgroup_shuffles || info.uses_subgroup_mask ||
                                    info.uses_quad_shuffles || info.uses_fswzadd ||
-                                   info.uses_cooperative_matrix;
+                                   uses_cooperative_matrix;
         VkPipelineCreateFlags flags{};
         if (device.IsKhrPipelineExecutablePropertiesEnabled() && Settings::values.renderer_debug.GetValue()) {
             flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
@@ -319,10 +322,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                                  device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT)
                              ? &subgroup_size_ci
                              : nullptr,
-                .flags = info.uses_cooperative_matrix
-                             ? VkPipelineShaderStageCreateFlags{
-                                   VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT}
-                             : VkPipelineShaderStageCreateFlags{},
+                .flags = ComputeStageCreateFlags(uses_cooperative_matrix),
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                 .module = *spv_module,
                 .pName = "main",
@@ -404,7 +404,10 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                     }
                 };
                 try {
-                    spv_module = emit(kept_spirv);
+                    // The emission's cooperative matrices (which need full subgroups) go to the
+                    // build's own flag, not to info: the render thread copies info meanwhile
+                    // (FinishConfigure's shadow path) before it waits for this build.
+                    spv_module = emit(kept_spirv, uses_cooperative_matrix);
                 } catch (const std::exception& exception) {
                     fail(exception.what());
                     return {};
@@ -678,7 +681,8 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             for (u32 i = 0; i < desc.count; ++i, ++image_index) {
                 if (image_index != *shadow_index) {
                     static_cast<void>(texture_cache.GetImageView(views[image_index].id)
-                        .StorageView(desc.type, desc.format, desc.is_byte_addressed));
+                        .StorageView(desc.type, desc.format, desc.is_byte_addressed,
+                                     desc.read_format));
                 }
             }
         }
@@ -738,6 +742,9 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         return ConfigureResult::Failed;
     }
 
+    // The dispatch records its bindings now, so the views it binds are stamped for this tick; a
+    // batch a later call abandons releases them when the queue is next acquired.
+    guest_descriptor_queue.RestampTexelViews(buffer_cache.runtime.Arena().Now());
     return FinishConfigure(scheduler, texture_cache, std::span(views.data(), views.size()),
                            std::span(samplers.data(), samplers.size()), shadow, shadow_index,
                            deferred_bind);
@@ -905,7 +912,8 @@ ComputePipeline::ConfigureResult ComputePipeline::FinishConfigure(
                 const size_t view_index{static_cast<size_t>(views_it - views.data())};
                 auto& view{texture_cache.GetImageView((views_it++)->id)};
                 const VkImageView storage{view_index == *shadow_index ? shadow->view :
-                    view.StorageView(desc.type, desc.format, desc.is_byte_addressed)};
+                    view.StorageView(desc.type, desc.format, desc.is_byte_addressed,
+                                     desc.read_format)};
                 guest_descriptor_queue.AddImage(storage);
                 is_rescaled |= texture_cache.IsRescaling(view);
             }

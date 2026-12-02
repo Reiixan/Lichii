@@ -138,6 +138,7 @@ void BufferArena::Fill(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
 
 void BufferArena::IndexTable(VkBuffer src, VkDeviceSize src_offset, VkBuffer dst,
                              VkDeviceSize size) {
+    Scheduler::CountCopy();
     Submit(Op::IndexTable, IndexTableBody{src, dst, src_offset, size});
 }
 

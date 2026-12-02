@@ -146,6 +146,8 @@ add_library(core STATIC
     file_sys/registered_cache.h
     file_sys/nup_container.cpp
     file_sys/nup_container.h
+    file_sys/nup_convert.cpp
+    file_sys/nup_convert.h
     file_sys/nup_writer.cpp
     file_sys/nup_writer.h
     file_sys/romfs.cpp
@@ -1081,6 +1083,7 @@ add_library(core STATIC
     hle/service/nx2_streamplay.h
     hle/service/nx2_stub_interface.h
     hle/service/nx2_gsv.h
+    hle/service/nx2_hdr_notifications.h
     hle/service/nx2_fence_action.h
     hle/service/nx2_frame_interval.h
     hle/service/nx2_movie_clock.h

@@ -20,6 +20,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/typeless_read_format.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -80,8 +81,95 @@ spv::ImageFormat GetImageFormat(ImageFormat format) {
     throw InvalidArgument("Invalid image format {}", format);
 }
 
+spv::ImageFormat GetReadFormat(TexturePixelFormat format) {
+    switch (format) {
+    case TexturePixelFormat::A8B8G8R8_UNORM:
+        return spv::ImageFormat::Rgba8;
+    case TexturePixelFormat::A8B8G8R8_SNORM:
+        return spv::ImageFormat::Rgba8Snorm;
+    case TexturePixelFormat::A8B8G8R8_UINT:
+        return spv::ImageFormat::Rgba8ui;
+    case TexturePixelFormat::A8B8G8R8_SINT:
+        return spv::ImageFormat::Rgba8i;
+    case TexturePixelFormat::A2B10G10R10_UNORM:
+        return spv::ImageFormat::Rgb10A2;
+    case TexturePixelFormat::A2B10G10R10_UINT:
+        return spv::ImageFormat::Rgb10a2ui;
+    case TexturePixelFormat::B10G11R11_FLOAT:
+        return spv::ImageFormat::R11fG11fB10f;
+    case TexturePixelFormat::R16G16B16A16_FLOAT:
+        return spv::ImageFormat::Rgba16f;
+    case TexturePixelFormat::R16G16B16A16_UNORM:
+        return spv::ImageFormat::Rgba16;
+    case TexturePixelFormat::R16G16B16A16_SNORM:
+        return spv::ImageFormat::Rgba16Snorm;
+    case TexturePixelFormat::R16G16B16A16_UINT:
+        return spv::ImageFormat::Rgba16ui;
+    case TexturePixelFormat::R16G16B16A16_SINT:
+        return spv::ImageFormat::Rgba16i;
+    case TexturePixelFormat::R32G32B32A32_FLOAT:
+        return spv::ImageFormat::Rgba32f;
+    case TexturePixelFormat::R32G32B32A32_UINT:
+        return spv::ImageFormat::Rgba32ui;
+    case TexturePixelFormat::R32G32B32A32_SINT:
+        return spv::ImageFormat::Rgba32i;
+    case TexturePixelFormat::R32G32_FLOAT:
+        return spv::ImageFormat::Rg32f;
+    case TexturePixelFormat::R32G32_UINT:
+        return spv::ImageFormat::Rg32ui;
+    case TexturePixelFormat::R32G32_SINT:
+        return spv::ImageFormat::Rg32i;
+    case TexturePixelFormat::R16G16_FLOAT:
+        return spv::ImageFormat::Rg16f;
+    case TexturePixelFormat::R16G16_UNORM:
+        return spv::ImageFormat::Rg16;
+    case TexturePixelFormat::R16G16_SNORM:
+        return spv::ImageFormat::Rg16Snorm;
+    case TexturePixelFormat::R16G16_UINT:
+        return spv::ImageFormat::Rg16ui;
+    case TexturePixelFormat::R16G16_SINT:
+        return spv::ImageFormat::Rg16i;
+    case TexturePixelFormat::R8G8_UNORM:
+        return spv::ImageFormat::Rg8;
+    case TexturePixelFormat::R8G8_SNORM:
+        return spv::ImageFormat::Rg8Snorm;
+    case TexturePixelFormat::R8G8_UINT:
+        return spv::ImageFormat::Rg8ui;
+    case TexturePixelFormat::R8G8_SINT:
+        return spv::ImageFormat::Rg8i;
+    case TexturePixelFormat::R32_FLOAT:
+        return spv::ImageFormat::R32f;
+    case TexturePixelFormat::R32_UINT:
+        return spv::ImageFormat::R32ui;
+    case TexturePixelFormat::R32_SINT:
+        return spv::ImageFormat::R32i;
+    case TexturePixelFormat::R16_FLOAT:
+        return spv::ImageFormat::R16f;
+    case TexturePixelFormat::R16_UNORM:
+        return spv::ImageFormat::R16;
+    case TexturePixelFormat::R16_SNORM:
+        return spv::ImageFormat::R16Snorm;
+    case TexturePixelFormat::R16_UINT:
+        return spv::ImageFormat::R16ui;
+    case TexturePixelFormat::R16_SINT:
+        return spv::ImageFormat::R16i;
+    case TexturePixelFormat::R8_UNORM:
+        return spv::ImageFormat::R8;
+    case TexturePixelFormat::R8_SNORM:
+        return spv::ImageFormat::R8Snorm;
+    case TexturePixelFormat::R8_UINT:
+        return spv::ImageFormat::R8ui;
+    case TexturePixelFormat::R8_SINT:
+        return spv::ImageFormat::R8i;
+    default:
+        break;
+    }
+    throw InvalidArgument("Invalid typeless read format {}", format);
+}
+
 Id ImageType(EmitContext& ctx, const ImageDescriptor& desc, Id sampled_type) {
-    const spv::ImageFormat format{GetImageFormat(desc.format)};
+    const spv::ImageFormat format{desc.read_format ? GetReadFormat(*desc.read_format)
+                                                   : GetImageFormat(desc.format)};
     switch (desc.type) {
     case TextureType::Color1D:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, false, false, 2, format);
@@ -1228,13 +1316,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     // search is one function that is not inlined, and the accesses stay inlined. Task and mesh
     // programs search inline: as calls, the first of two consecutive loads in Ocarina's tree task
     // program returned 0 on NVIDIA, so every tree cell drew its 256-record cap (upstream #907).
+    // Pascal and older search inline in every stage (has_broken_global_memory_search_call).
     Id search_function{};
     bool selects_all_buffers{};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, const StorageTypeDefinition& type_def,
-                               u32 shift, Id result_type, Id fallback, Routing routing,
-                               auto&& callback) -> Id {
+                               u32 shift, Id result_type, Id fallback,
+                               [[maybe_unused]] Routing routing, auto&& callback) -> Id {
         const Id header_label{AddLabel()};
-        const bool select{routing != Routing::PerBuffer && selects_all_buffers};
+        const bool select{selects_all_buffers};
         Route found_route;
         if (select && ValidId(search_function)) {
             for (const u32 index : buffers) {
@@ -1256,37 +1345,41 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             if (candidates.empty()) {
                 return fallback;
             }
-            AddCapability(spv::Capability::VariablePointersStorageBuffer);
-            Id ssbo_id{ssbos[candidates[0]].*ssbo_member};
-            for (size_t i = 0; i < candidates.size(); ++i) {
-                const Id routed{OpIEqual(U1, route, Const(candidates[i]))};
-                ssbo_id = OpSelect(type_def.array, routed, ssbos[candidates[i]].*ssbo_member,
-                                   ssbo_id);
-            }
-            Decorate(ssbo_id, spv::Decoration::NonUniform);
-            non_uniform_ids.insert(ssbo_id.value);
-            const Id found{OpINotEqual(U1, route, Const(~0U))};
-            // The offset is the same for every candidate: route_base is the routed buffer's base.
+            // Dispatch through a single OpSwitch instead of OpSelect on variable storage buffer
+            // pointers. Declaring VariablePointersStorageBuffer hangs NVIDIA's driver on large
+            // compute shaders, even without variable pointer instructions.
             const Id offset{OpUConvert(U32[1], OpISub(U64, addr, route_base))};
-            const Id ssbo_index{
-                OpSelect(U32[1], found, OpShiftRightLogical(U32[1], offset, Const(shift)), zero)};
-            if (routing == Routing::Load) {
-                // An address no buffer holds reads element 0 of the first one and returns fallback.
+            const Id ssbo_index{OpShiftRightLogical(U32[1], offset, Const(shift))};
+            const Id merge_label{OpLabel()};
+            std::vector<Sirit::Literal> literals;
+            std::vector<Id> labels;
+            literals.reserve(candidates.size());
+            labels.reserve(candidates.size());
+            for (const u32 candidate : candidates) {
+                literals.push_back(Sirit::Literal{candidate});
+                labels.push_back(OpLabel());
+            }
+            OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+            OpSwitch(route, merge_label, literals, labels);
+            std::vector<Id> phi_operands;
+            if (has_value) {
+                phi_operands.reserve((candidates.size() + 1) * 2);
+                phi_operands.push_back(fallback);
+                phi_operands.push_back(header_label);
+            }
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                AddLabel(labels[i]);
+                const Id ssbo_id{ssbos[candidates[i]].*ssbo_member};
                 const Id result{
                     callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
-                return OpSelect(result_type, found, result, fallback);
+                OpBranch(merge_label);
+                if (has_value) {
+                    phi_operands.push_back(result);
+                    phi_operands.push_back(labels[i]);
+                }
             }
-            const Id then_label{OpLabel()};
-            const Id merge_label{OpLabel()};
-            OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-            OpBranchConditional(found, then_label, merge_label);
-            AddLabel(then_label);
-            const Id result{
-                callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
-            OpBranch(merge_label);
             AddLabel(merge_label);
-            return has_value ? OpPhi(result_type, result, then_label, fallback, header_label)
-                             : Id{};
+            return has_value ? OpPhi(result_type, std::span<const Id>(phi_operands)) : Id{};
         }
         Id value{fallback};
         Id predecessor{header_label};
@@ -1543,7 +1636,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const bool all{route == 0};
         const bool words{!profile.support_descriptor_aliasing &&
                          (use.accesses[1] || use.accesses[2])};
-        if (selects_all_buffers && stage != Stage::Task && stage != Stage::Mesh) {
+        if (selects_all_buffers && !profile.has_broken_global_memory_search_call &&
+            stage != Stage::Task && stage != Stage::Mesh) {
             search_function = OpFunction(U32[3], spv::FunctionControlMask::DontInline,
                                          TypeFunction(U32[3], U64));
             const Id addr{OpFunctionParameter(U64)};
@@ -1973,6 +2067,9 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
     for (const ImageDescriptor& desc : info.image_descriptors) {
         const Id sampled_type{desc.is_integer ? U32[1] : F32[1]};
         const Id image_type{ImageType(*this, desc, sampled_type)};
+        if (desc.read_format && IsExtendedStorageFormat(*desc.read_format)) {
+            AddCapability(spv::Capability::StorageImageExtendedFormats);
+        }
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
         const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
@@ -1987,6 +2084,7 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
             .pointer_type = pointer_type,
             .count = desc.count,
             .is_integer = desc.is_integer,
+            .has_read_format = desc.read_format.has_value(),
         });
         if (profile.supported_spirv >= 0x00010400) {
             interfaces.push_back(id);
@@ -2287,6 +2385,10 @@ void EmitContext::DefineMesh(const IR::Program& program) {
         : primitive_vertices == 2 ? spv::BuiltIn::PrimitiveLineIndicesEXT
                                   : spv::BuiltIn::PrimitiveTriangleIndicesEXT,
         spv::StorageClass::Output);
+    mesh_cull_primitive =
+        DefineVariable(*this, TypeArray(U1, primitive_count), spv::BuiltIn::CullPrimitiveEXT,
+                       spv::StorageClass::Output);
+    Decorate(mesh_cull_primitive, spv::Decoration::PerPrimitiveEXT);
     std::array<Id, IR::NUM_GENERICS> generics[2]{};
     Id& point_size{mesh_point_size};
     Id primitive_layer{}, primitive_viewport{}, primitive_id_output{};
@@ -2408,6 +2510,7 @@ void EmitContext::DefineMeshEmulationOutput() {
         if (profile.supported_spirv >= 0x00010400) {
             interfaces.push_back(mesh_group_index);
         }
+        DefineMeshTaskLookup();
     }
 }
 

@@ -470,6 +470,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
 template <typename Traits>
 void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 payload,
                                             bool has_timestamp, bool mirrored) {
+    if (auto& split = VideoCommon::GpuSplit::Get(); split.Guarding()) {
+        split.NotePayloadAhead();
+    }
     FinishReads(cpu_addr, has_timestamp ? 16 : 4);
     u8* const pointer = impl->device_memory.template GetPointer<u8>(cpu_addr);
     auto& shadow = Tegra::Nx2MirrorShadow::Get();

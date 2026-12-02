@@ -16,6 +16,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/kernel/svc.h"
 
@@ -160,6 +161,9 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Handle system calls.
         if (supervisor_call) {
+            if (Nx2ThreadStats::TakeStackDump()) {
+                Nx2ThreadStats::DumpStacks(kernel, process);
+            }
             // Perform call.
             Svc::Call(system, interface->GetSvcNumber());
             return;

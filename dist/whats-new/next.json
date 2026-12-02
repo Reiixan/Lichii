@@ -1,45 +1,75 @@
 {
-  "summary": "Browse mods in Lichii, get back the FPS lost in build 366, and try new frame generation options.",
+  "summary": "All the changes since build 410: a new design, Switch 2 online play through Nextendo, more mods, and game fixes.",
   "changes": [
     {
       "icon": "apps",
-      "title": "Mod Store",
-      "body": "Open Tools → Mod Store or Add-Ons → Browse Mods. Find GameBanana mods and over 11,000 Switch 1 listings for 60 FPS and ultrawide patches and cheats. Lichii checks patch build IDs against your game."
+      "title": "The new design",
+      "body": "Browse a searchable grid, list, or carousel with larger artwork that scales to the window and display. The library toolbar remembers your artwork size. Windows Snap and snap layouts work again. Search global and per-game settings, press Ctrl+G for the in-game menu, or press Alt for the classic menu bar."
     },
     {
-      "icon": "cpu",
-      "title": "FPS recovery after build 366",
-      "body": "Build 366's third GPU thread cut FPS by about 70% in one Ocarina of Time test. It's back off by default. To try the reworked version, go to Graphics → Advanced → Render thread (experimental)."
-    },
-    {
-      "icon": "sparkles",
-      "title": "FlyHigh on Windows",
-      "body": "FlyHigh is an optional neural frame generator for Vulkan games in SDR on x86-64 Windows. Choose it in the frame generation menu and accept the model license to download it."
-    },
-    {
-      "icon": "clock",
-      "title": "Better Lichii Optical Flow",
-      "body": "Optical Flow tracks faster camera pans and small sprite movements more accurately. Generated frames show less ghosting around moving outlines."
-    },
-    {
-      "icon": "gamepad",
-      "title": "Wonder, Pokopia, and Ori",
-      "body": "Mario Wonder's Switch 2 Edition gets a built-in 60 FPS patch. Pokopia 2.0.1 boots again, and Ori and the Will of the Wisps can replace Spirit Trial ghosts without freezing on Windows."
-    },
-    {
-      "icon": "bug",
-      "title": "Game graphics fixes",
-      "body": "Fixes broken battle sprites in Final Fantasy Resonance on AMD, missing gloom in Hyrule Warriors: Age of Imprisonment, and black or flickering trims in Ocarina of Time."
-    },
-    {
-      "icon": "layers",
-      "title": "Less texture spill on low-VRAM GPUs",
-      "body": "Lichii decodes large ASTC texture arrays in smaller batches so their temporary images don't spill into system RAM."
+      "icon": "globe",
+      "title": "Switch 2 online play through Nextendo",
+      "body": "Mario Kart World 1.8.0 now connects instead of hanging. The Legend of Zelda: Ocarina of Time 1.1.1 requires NextRupees permission. Reconnect your Nextendo account if Lichii asks. Nextendo is a community service, separate from Nintendo's online services."
     },
     {
       "icon": "download",
-      "title": "Better shader precompilation",
-      "body": "Turning on Precompile All Shaders sets shader precache to Always for that game. Lichii reuses pipelines built earlier in the same session and shows how many shader builds remain."
+      "title": "More Switch 2 mods in the Mod Store",
+      "body": "The GameBanana importer can recover missing Ocarina of Time and Pokémon Pokopia listings and recognizes mods marked for Kirby and the Forgotten Land's Switch 2 Edition. The live catalogue updates separately."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Splatoon 2, Splatoon 3, and Splatoon Raiders",
+      "body": "Splatoon 2 and 3 run at 1x so scaling no longer inflates turf points or charges specials too fast. Saved resolution settings stay unchanged. Splatoon Raiders avoids a hang in automatic mode and reuses depth images on RADV."
+    },
+    {
+      "icon": "bug",
+      "title": "Mario Kart World on macOS",
+      "body": "Fix a Metal crash when blending into integer targets. Large textures share one memory allowance and keep lower-detail levels when they cannot fit, addressing the nearly black terrain seen on Apple Silicon."
+    },
+    {
+      "icon": "layers",
+      "title": "Ocarina of Time and Fast Fusion upscaling",
+      "body": "Ocarina of Time keeps its upscaling history during normal camera movement, handles smaller tonemaps in No Sharpening, and fixes DLSS banding in skies and haze. Fast Fusion uses the corrected race upscaler."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Star Fox and Pokémon Pokopia",
+      "body": "Star Fox boots in HDR and the opening cutscenes no longer show a corrupted band. Pokémon Pokopia fixes flickering outdoor shadows with Extended Dynamic State disabled, and fixes a memory-write issue on macOS."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Xenoblade Chronicles Switch 2 Editions",
+      "body": "Correct the texture layout for affected title-screen art in Xenoblade Chronicles 2 and the colour-grading texture linked to cyan and magenta tiles in Definitive Edition."
+    },
+    {
+      "icon": "gamepad",
+      "title": "Fire Emblem and Kirby Air Riders",
+      "body": "Keep scene textures intact when opening menus in Fire Emblem: Fortune's Weave and improve shader translation. Fix an NVIDIA GPU hang in Kirby Air Riders City Trial and two problems translating its compute shaders."
+    },
+    {
+      "icon": "gamepad",
+      "title": "More game fixes",
+      "body": "Mario Tennis Fever can fall back to the built-in font instead of stalling at launch. Fix misplaced auroras in Orbitals, missing prompts in Shine Post: Be Your Idol!, and shader capture and temporary buffer cleanup in Yoshi and the Mysterious Book."
+    },
+    {
+      "icon": "apps",
+      "title": "Desktop and controller fixes",
+      "body": "Search filters the carousel as you type. Press Enter to launch the sole result, bind Tab on a controller, and turn off rumble without losing its saved strength. DSU touch reaches the emulated screen, and disconnected pads no longer leave inputs held."
+    },
+    {
+      "icon": "cpu",
+      "title": "Vulkan graphics and performance",
+      "body": "Recover from more presentation failures and keep GPU buffers from wrapping onto data still in use. Fix 24-bit depth backing on AMD's proprietary driver. Apple Silicon avoids a slow MoltenVK driver cache, and supported four-core Linux systems give the GPU back thread a core of its own."
+    },
+    {
+      "icon": "clock",
+      "title": "Shader and boot fixes",
+      "body": "Shader warm-up no longer opens every loose RomFS file. Incomplete shader records can rebuild, some shader builds recover from low memory, and a failed guest memory allocation stops boot cleanly."
+    },
+    {
+      "icon": "bug",
+      "title": "Save errors and emulation stability",
+      "body": "Games see errors when buffered save writes fail at commit or a requested flush fails. This release also fixes GPU synchronization and shutdown races, audio resampling, ARM emulation, and launches handed off from the emulated HOME Menu."
     }
   ]
 }

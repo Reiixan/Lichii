@@ -244,6 +244,7 @@ void Nx2ListSlots::Prepare() {
 }
 
 void Nx2ListSlots::RecordCopies(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> regions) {
+    Scheduler::CountCopy();
     if (BufferArena::Collecting()) {
         // The same barriers around the copy (BufferArena::Exec).
         arena.OutsideRenderPass();

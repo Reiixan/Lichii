@@ -46,9 +46,8 @@ constexpr u32 COOPERATIVE_HMMA_TEST_LANE_WORDS = 10;
 /// buffer (set 0, binding 0), to check at startup that the driver's matrix layout is the expected.
 [[nodiscard]] std::vector<u32> EmitCooperativeHmmaTest(u32 spirv_version);
 
-/// Index the emulation writes for the vertices of a point or line past the primitive count. The
-/// vertex shader moves such a vertex outside the clip volume. (Triangles get 0 0 0 instead, a
-/// degenerate triangle.)
+/// Index the emulation writes for every corner of an unused or invalid primitive. The vertex
+/// shader clips it before rasterization.
 constexpr u32 MESH_EMULATION_UNUSED_VERTEX = ~0U;
 
 /// Mesh emulation without VK_EXT_mesh_shader. The mesh program runs as a compute shader
