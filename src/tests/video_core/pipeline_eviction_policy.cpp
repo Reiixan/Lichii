@@ -50,18 +50,19 @@ TEST_CASE("Recently used pipelines count toward the limit but are never picked",
             std::vector<size_t>{0, 1, 2});
 }
 
-TEST_CASE("The kept limit is a quarter of the RAM", "[video_core][pipeline_eviction]") {
+TEST_CASE("The kept limit is a quarter of the RAM, at most MaxKeptPipelines",
+          "[video_core][pipeline_eviction]") {
     constexpr u64 GiB = u64{1} << 30;
     REQUIRE(KeptPipelinesForMemory(0) == DefaultKeptPipelines);
     REQUIRE(KeptPipelinesForMemory(4 * GiB) == 3495);
-    REQUIRE(KeptPipelinesForMemory(8 * GiB) == 6990);
-    REQUIRE(KeptPipelinesForMemory(16 * GiB) == 13981);
-    REQUIRE(KeptPipelinesForMemory(32 * GiB) == 27962);
+    REQUIRE(KeptPipelinesForMemory(8 * GiB) == MaxKeptPipelines);
+    REQUIRE(KeptPipelinesForMemory(16 * GiB) == MaxKeptPipelines);
+    REQUIRE(KeptPipelinesForMemory(32 * GiB) == MaxKeptPipelines);
 }
 
 TEST_CASE("The prebuild holds what the kept limit leaves past the boot builds",
           "[video_core][pipeline_eviction]") {
-    REQUIRE(PrebuildLimit(KeptPipelinesForMemory(u64{32} << 30), 5000) == 27962 - 5000);
+    REQUIRE(PrebuildLimit(KeptPipelinesForMemory(u64{32} << 30), 3000) == MaxKeptPipelines - 3000);
     REQUIRE(PrebuildLimit(DefaultKeptPipelines, DefaultKeptPipelines) == 0);
     REQUIRE(PrebuildLimit(DefaultKeptPipelines, 9000) == 0);
     REQUIRE(PrebuildLimit(DefaultKeptPipelines, 0) == DefaultKeptPipelines);

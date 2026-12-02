@@ -19,14 +19,21 @@ inline constexpr size_t DefaultKeptPipelines = 4096;
 /// pipelines at boot added 3.4 GiB of committed memory (~0.27 MiB each, NVIDIA).
 inline constexpr u64 PipelineBytes = 300 * 1024;
 
+/// Most built graphics pipelines kept, whatever the RAM. A quarter of 32 GiB (27,962, ~7.5 GiB
+/// of driver memory) never evicted anything in OoT: its boot and background prebuild kept ~12,600
+/// built for the whole session. Capped at 5,000 (EDEN_NX2_KEPT_PIPELINES=5000, 21-23 Nov), the
+/// process held 1.4 GiB less, Castle Town built 18 pipelines in game (62 ms in all) and two long
+/// sessions (94 and 124 min) had no stutter from rebuilding an evicted one.
+inline constexpr size_t MaxKeptPipelines = 5000;
+
 /// Built graphics pipelines kept on a machine with `total_memory` bytes of RAM before unused ones
-/// are destroyed: as many as fit in a quarter of it (8 GiB: 6,990; 32 GiB: 27,962). A failed
-/// memory query (`total_memory` 0) gives DefaultKeptPipelines.
+/// are destroyed: as many as fit in a quarter of it (4 GiB: 3,495), at most MaxKeptPipelines. A
+/// failed memory query (`total_memory` 0) gives DefaultKeptPipelines.
 constexpr size_t KeptPipelinesForMemory(u64 total_memory) {
     if (total_memory == 0) {
         return DefaultKeptPipelines;
     }
-    return static_cast<size_t>(total_memory / 4 / PipelineBytes);
+    return std::min(static_cast<size_t>(total_memory / 4 / PipelineBytes), MaxKeptPipelines);
 }
 
 /// Without a kept limit (`kept` 0, Android), prebuilt pipelines no draw has used stay up to this
