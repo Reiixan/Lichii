@@ -210,6 +210,7 @@ public:
      * @returns True if the file is open, false otherwise.
      */
     [[nodiscard]] bool IsOpen() const;
+    [[nodiscard]] bool HasError() const;
 
     /**
      * Helper function which deduces the value type of a contiguous STL container used in ReadSpan.

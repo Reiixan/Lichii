@@ -15,7 +15,7 @@
 [[nodiscard]] QFont GetMonospaceFont();
 
 /// A menu icon from the Lichii icon set, white on the highlighted row. Other themes keep menus
-/// without icons, so this returns a null icon unless Lichii Dark is active.
+/// without icons, so this returns a null icon unless Spotlight is active.
 [[nodiscard]] QIcon MenuIcon(const char* name);
 
 /**

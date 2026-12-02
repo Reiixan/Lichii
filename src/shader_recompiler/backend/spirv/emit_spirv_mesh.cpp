@@ -843,7 +843,9 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
                                                   module.OpIMul(u32_type, task, payload_words),
                                                   constant(1))))};
         module.OpStore(word(offsets, task), total);
-        module.OpStore(total_var, module.OpIAdd(u32_type, total, requested));
+        const Id sum{module.OpIAdd(u32_type, total, requested)};
+        module.OpStore(total_var, module.OpSelect(u32_type, module.OpULessThan(bool_type, sum, total),
+                                                  constant(~0U), sum));
     }
     module.OpBranch(continue_label);
     module.AddLabel(continue_label);
@@ -854,10 +856,18 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     // The draw's blocks are allocated from the arena every draw of the submission shares. The
     // passes of consecutive draws are ordered by barriers, so a plain read and write allocate.
     // The counter keeps growing past the end, so the host sees how much the submission needed.
+    // It saturates instead of wrapping, which would hand later draws blocks already given out.
     const Id total{module.OpLoad(u32_type, total_var)};
     const Id base{module.OpLoad(u32_type, word(counter, constant(0)))};
+    const Id headroom{module.OpISub(u32_type, constant(~0U), base)};
     module.OpStore(word(counter, constant(0)),
-                   module.OpIAdd(u32_type, base, module.OpIMul(u32_type, total, block_words)));
+                   module.OpSelect(u32_type,
+                                   module.OpUGreaterThan(bool_type, total,
+                                                         module.OpUDiv(u32_type, headroom,
+                                                                       block_words)),
+                                   constant(~0U),
+                                   module.OpIAdd(u32_type, base,
+                                                 module.OpIMul(u32_type, total, block_words))));
     const Id room{module.OpSelect(u32_type, module.OpULessThan(bool_type, base, capacity_words),
                                   module.OpISub(u32_type, capacity_words, base), constant(0))};
     const Id dispatched{module.OpUMin(

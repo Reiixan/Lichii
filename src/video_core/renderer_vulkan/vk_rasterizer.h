@@ -382,6 +382,11 @@ private:
                           u32 max_bindings, VertexInputState& state);
     /// Dynamic vertex input states built before, by the registers they were built from.
     VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
+    /// The vertex stream strides the vertex input was last recorded with, and the streams its
+    /// attributes read: without extended dynamic state only the vertex input gives the host the
+    /// strides (UpdateVertexInput).
+    std::array<u32, VideoCommon::VertexInputKey::MaxEntries> input_strides{};
+    u32 input_stride_streams{};
 
     /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
     bool ClearVolumeSlices(const Tegra::Engines::Maxwell3D::Regs& regs,
@@ -522,6 +527,9 @@ private:
     bool mesh_draw{}; ///< the draw being prepared uses a task/mesh pipeline
     /// Fragment output components the dynamic color write mask was last recorded with
     u32 last_color_output_mask{};
+    u32 last_integer_targets{};
+    /// The render targets' formats the integer mask above was taken from
+    u64 last_target_formats{};
     VideoCommon::OotNetwork::BypassState oot_network_bypass;
     u32 mesh_emulation_groups{};             ///< mesh workgroups of the emulated draw
     u32 mesh_emulation_vertices_per_group{}; ///< 0 unless the draw is an emulated mesh draw

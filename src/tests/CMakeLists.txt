@@ -7,15 +7,24 @@ add_executable(tests
     common/addon_config.cpp
     common/thread_worker.cpp
     video_core/vulkan_overlay_filter.cpp
+    video_core/vulkan_pipeline_cache_save_oom.cpp
+    video_core/vk_shader_pool_reuse.cpp
     video_core/buffer_cache_ports.cpp
     video_core/unswizzle_workers.cpp
     video_core/block_linear_swizzle.cpp
     video_core/aftermath_dump.cpp
+    video_core/cdma_pusher_teardown.cpp
+    video_core/cdma_pusher_wait_stop.cpp
+    video_core/clear_targets.cpp
+    video_core/host1x_test_process.h
+    video_core/vic_geometry.cpp
     video_core/frame_dump_schedule.cpp
     video_core/frame_dump_decode.cpp
+    video_core/frame_dump_readback.cpp
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
+    video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
@@ -25,6 +34,8 @@ add_executable(tests
     video_core/semaphore_waiters.cpp
     video_core/hdr_output.cpp
     video_core/host_vsync.cpp
+    video_core/wait_stall.cpp
+    video_core/present_recovery.cpp
     core/mii_model.cpp
     core/address_space.cpp
     core/nx2_streamplay.cpp
@@ -42,6 +53,7 @@ add_executable(tests
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
+    core/nvdrv_syncpoint_complete.cpp
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp
@@ -71,6 +83,7 @@ add_executable(tests
     video_core/padded_square.cpp
     audio_core/batch_decoder.cpp
     audio_core/adpcm_decode.cpp
+    audio_core/resample.cpp
     audio_core/microphone.cpp
     audio_core/hardware_audio_codec.cpp
     core/gpu_dirty_memory.cpp
@@ -83,8 +96,10 @@ add_executable(tests
     core/builtin_patches.cpp
     core/cheat_parser.cpp
     core/builtin_font_glyphs.cpp
+    core/system_test_context.cpp
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
+    video_core/ampere_capture_end.cpp
     video_core/ampere_fast_fusion_logged.cpp
     video_core/fast_fusion_surface_store.cpp
     video_core/fast_fusion_byte_store.cpp
@@ -94,6 +109,8 @@ add_executable(tests
     video_core/storage_write_extent.cpp
     video_core/storage_buffer_control_flow.cpp
     video_core/conditional_barrier.cpp
+    video_core/warp_shared_order.cpp
+    video_core/shared_memory_bounds.cpp
     video_core/far_plane_position.cpp
     video_core/storage_buffer_shared_tracking.cpp
     core/nup_validation.cpp
@@ -103,6 +120,7 @@ add_executable(tests
     frontend_common/nx_archive.cpp
     core/vfs_vector.cpp
     core/vfs_real.cpp
+    core/vfs_file_flush.cpp
     core/kip_ini.cpp
     core/add_on_application_id.cpp
     core/ncz_cache.cpp
@@ -134,6 +152,7 @@ add_executable(tests
     video_core/framebuffer_limits.cpp
     video_core/descriptor_limits.cpp
     video_core/device_buffer_pool.cpp
+    video_core/texel_view_cache.cpp
     video_core/device_memory_asid.cpp
     video_core/unbacked_fallback.cpp
     video_core/eviction_age.cpp
@@ -153,6 +172,7 @@ add_executable(tests
     video_core/oot_network.cpp
     video_core/page_filter.cpp
     video_core/pipeline_cache_policy.cpp
+    video_core/query_flush_race.cpp
     video_core/query_stream.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
@@ -160,6 +180,7 @@ add_executable(tests
     video_core/spirv_fragment_shuffle.cpp
     video_core/phi_identity_operand.cpp
     video_core/mesh_fallback.cpp
+    video_core/mesh_fallback_distribution.cpp
     video_core/mesh_vertex_input.cpp
     video_core/multi_range_refresh.cpp
     video_core/command_fetch_order.cpp
@@ -176,6 +197,7 @@ add_executable(tests
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
     video_core/maxwell_fast_method.cpp
+    video_core/nx2_fast_draw_landing.cpp
     hid_core/emulated_controller_config.cpp
     hid_core/npad_assignment.cpp
     hid_core/sensor_info.cpp
@@ -204,6 +226,7 @@ add_executable(tests
     video_core/shader_cache_v2_driver.cpp
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_buffer_oom.cpp
+    video_core/vk_staging_buffer_entries.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp
@@ -262,13 +285,16 @@ add_executable(tests
     common/sparse_large_vector.cpp
     common/unique_function.cpp
     common/zstd_compression.cpp
+    core/cert_store.cpp
     core/core_timing.cpp
     core/host_wait_margin.cpp
     core/local_redirect.cpp
     core/nextendo_bcat.cpp
     core/nextendo_redirect.cpp
+    core/filesystem_full_disk.cpp
     core/filesystem_rename.cpp
     core/thread_startup_policy.cpp
+    core/nup_convert.cpp
     core/nup_writer.cpp
     core/nup_metadata.cpp
     core/nup_read_bench.cpp
@@ -283,11 +309,14 @@ add_executable(tests
     core/internal_network/network.cpp
     core/bsd_sockopt_ipc.cpp
     core/bsd_ipv6_ipc.cpp
+    core/bsd_airplane_loopback_ipc.cpp
+    core/bsd_nosf_nomem_ipc.cpp
     core/ipv6_sockets.cpp
     core/numeric_name_info.cpp
     core/numeric_name_info_ipc.cpp
     core/nifm_request.cpp
     core/prepo_async_context.cpp
+    core/acc_licence_kind_async.cpp
     core/cmif_out_buffer.cpp
     core/time_zone_fallback.cpp
     video_core/memory_tracker.cpp
@@ -313,6 +342,7 @@ add_executable(tests
     video_core/turing_macro_effects.cpp
     video_core/turing_macro_ram.cpp
     video_core/uniform_stream_reuse.cpp
+    video_core/vk_stream_ring.cpp
     video_core/usage_tracker.cpp
     video_core/nx2_backx.cpp
     video_core/vertex_input_cache.cpp
@@ -330,6 +360,7 @@ add_executable(tests
     video_core/indirect_reset.cpp
     video_core/stale_pages.cpp
     input_common/calibration_configuration_job.cpp
+    input_common/udp_release.cpp
 )
 
 create_target_directory_groups(tests)
@@ -355,6 +386,22 @@ target_link_libraries(ncz_tests PRIVATE common OpenSSL::Crypto zstd::zstd
     ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 add_test(NAME ncz_tests COMMAND ncz_tests)
 
+add_executable(syncpoint_publication_tests
+    video_core/syncpoint_publication.cpp
+    ../video_core/host1x/syncpoint_manager.cpp)
+target_link_libraries(syncpoint_publication_tests PRIVATE common Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME syncpoint_publication_tests COMMAND syncpoint_publication_tests)
+
+add_executable(texture_conversion_oom_tests
+    video_core/texture_conversion_oom.cpp
+    ../video_core/textures/astc.cpp
+    ../video_core/textures/bcn.cpp
+    ../video_core/textures/workers.cpp)
+target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
+
 if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp
         core/jit_vector_round_int16.cpp core/window_trace.cpp)
@@ -363,6 +410,7 @@ endif()
 
 target_compile_definitions(tests PRIVATE
     LICHII_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/core/nx_fixtures"
+    LICHII_NEXTENDO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/common/nextendo_fixtures"
     LICHII_TESTS_LOG_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-log")
 
 add_test(NAME tests COMMAND tests)
@@ -384,8 +432,10 @@ if ((HAS_NCE AND LINUX) OR HAS_HYPERVISOR)
         add_test(NAME arm_cpu_guest_hvf_execute_fault COMMAND arm_cpu_guest_tests hvf --execute-fault)
         add_test(NAME arm_cpu_guest_hvf_revoke_fault COMMAND arm_cpu_guest_tests hvf --revoke-fault)
         add_test(NAME arm_cpu_guest_hvf_relaunch COMMAND arm_cpu_guest_tests hvf --relaunch)
+        add_test(NAME arm_cpu_guest_hvf_ignored_fault
+            COMMAND arm_cpu_guest_tests hvf --ignored-fault)
         set_tests_properties(arm_cpu_guest_hvf_execute_fault arm_cpu_guest_hvf_revoke_fault
-            arm_cpu_guest_hvf_relaunch
+            arm_cpu_guest_hvf_relaunch arm_cpu_guest_hvf_ignored_fault
             PROPERTIES LABELS arm_cpu_guest RESOURCE_LOCK arm_cpu_guest TIMEOUT 35)
     else()
         set(native_backend nce)
@@ -522,6 +572,7 @@ if (NOT ANDROID)
     add_executable(config_tests
         common/first_run_config.cpp
         common/recommended_settings.cpp
+        common/resolution_scaling.cpp
         ../frontend_common/profile_import.cpp
         ../frontend_common/config.cpp
         ../frontend_common/recommended_settings.cpp)

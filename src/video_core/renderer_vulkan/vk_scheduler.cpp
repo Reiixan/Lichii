@@ -45,7 +45,8 @@ std::atomic<u64> g_profile_skipped_flushes{};
 std::atomic<u64> g_profile_finish_ns{};
 std::atomic<u64> g_profile_window_start{};
 std::mutex g_profile_end_mutex;
-std::map<std::string, u64> g_profile_ends;
+/// By kind (render pass ends, submits, in-frame copies), then by recording site.
+std::map<std::string_view, std::map<std::string, u64>> g_profile_ends;
 // Restarts: a pass that begins on the framebuffer the previous pass ended on (the end only
 // split it, so its attachments are stored and loaded again), by the site that ended it.
 std::map<std::string, u64> g_profile_restarts;
@@ -55,7 +56,7 @@ thread_local VkFramebuffer t_ended_framebuffer{};
 thread_local VkExtent2D t_ended_area{};
 thread_local std::string t_ended_site;
 
-void CountRenderPassEnd(const char* file, u32 line) {
+void CountProfileSite(std::string_view kind, const char* file, u32 line, u64 amount = 1) {
     if (!VideoCommon::Nx2Profile::Enabled()) {
         return;
     }
@@ -64,8 +65,15 @@ void CountRenderPassEnd(const char* file, u32 line) {
         name.remove_prefix(slash + 1);
     }
     std::scoped_lock lock{g_profile_end_mutex};
-    t_pending_end_site = fmt::format("{}:{}", name, line);
-    ++g_profile_ends[t_pending_end_site];
+    std::string site = fmt::format("{}:{}", name, line);
+    if (kind == "Render pass ends") {
+        t_pending_end_site = site;
+    }
+    g_profile_ends[kind][std::move(site)] += amount;
+}
+
+void CountRenderPassEnd(const char* file, u32 line) {
+    CountProfileSite("Render pass ends", file, line);
 }
 
 void ReportSubmitCounts() {
@@ -88,18 +96,21 @@ void ReportSubmitCounts() {
              static_cast<double>(g_profile_renderpasses.exchange(0)) / seconds,
              static_cast<double>(g_profile_finishes.exchange(0)) / seconds,
              static_cast<double>(g_profile_finish_ns.exchange(0)) / 1e6 / seconds);
-    std::vector<std::pair<u64, std::string>> ends;
+    std::map<std::string_view, std::map<std::string, u64>> kinds;
     {
         std::scoped_lock lock{g_profile_end_mutex};
-        for (const auto& [site, count] : g_profile_ends) {
+        kinds.swap(g_profile_ends);
+    }
+    for (const auto& [kind, sites] : kinds) {
+        std::vector<std::pair<u64, std::string_view>> ends;
+        for (const auto& [site, count] : sites) {
             ends.emplace_back(count, site);
         }
-        g_profile_ends.clear();
-    }
-    std::sort(ends.rbegin(), ends.rend());
-    for (size_t i = 0; i < ends.size() && i < 16; ++i) {
-        LOG_INFO(Render_Vulkan, "Render pass ends {:.0f}/s at {}",
-                 static_cast<double>(ends[i].first) / seconds, ends[i].second);
+        std::sort(ends.rbegin(), ends.rend());
+        for (size_t i = 0; i < ends.size() && i < 16; ++i) {
+            LOG_INFO(Render_Vulkan, "{} {:.0f}/s at {}", kind,
+                     static_cast<double>(ends[i].first) / seconds, ends[i].second);
+        }
     }
     std::vector<std::pair<u64, std::string>> restarts;
     u64 restart_total = 0;
@@ -232,6 +243,7 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
     }
+    CountProfileSite("Submits", location.file_name(), location.line());
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     const u64 signal_value = SubmitExecution(signal_semaphore, wait_semaphore);
     AllocateNewContext();
@@ -239,6 +251,14 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     last_flush = std::chrono::steady_clock::now();
     flush_pending = false;
     return signal_value;
+}
+
+void Scheduler::CountCopy(u64 copies, std::source_location location) {
+    CountProfileSite("In-frame copies", location.file_name(), location.line(), copies);
+}
+
+void Scheduler::CountBatchedUpload(std::source_location location) {
+    CountProfileSite("Batched uploads", location.file_name(), location.line());
 }
 
 void Scheduler::CountSkippedFlush() {
@@ -339,6 +359,7 @@ void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Finish");
     }
+    CountProfileSite("Submits", location.file_name(), location.line());
     // When finishing, we need to wait for the submission to have executed on the device.
     const VideoCommon::StutterTrace::SiteScope site{VideoCommon::StutterTrace::Site::SchedulerFinish};
     const u64 presubmit_tick = CurrentTick();
@@ -443,7 +464,9 @@ void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBuffe
     }
 }
 
-void Scheduler::FlushUploads() {
+void Scheduler::FlushUploads(std::source_location location) {
+    // A batch is recorded at the first command after its uploads: on MoltenVK one blit encoder.
+    CountProfileSite("Upload batches recorded before", location.file_name(), location.line());
     // Copy the vectors so the recording thread retains their capacity while the worker uses them.
     auto command = [copies = upload_batch->copies, groups = upload_batch->groups](
                        vk::CommandBuffer cmdbuf) { UploadBatch::Record(cmdbuf, copies, groups); };

@@ -24,6 +24,7 @@
 #include "common/settings_enums.h"
 #include "common/shutdown_progress.h"
 #include "common/string_util.h"
+#include "common/thread.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 
@@ -416,7 +417,10 @@ struct System::Impl {
                                          !system.DebuggerEnabled());
 #endif
         Service::FileSystem::ReadTraceScope::ReadSwitch();
-        kernel.Initialize();
+        if (const auto result = kernel.Initialize(); result.IsFailure()) {
+            LOG_CRITICAL(Core, "Failed to initialize guest kernel: {:#x}", result.raw);
+            return SystemResultStatus::ErrorMemoryAllocation;
+        }
         return SystemResultStatus::Success;
     }
 
@@ -426,7 +430,7 @@ struct System::Impl {
             return result;
         }
         host1x_core.emplace(system);
-        VideoCore::CreateGPU(gpu_core, emu_window, system);
+        VideoCore::CreateGPU(gpu_core, emu_window, system, 0);
         if (!gpu_core) {
             // As Load does: the kernel is up, and destroying it without its shutdown crashes.
             ShutdownMainProcess();
@@ -438,7 +442,7 @@ struct System::Impl {
     }
 
     SystemResultStatus SetupForApplicationProcess(
-        System& system, Frontend::EmuWindow& emu_window,
+        System& system, Frontend::EmuWindow& emu_window, u64 application_program_id,
         std::shared_ptr<const Service::SystemDataView> isolated_system_data = {}) {
         if (profile_manager->IsScratch() != (isolated_system_data != nullptr)) {
             LOG_ERROR(Core, "Isolated system data and a scratch profile must be selected together");
@@ -465,7 +469,7 @@ struct System::Impl {
         }
 
         host1x_core.emplace(system);
-        VideoCore::CreateGPU(gpu_core, emu_window, system);
+        VideoCore::CreateGPU(gpu_core, emu_window, system, application_program_id);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
 
@@ -634,7 +638,8 @@ struct System::Impl {
         }
 
         // Set up the rest of the system.
-        SystemResultStatus init_result{SetupForApplicationProcess(system, emu_window)};
+        SystemResultStatus init_result{
+            SetupForApplicationProcess(system, emu_window, params.program_id)};
         if (init_result != SystemResultStatus::Success) {
             LOG_CRITICAL(Core, "Failed to initialize system (Error {})!", int(init_result));
             // The process's kernel objects must be closed while the kernel and the device memory
@@ -773,6 +778,9 @@ struct System::Impl {
             device_memory_released = true;
         }
 
+        // The back releases its core when it stops; this covers a back that never got to.
+        Common::ReleaseGpuBackCore();
+        Settings::values.UpdateRescalingInfo(0);
         LOG_DEBUG(Core, "Shutdown OK");
     }
 
@@ -1327,11 +1335,11 @@ void System::RegisterLaunchInNewSessionCallback(LaunchInNewSessionCallback&& cal
     impl->launch_in_new_session_callback = std::move(callback);
 }
 
-bool System::LaunchInNewSession(u64 program_id) {
+bool System::LaunchInNewSession(NewSessionLaunch launch) {
     if (!impl->launch_in_new_session_callback) {
         return false;
     }
-    impl->launch_in_new_session_callback(program_id);
+    impl->launch_in_new_session_callback(std::move(launch));
     return true;
 }
 

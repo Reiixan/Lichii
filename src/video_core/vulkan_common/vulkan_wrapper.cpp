@@ -19,6 +19,7 @@
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_address_map.h"
+#include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan::vk {
@@ -543,9 +544,13 @@ void Image::SetObjectNameEXT(const char* name) const {
 
 void Image::Release() const noexcept {
     if (handle) {
-        if (recycle_key != 0 && allocation != nullptr &&
-            ImageRecycler::Put(recycle_key, allocator, handle, allocation)) {
-            return;
+        if (allocation != nullptr) {
+            // Admitted images are never given a recycle key (MemoryAllocator::CreateImage).
+            if (recycle_key != 0 &&
+                ImageRecycler::Put(recycle_key, allocator, handle, allocation)) {
+                return;
+            }
+            NoteImageFreed(allocator, allocation);
         }
         vmaDestroyImage(allocator, handle, allocation);
     }

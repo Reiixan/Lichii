@@ -25,6 +25,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "shader_recompiler/exception.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dirty_flags.h"
@@ -2108,7 +2109,11 @@ public:
     void Draw(bool, u32) override {}
     void DrawTexture() override {}
     void Clear(u32) override {}
-    void DispatchCompute() override {}
+    void DispatchCompute() override {
+        if (dispatch_compute) {
+            dispatch_compute();
+        }
+    }
     void ResetCounter(VideoCommon::QueryType) override {}
     void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
     void DisableGraphicsUniformBuffer(size_t, u32) override {}
@@ -2149,9 +2154,35 @@ public:
     Tegra::MemoryManager& memory;
     std::vector<Report> reports;
     std::optional<std::pair<GPUVAddr, u32>> owed_word;
+    std::function<void()> dispatch_compute;
 };
 
 } // Anonymous namespace
+
+TEST_CASE("Legacy compute launch rejects a shader capture error",
+          "[video_core][legacy_compute_capture]") {
+    Fixture f;
+    MappedPages pages{f};
+    FencedReports rasterizer{f.memory};
+    Tegra::Engines::KeplerCompute compute{f.memory};
+    compute.BindRasterizer(&rasterizer);
+    compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch_desc_loc),
+                       static_cast<u32>(MappedPages::gpu_address >> 8), true);
+    const auto launch = [&] {
+        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), 0, true);
+    };
+    u32 captures{};
+    rasterizer.dispatch_compute = [&] {
+        ++captures;
+        throw Shader::RuntimeError("Shader capture rejected");
+    };
+    REQUIRE_NOTHROW(launch());
+    REQUIRE(captures == 1);
+
+    rasterizer.dispatch_compute = [&] { ++captures; };
+    REQUIRE_NOTHROW(launch());
+    CHECK(captures == 2);
+}
 
 TEST_CASE("Split tells guest memory writes from what only the GPU caches hold",
           "[video_core][gpu_split_dependencies]") {

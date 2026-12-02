@@ -6,14 +6,20 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
+#include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
+#include "video_core/renderer_vulkan/vk_present_recovery.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Layout {
@@ -52,12 +58,39 @@ public:
         VkFormat requested_format = VK_FORMAT_B8G8R8A8_UNORM,
         VkColorSpaceKHR requested_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
 
-    /// Acquires the next image in the swapchain, waits as needed. Returns true when no image was
-    /// acquired (out of date) and the swapchain has to be recreated first.
+    /// Acquires the next image in the swapchain, waits ACQUIRE_TIMEOUT_NS at most. Returns true
+    /// when no image was acquired (out of date, or the wait timed out) and the swapchain has to be
+    /// recreated first.
     /// `may_flush`: false on the async present thread (see Scheduler::Wait).
     /// `game_frame_presents`: how many presents show this game frame, its generated frames
     /// included; Frame Pacing Mode targets game frames.
     bool AcquireNextImage(bool may_flush = true, u32 game_frame_presents = 1);
+
+    /// The surface reports another size than the swapchain has (a display that changed under it).
+    bool SurfaceExtentChanged() const;
+
+    /// Logs the first failure of a recovery (once per event, with its VkResult and how long the
+    /// failed call took); Present logs the end of the event.
+    void ReportRecovery(VkResult result, std::string_view what,
+                        std::chrono::steady_clock::duration took);
+
+    /// Marks a wait of the present path for the watchdog, which logs it once when it passes
+    /// WAIT_STALL_THRESHOLD and once when it ends. Nothing about the wait changes.
+    class WaitScope {
+    public:
+        WaitScope(Swapchain& swapchain_, const char* what, u64 index, u64 tick)
+            : swapchain{swapchain_} {
+            swapchain.BeginWait(what, index, tick);
+        }
+        ~WaitScope() {
+            swapchain.EndWait();
+        }
+        WaitScope(const WaitScope&) = delete;
+        WaitScope& operator=(const WaitScope&) = delete;
+
+    private:
+        Swapchain& swapchain;
+    };
 
     /// Presents the rendered image to the swapchain. A non-zero `present_id` is chained as the
     /// present's id when the swapchain has ids (HasPresentIds). Returns whether the present was
@@ -107,6 +140,23 @@ public:
     /// Returns true when the swapchain is outdated.
     bool IsOutDated() const {
         return is_outdated;
+    }
+
+    /// The next frame recreates the swapchain before acquiring.
+    void MarkOutdated() {
+        is_outdated = true;
+    }
+
+    /// A present after its frame's copy was submitted found the surface lost: the next frame
+    /// recreates the surface and the swapchain first.
+    void MarkSurfaceLost() {
+        surface_lost = true;
+        is_outdated = true;
+    }
+
+    /// Whether the next frame has to recreate the surface first; clears the request.
+    bool TakeSurfaceLost() {
+        return std::exchange(surface_lost, false);
     }
 
     /// Returns true when the swapchain is suboptimal.
@@ -192,6 +242,10 @@ private:
 
     bool NeedsPresentModeUpdate() const;
 
+    void BeginWait(const char* what, u64 index, u64 tick);
+    void EndWait();
+    void WatchWaits(std::stop_token token);
+
     /// Locks the swapchain for an acquire, a present or its recreation, ahead of the present wait
     /// thread (WaitForPresent).
     [[nodiscard]] std::unique_lock<std::mutex> LockForUse();
@@ -237,6 +291,9 @@ private:
 
     bool is_outdated{};
     bool is_suboptimal{};
+    bool surface_lost{};
+
+    PresentRecovery recovery;
 
     /// Held for each use of the swapchain handle that Vulkan wants synchronized: acquires,
     /// presents, present waits and its destruction.
@@ -244,6 +301,11 @@ private:
     std::condition_variable use_cv;
     std::atomic<u32> use_requests{}; ///< Threads in LockForUse; WaitForPresent lets them in first.
     std::atomic<u64> generation{};
+
+    WaitWatch wait_watch;
+    std::mutex watchdog_mutex;
+    std::condition_variable_any watchdog_cv;
+    std::jthread watchdog; ///< Last member: stopped first.
 };
 
 } // namespace Vulkan

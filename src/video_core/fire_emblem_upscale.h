@@ -26,6 +26,16 @@ constexpr u64 StarFoxOutputProgramKey = 0x7d3764ff101bec27ULL;
 constexpr u64 DuskbloodsProgramId = 0x0400D1D02399A000ULL;
 constexpr u64 DuskbloodsPrepassProgramKey = 0xe5efe04581720f15ULL;
 constexpr u64 DuskbloodsOutputProgramKey = 0x50e47e31c31fc1f8ULL;
+// Fast Fusion's race network: two dispatches of one shader. The prepass's constants give the
+// colour at OutputColorInputOffset, with depth and motion vectors in the next two texture
+// handles, and the jitter at FastFusionJitterOffset (the previous frame's is 8 bytes before it).
+constexpr u64 FastFusionProgramId = 0x040041E0212AE000ULL;
+constexpr u64 FastFusionPrepassProgramKey = 0x7a06618494a29bcdULL;
+constexpr u64 FastFusionOutputProgramKey = 0xd4ae33b8c2daa40dULL;
+constexpr u32 FastFusionJitterOffset = 0x388;
+// The output pass's input colour and output handles.
+constexpr u32 FastFusionOutputInputOffset = 0x220;
+constexpr u32 FastFusionOutputOffset = 0x26c;
 constexpr u32 PrepassColorOffset = 0x278;
 constexpr u32 JitterOffset = 0x1b0;
 constexpr u32 OutputColorInputOffset = 0x328;
@@ -41,6 +51,9 @@ struct Passes {
     // constants give that region.
     bool render_region = false;
     u64 alternate_prepass{};
+    /// The prepass's colour is at OutputColorInputOffset, with depth and motion vectors in the
+    /// texture handles after it (Fast Fusion).
+    bool adjacent_handles = false;
 
     /// Match either captured prepass; a zero alternate key means no alternate is configured.
     constexpr bool IsPrepass(u64 key) const {
@@ -59,6 +72,10 @@ constexpr std::optional<Passes> CapturedPasses(u64 program_id) {
     }
     if (program_id == DuskbloodsProgramId) {
         return Passes{DuskbloodsPrepassProgramKey, DuskbloodsOutputProgramKey, false, true};
+    }
+    if (program_id == FastFusionProgramId) {
+        return Passes{FastFusionPrepassProgramKey, FastFusionOutputProgramKey, false, false, 0,
+                      true};
     }
     return std::nullopt;
 }
@@ -107,13 +124,15 @@ inline bool PlainImage(const Tegra::Texture::TICEntry& image) {
 
 inline bool StarFoxColor(const Tegra::Texture::TICEntry& image,
                          Tegra::Texture::TextureFormat format,
-                         Tegra::Texture::ComponentType component, bool srgb) {
+                         Tegra::Texture::ComponentType component, bool srgb,
+                         bool opaque_alpha = false) {
     using namespace Tegra::Texture;
     return PlainImage(image) && image.format == format && (image.srgb_conversion != 0) == srgb &&
            image.r_type == component && image.g_type == component &&
            image.b_type == component && image.a_type == component &&
            image.x_source == SwizzleSource::R && image.y_source == SwizzleSource::G &&
-           image.z_source == SwizzleSource::B && image.w_source == SwizzleSource::A &&
+           image.z_source == SwizzleSource::B && (image.w_source == SwizzleSource::A ||
+            (opaque_alpha && image.w_source == SwizzleSource::OneFloat)) &&
            image.res_min_mip_level == 0 && image.res_max_mip_level == 0 &&
            image.msaa_mode == MsaaMode::Msaa1x1 && image.block_width == 0 &&
            image.block_depth == 0 && image.is_sparse == 0;
@@ -122,7 +141,9 @@ inline bool StarFoxColor(const Tegra::Texture::TICEntry& image,
 inline bool ValidInput(const Tegra::Texture::TICEntry& input, bool spatial_only = false) {
     using namespace Tegra::Texture;
     if (spatial_only) {
-        return StarFoxColor(input, TextureFormat::A8B8G8R8, ComponentType::UNORM, true);
+        // The SDR colour, or the HDR mode's B10G11R11 colour, whose alpha is read as one.
+        return StarFoxColor(input, TextureFormat::A8B8G8R8, ComponentType::UNORM, true) ||
+               StarFoxColor(input, TextureFormat::B10G11R11, ComponentType::FLOAT, false, true);
     }
     return input.format == TextureFormat::B10G11R11 && input.IsBlockLinear();
 }

@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_surface.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -570,7 +571,48 @@ void PresentManager::DiscardFrame(Frame* frame) {
     };
 
     std::scoped_lock submit_lock{scheduler.submit_mutex};
-    void(device.GetGraphicsQueue().Submit(submit_info, *frame->present_done));
+    const auto out_of_memory = [](VkResult result) {
+        return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    VkResult result = device.GetGraphicsQueue().Submit(submit_info, *frame->present_done);
+    if (out_of_memory(result)) {
+        // A failed submit queues nothing, so the frame's fence would never signal and the next
+        // GetRenderFrame would wait for it for ever. Let the GPU finish its work, then try again.
+        LOG_ERROR(Render_Vulkan, "Discarding a frame failed with {}, retrying once the GPU is idle",
+                  string_VkResult(result));
+        // A device that cannot go idle may still use the semaphore and fence, so neither can be
+        // replaced: that failure is raised below.
+        result = device.GetLogical().WaitIdle();
+        if (result == VK_SUCCESS) {
+            result = device.GetGraphicsQueue().Submit(submit_info, *frame->present_done);
+            if (out_of_memory(result)) {
+                // The GPU is idle, so nothing uses the frame's semaphore or fence: replace them
+                // with an unsignalled semaphore and a signalled fence, as a discard would leave.
+                LOG_ERROR(Render_Vulkan, "Discarding a frame failed again with {}, resetting it",
+                          string_VkResult(result));
+                // Both are made before either is replaced: a creation that throws leaves the frame
+                // as it was, so a retry can still submit it.
+                auto& dld = device.GetLogical();
+                vk::Semaphore render_ready = dld.CreateSemaphore({
+                    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                });
+                vk::Fence present_done = dld.CreateFence({
+                    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+                });
+                frame->render_ready = std::move(render_ready);
+                frame->present_done = std::move(present_done);
+                return;
+            }
+        }
+    }
+    if (result == VK_ERROR_DEVICE_LOST) {
+        device.ReportLoss();
+    }
+    vk::Check(result);
 }
 
 void PresentManager::CopyToSwapchain(Frame* frame) {
@@ -581,12 +623,13 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
         }
     };
 #endif
-    bool requires_recreation = false;
-
-    for (u32 attempt = 0; attempt < MAX_PRESENT_ATTEMPTS; ++attempt) {
-        try {
+    auto began = std::chrono::steady_clock::now();
+    const PresentEnd end = RunPresentAttempts<vk::Exception>(
+        MAX_PRESENT_ATTEMPTS, swapchain.TakeSurfaceLost(),
+        [&](bool recreate, bool& submitted) {
+            began = std::chrono::steady_clock::now();
             // Recreate surface and swapchain if needed.
-            if (requires_recreation) {
+            if (recreate) {
 #ifdef __ANDROID__
                 surface = CreateSurface(instance, render_window.GetWindowInfo());
 #endif
@@ -596,22 +639,29 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
             }
 
             // Draw to swapchain.
-            return CopyToSwapchainImpl(frame);
-        } catch (const vk::Exception& except) {
-            const VkResult result = except.GetResult();
-            if (result != VK_ERROR_SURFACE_LOST_KHR && result != VK_INCOMPLETE &&
-                result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
-                throw;
-            }
-
-            requires_recreation = true;
-        }
+            CopyToSwapchainImpl(frame, submitted);
+        },
+        [](const vk::Exception& except) { return RecoverableAtPresent(except.GetResult()); },
+        [&](const vk::Exception& except) {
+            swapchain.ReportRecovery(except.GetResult(), "present",
+                                     std::chrono::steady_clock::now() - began);
+        });
+    switch (end) {
+    case PresentEnd::Done:
+        break;
+    case PresentEnd::Retired:
+        swapchain.MarkSurfaceLost();
+        break;
+    case PresentEnd::Discarded:
+        DiscardFrame(frame);
+        break;
     }
-
-    DiscardFrame(frame);
+    if (RecreateAfterEnd(end)) {
+        swapchain.MarkOutdated();
+    }
 }
 
-void PresentManager::CopyToSwapchainImpl(Frame* frame) {
+void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     // The host's display starts the game's frames only while a session asks for it (a game whose
     // frame rate is unlocked), and not with frame generation, which spaces its own presents. The
     // swapchain is made with present ids the first time that happens, not before.
@@ -621,13 +671,22 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     // Recreate for size changes, SDR/HDR10/scRGB transitions, or a suboptimal swapchain.
     const bool is_suboptimal = swapchain.NeedsRecreation() || swapchain.IsOutDated();
+    const bool surface_changed = swapchain.SurfaceExtentChanged();
     const bool size_changed =
         swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
     const bool format_changed = swapchain.GetRequestedFormat() != frame->format;
     const bool color_space_changed = swapchain.GetRequestedColorSpace() != frame->color_space;
-    if (is_suboptimal || size_changed || format_changed || color_space_changed) {
+    if (is_suboptimal || surface_changed || size_changed || format_changed ||
+        color_space_changed) {
+        const VkExtent2D old_extent = swapchain.GetExtent();
         if (!RecreateSwapchain(frame)) {
             return;
+        }
+        if (surface_changed) {
+            const VkExtent2D new_extent = swapchain.GetExtent();
+            LOG_WARNING(Render_Vulkan,
+                        "The surface changed size under a {}x{} swapchain, recreated it at {}x{}",
+                        old_extent.width, old_extent.height, new_extent.width, new_extent.height);
         }
     } else if (frame->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
                Common::DisplayHdrMonitor::Instance().Generation() != hdr_metadata_generation) {
@@ -651,7 +710,15 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     if (host_vsync) {
         WaitForDisplay();
     }
+    // Bounded like CopyToSwapchain: a surface that keeps going out of date (or an acquire that
+    // keeps timing out) must not hold this frame for ever. The swapchain stays marked outdated,
+    // so the next frame recreates it again (RomainROCH, #2626).
+    u32 acquire_attempts = 0;
     while (swapchain.AcquireNextImage(!use_present_thread, frame->game_frame_presents)) {
+        if (++acquire_attempts >= MAX_PRESENT_ATTEMPTS) {
+            DiscardFrame(frame);
+            return;
+        }
         if (!RecreateSwapchain(frame)) {
             return;
         }
@@ -786,6 +853,8 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     // Submit the image copy/blit to the swapchain
     {
+        const Swapchain::WaitScope waiting{swapchain, "swapchain copy submit",
+                                           swapchain.GetImageIndex(), scheduler.CurrentTick()};
         std::scoped_lock submit_lock{scheduler.submit_mutex};
         switch (const VkResult result =
                     device.GetGraphicsQueue().Submit(submit_info, *frame->present_done)) {
@@ -798,6 +867,7 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
             break;
         }
     }
+    submitted = true;
 
     // Present
 #ifdef EGLANTINE_STREAMLINE
