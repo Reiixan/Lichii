@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/common_funcs.h"
@@ -114,6 +115,9 @@ public:
     // a file's start (a concatenation can begin with filler), so a range of a file asks its base
     // about exactly the bytes it covers. Defaults to the part of the range inside GetSize().
     virtual std::size_t GetHeldSizeInRange(std::size_t offset, std::size_t length) const;
+    virtual std::optional<std::pair<VirtualFile, std::size_t>> GetBackingFileSlice() const {
+        return std::nullopt;
+    }
     // Resizes the file to new_size. Returns whether or not the operation was successful.
     virtual bool Resize(std::size_t new_size) = 0;
     // Gets a pointer to the directory containing this file, returning nullptr if there is none.
@@ -363,5 +367,21 @@ std::string EscapeForLog(std::string_view text, std::size_t max_bytes = 256);
 // A file as a log line names it, escaped as above: its path where it lies in a directory, else its
 // name. An entry of a container has no directory, and GetFullPath() would make up "/name" for it.
 std::string GetLogName(const VfsFile& file);
+
+// Reads `size` bytes from `offset` as ReadBytes does, for a size taken from the file's own header,
+// which can claim far more than the file holds: a range of a container, or a section of an NCA
+// inside one, reports the size its container's header claims, not what its storage can deliver.
+// The bytes are read in steps that start at 64 KiB and double, and the read stops at the first
+// step that comes back short, so memory follows the bytes the storage delivers, not the size
+// claimed. The result holds the steps read in full and what the short one returned: for a file
+// that delivers everything, the same bytes as ReadBytes. Memory peaks at about three times what
+// was delivered when a step is added (the next step's buffer while the last one is copied), and
+// at about one and a half times the size once all of it is delivered.
+//
+// It bounds only what reports a short read. Of an NCA section's storages, a section without
+// encryption or with AES-CTR does; AES-XTS, the region switch of AES-CTR with skipped hash layers,
+// AES-CTR-EX and indirect storages return the size asked for whatever their base delivered, and a
+// sparse layer delivers zeros for its holes, so a claimed range behind them is read in full.
+std::vector<u8> ReadDeliveredBytes(const VfsFile& file, std::size_t size, std::size_t offset = 0);
 
 } // namespace FileSys

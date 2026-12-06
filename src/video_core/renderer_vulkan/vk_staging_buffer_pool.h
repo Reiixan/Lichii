@@ -6,6 +6,7 @@
 #pragma once
 
 #include <climits>
+#include <mutex>
 
 #include "common/common_types.h"
 #include "video_core/buffer_cache/command_arena.h"
@@ -110,6 +111,9 @@ private:
 
     void ReleaseCache(MemoryUsage usage);
 
+    [[nodiscard]] std::unique_lock<std::mutex> LockSharedPool();
+    void ReleaseMemoryLocked();
+
     /// Frees every staging buffer the GPU is done with, of every kind (out of memory).
     void ReleaseIdleBuffers();
 
@@ -121,6 +125,8 @@ private:
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
     const VideoCommon::ArenaClock* clock;
+    const bool shared_pool;
+    std::mutex pool_mutex;
 
     vk::Buffer stream_buffer;
     VkDeviceAddress stream_buffer_address{};

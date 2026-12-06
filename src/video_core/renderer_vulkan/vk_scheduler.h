@@ -142,6 +142,11 @@ public:
     /// Sends currently recorded work to the worker thread.
     void DispatchWork();
 
+    /// Identifies commands the recording thread still owns, not the Vulkan submission tick.
+    [[nodiscard]] u64 RecordingChunk() const noexcept {
+        return recording_chunk;
+    }
+
     /// Requests to begin a renderpass.
     void RequestRenderpass(const Framebuffer* framebuffer,
                            std::source_location location = std::source_location::current());
@@ -173,6 +178,39 @@ public:
     void NoteRenderPassStores() {
         JoinRecorders();
         render_pass_has_stores = true;
+        // A draw that writes buffers or images: a command hoisted over it could read them too
+        // early.
+        hoist_slot.reset();
+    }
+
+    /// A command Hoist places at an earlier point of the command buffer.
+    using HoistedCommand = std::function<void(vk::CommandBuffer)>;
+
+    /// Call outside a render pass, right before requesting one: leaves a slot at this point of the
+    /// command buffer. While the pass that begins next stays the active one, Hoist runs commands
+    /// at the slot, before that pass, so they need not end it.
+    void OpenHoistSlot();
+
+    /// Drops the slot: what is recorded next may write what a hoisted command would read.
+    void CloseHoistSlot() {
+        JoinRecorders();
+        hoist_slot.reset();
+    }
+
+    /// Whether a command can run at the slot instead of here: the pass that began after the slot
+    /// is still the active one, a draw to `framebuffer` continues it, and nothing that drops the
+    /// slot happened (the pass ended, a draw in it writes buffers or images or captures transform
+    /// feedback, or the slot's commands went to the worker thread). The caller answers for the
+    /// command not reading what that pass renders.
+    [[nodiscard]] bool CanHoist(const Framebuffer* framebuffer) const;
+
+    /// Runs `command` at the slot. Only right after CanHoist returned true.
+    void Hoist(HoistedCommand&& command);
+
+    /// Whether a slot is open at all (cheap; CanHoist decides for a given draw).
+    [[nodiscard]] bool HasHoistSlot() const {
+        JoinRecorders();
+        return hoist_slot != nullptr;
     }
 
     bool RenderPassHasStores() const {
@@ -329,30 +367,42 @@ public:
         return master_semaphore->IsFree(tick);
     }
 
-    /// Waits for the given GPU tick, optionally pacing frames. Threads other than the one that
-    /// records (the async present thread) pass may_flush = false: flushing from there records
+    void Wait(u64 tick) {
+        if (tick == 0) {
+            return;
+        }
+        if (tick >= master_semaphore->CurrentTick()) {
+            Flush();
+        }
+        master_semaphore->Wait(tick);
+    }
+
+    /// Waits for the swapchain image's previous GPU use, optionally pacing frames. The async
+    /// present thread passes may_flush = false: flushing from there records
     /// into the current chunk while that thread does (corrupt command buffers, crashes). They
     /// wait for the recording thread to submit the tick instead, and give up after 20 ms (it may
     /// be waiting for them).
     /// target_fps paces presents in game frames; game_frame_presents is how many presents show the
     /// current one (see FramePacer).
-    void Wait(u64 tick, double target_fps = 0.0, bool may_flush = true,
-              u32 game_frame_presents = 1) {
+    void Wait(u64 tick, double target_fps, bool may_flush, u32 game_frame_presents = 1) {
         const bool trace = Common::DkbFrameTrace::Enabled() && target_fps > 0.0;
         const auto trace_start = trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
-        if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
-            if (tick >= master_semaphore->CurrentTick()) {
-                Flush();
+        if (tick > 0) {
+            const auto sample = master_semaphore->BeginWaitSample(tick);
+            const bool can_wait = may_flush || WaitForSubmission(tick);
+            if (can_wait) {
+                Wait(tick);
             }
-            master_semaphore->Wait(tick);
+            master_semaphore->EndWaitSample(sample, tick, MasterSemaphore::WaitSource::Swapchain,
+                                            !can_wait);
         }
         const auto trace_waited = trace ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
         double trace_requested_ms{};
         double trace_sleep_ms{};
         double trace_slept_ms{};
-        if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
+        if (Settings::SpeedLimitEnabled() && target_fps > 0.0) {
             auto now = std::chrono::steady_clock::now();
             if (const auto paced = frame_pacer.Next(now, target_fps, game_frame_presents)) {
                 const auto target_time = *paced;
@@ -389,7 +439,7 @@ public:
                          "cpu_wait_wall_ms={:.3f} pace_requested_ms={:.3f} "
                          "sleep_requested_ms={:.3f} sleep_actual_wall_ms={:.3f} "
                          "pace_actual_wall_ms={:.3f}",
-                         target_fps, Settings::values.use_speed_limit.GetValue(), may_flush,
+                         target_fps, Settings::SpeedLimitEnabled(), may_flush,
                          std::chrono::duration<double, std::milli>(trace_waited - trace_start).count(),
                          trace_requested_ms, trace_sleep_ms, trace_slept_ms,
                          std::chrono::duration<double, std::milli>(end - trace_waited).count());
@@ -408,8 +458,15 @@ private:
     std::chrono::steady_clock::time_point last_flush{};
     std::chrono::steady_clock::time_point next_idle_gpu_check{};
     bool flush_pending{};
+    /// OpenHoistSlot's slot, while Hoist may still add to it (only the recording thread
+    /// touches it: it is dropped before its chunk goes to the worker).
+    std::shared_ptr<std::vector<HoistedCommand>> hoist_slot;
+    u64 hoist_pass_serial{};   ///< render_pass_serial of the pass the slot precedes
+    u64 hoist_record_serial{}; ///< record_serial right after the slot was recorded
+    bool hoist_awaits_pass{};  ///< The pass after the slot has not begun yet
     u64 record_serial{};    ///< Commands recorded
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
+    u64 recording_chunk{};
 
     class Command {
     public:
@@ -515,6 +572,9 @@ private:
     };
 
     /// Begins a render pass for the given framebuffer, optionally with clear values.
+    /// Whether a draw to `framebuffer` continues the active render pass instead of beginning one.
+    [[nodiscard]] bool ContinuesActivePass(const Framebuffer* framebuffer) const;
+
     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
                              const VkClearValue* clear_values, u32 clear_value_count);
 

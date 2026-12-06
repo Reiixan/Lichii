@@ -336,7 +336,6 @@ private:
     bool ConfirmChangeGame();
     bool ConfirmForceLockedExit();
     void RequestGameExit();
-    void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -532,6 +531,7 @@ private:
 
     void UpdateVolumeUI();
     void UpdateStatusBar();
+    void UpdateOnlineSpeedLock();
     void ToggleInGameMenu();
     void UpdateInGameGraphicsSummary();
     void UpdateGPUAccuracyButton();
@@ -594,6 +594,7 @@ private:
         bool using_global;
     };
     std::optional<SessionSpeedLimit> speed_limit_before_hotkeys;
+    bool online_speed_was_locked = false;
 
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
@@ -678,7 +679,10 @@ private:
     bool boot_in_progress = false;
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
+    QMetaObject::Connection library_launch_connection;
     bool close_pending = false;
+    // The "Close Lichii?" card while it is shown (ConfirmClose)
+    QPointer<QDialog> close_confirmation;
     // The path to the game currently running
     QString current_game_path;
     QString current_game_title;
@@ -693,17 +697,12 @@ private:
     QTimer mouse_hide_timer;
     QTimer update_input_timer;
 
-    QString startup_icon_theme;
-
     QActionGroup* game_size_actions;
 
     // Debugger panes
     ControllerDialog* controller_dialog = nullptr;
 
     QAction* actions_recent_files[max_recent_files_item];
-
-    // stores default icon theme search paths for the platform
-    QStringList default_theme_paths;
 
     HotkeyRegistry hotkey_registry;
 

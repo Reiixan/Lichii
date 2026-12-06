@@ -94,9 +94,10 @@ void NewUserDialog::setup(Common::UUID uuid, const std::string& username, const 
     badge->setCursor(Qt::PointingHandCursor);
     badge->setToolTip(ui->setAvatar->text());
     badge->setIcon(Spotlight::Icon(QStringLiteral("pencil-simple"), Spotlight::Color::OnAccent(), 14));
-    badge->setStyleSheet(QStringLiteral("QToolButton { background: #ff6b95; border: 2px solid #15161e;"
+    badge->setStyleSheet(QStringLiteral("QToolButton { background: #ff6b95; border: 2px solid %1;"
                                         " border-radius: 15px; }"
-                                        "QToolButton:hover { background: #ff8fae; }"));
+                                        "QToolButton:hover { background: #ff8fae; }")
+                             .arg(Spotlight::CssColor(Spotlight::Color::DialogSolid())));
     connect(badge, &QToolButton::clicked, this, &NewUserDialog::setAvatar);
 
     m_scene = new QGraphicsScene;

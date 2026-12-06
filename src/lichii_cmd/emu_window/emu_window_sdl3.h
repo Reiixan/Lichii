@@ -31,7 +31,12 @@ enum class MouseButton;
 // EDEN_NX2_HIDE_WINDOW=1 (anything but 0) creates the render window hidden and without focus, for unattended
 // test runs that must not cover or interrupt the desktop.
 inline SDL_WindowFlags Nx2HiddenWindowFlags() {
+    // =2: visible but never takes focus or keyboard input (test runs while someone uses the PC;
+    // drive it with EDEN_NX2_KEY_SCRIPT).
     const char* hide = std::getenv("EDEN_NX2_HIDE_WINDOW");
+    if (hide != nullptr && hide[0] == '2') {
+        return SDL_WINDOW_NOT_FOCUSABLE;
+    }
     return hide != nullptr && hide[0] != '0' ? SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE
                                                          : SDL_WindowFlags{0};
 }
@@ -92,6 +97,13 @@ protected:
 
     /// Called when user passes the fullscreen parameter flag
     void Fullscreen();
+
+    /// Creates the render window. With a --display <index> (>= 0) the window is created
+    /// centred on that display, so it never appears on another display first and fullscreen
+    /// sees the right one; an index naming no connected display falls back to the primary
+    /// display. With no index this is a plain SDL_CreateWindow.
+    SDL_Window* CreateRenderWindow(const char* title, SDL_WindowFlags flags, int display_index,
+                                   bool fullscreen);
 
     /// Called when a configuration change affects the minimal size of the window
     void OnMinimalClientAreaChangeRequest(std::pair<u32, u32> minimal_size) override;

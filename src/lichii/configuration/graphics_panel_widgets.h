@@ -6,10 +6,12 @@
 #include <optional>
 
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QUrl>
@@ -22,6 +24,8 @@
 namespace GraphicsPanel {
 
 using Spotlight::PillButton;
+using Spotlight::CssColor;
+using Spotlight::Color::Ink;
 using Spotlight::Color::Text;
 using Spotlight::Color::TextSecondary;
 
@@ -56,7 +60,7 @@ inline QHBoxLayout* Heading(const QString& title, const QString& subtitle = {},
     auto* row = new QHBoxLayout;
     row->setSpacing(14);
     if (!icon.isEmpty()) {
-        auto* tile = Surface(QStringLiteral("rgba(255,255,255,20)"), QStringLiteral("transparent"),
+        auto* tile = Surface(CssColor(Spotlight::Color::Fill()), QStringLiteral("transparent"),
                              Spotlight::Radius::Tile);
         tile->setFixedSize(44, 44);
         auto* tile_layout = new QHBoxLayout(tile);
@@ -96,14 +100,15 @@ inline QVBoxLayout* DialogLayout(QDialog* dialog, const QString& title, int card
 }
 
 inline QFrame* Group() {
-    return Surface(QStringLiteral("rgba(255,255,255,13)"), QStringLiteral("rgba(255,255,255,20)"),
-                   Spotlight::Radius::Panel + 2);
+    return Surface(CssColor(Spotlight::Color::FillFaint()),
+                   CssColor(Spotlight::Color::StrokeSubtle()), Spotlight::Radius::Panel + 2);
 }
 
 inline void Divider(QVBoxLayout* layout) {
     auto* divider = new QFrame;
     divider->setFixedHeight(1);
-    divider->setStyleSheet(QStringLiteral("background: rgba(255,255,255,18); border: 0;"));
+    divider->setStyleSheet(
+        QStringLiteral("background: %1; border: 0;").arg(CssColor(Spotlight::Color::Divider())));
     auto* inset = new QHBoxLayout;
     inset->setContentsMargins(18, 0, 18, 0);
     inset->addWidget(divider);
@@ -145,20 +150,22 @@ inline void StyleCombo(QComboBox* combo) {
     combo->setFont(Spotlight::Font(13, 600));
     combo->setFixedHeight(34);
     combo->setStyleSheet(
-        QStringLiteral("QComboBox { background: rgba(255,255,255,20); border: 1px solid "
+        QStringLiteral("QComboBox { background: %2; border: 1px solid "
                        "transparent; border-radius: %1px; padding: 0 31px 0 13px; }"
-                       "QComboBox:hover { background: rgba(255,255,255,31); }"
+                       "QComboBox:hover { background: %3; }"
                        "QComboBox:focus { border-color: #ff6b95; }"
-                       "QComboBox:disabled { color: rgba(255,255,255,115); "
-                       "background: rgba(255,255,255,9); }"
+                       "QComboBox:disabled { color: %4; "
+                       "background: %5; }"
                        "QComboBox::drop-down { width: 28px; border: 0; }")
-            .arg(Spotlight::Radius::Field));
+            .arg(Spotlight::Radius::Field)
+            .arg(CssColor(Ink(20)), CssColor(Ink(31)), CssColor(Ink(115)), CssColor(Ink(9))));
 }
 
 inline QString FieldStyle() {
-    return QStringLiteral("background: rgba(255,255,255,15); border: 1px solid "
-                          "rgba(255,255,255,31); border-radius: %1px; padding: 0 11px;")
-        .arg(Spotlight::Radius::Field);
+    return QStringLiteral("background: %2; border: 1px solid "
+                          "%3; border-radius: %1px; padding: 0 11px;")
+        .arg(Spotlight::Radius::Field)
+        .arg(CssColor(Ink(15)), CssColor(Ink(31)));
 }
 
 enum class Tone { Info, Ready, Warning, Error };
@@ -181,20 +188,20 @@ public:
     void SetMessage(const QString& text, Tone tone = Tone::Info, const QString& details = {}) {
         QString glyph = QStringLiteral("info");
         QColor tint = Spotlight::Color::TextSecondary();
-        QColor ink(255, 255, 255, 184);
-        QColor fill(255, 255, 255, 10);
+        QColor ink = Spotlight::Color::TextSoft();
+        QColor fill = Ink(10);
         QColor stroke = Spotlight::Color::StrokeSubtle();
         if (tone == Tone::Ready) {
             glyph = QStringLiteral("check-circle-fill");
-            tint = QColor(0x7e, 0xe2, 0xa8);
+            tint = Spotlight::Color::Success();
         } else if (tone == Tone::Warning) {
             glyph = QStringLiteral("warning-circle");
-            tint = QColor(0xff, 0xd3, 0x7a);
-            ink = QColor(0xff, 0xe7, 0xb3);
+            tint = Spotlight::Color::Warning();
+            ink = Spotlight::Color::WarningText();
         } else if (tone == Tone::Error) {
             glyph = QStringLiteral("warning-circle");
             tint = Spotlight::Color::AccentLight();
-            ink = QColor(0xff, 0xc2, 0xd2);
+            ink = Spotlight::Color::DestructiveText();
         }
         if (tone != Tone::Info) {
             fill = tint;
@@ -264,6 +271,8 @@ inline bool ConfirmDownload(QWidget* parent, const QString& title, const QString
 }
 
 class RuntimeProgress final : public QDialog {
+    Q_DECLARE_TR_FUNCTIONS(GraphicsPanel::RuntimeProgress)
+
 public:
     explicit RuntimeProgress(QWidget* parent, const QString& title, const QString& message,
                              const QString& cancel_text = {})
@@ -324,14 +333,33 @@ inline void ShowResult(QWidget* parent, const QString& title, const QString& tex
     dialog.exec();
 }
 
+/// The runtime card, painted with the dialog surface at paint time so it follows the background
+/// brightness while it is shown.
+class CardSurface final : public QFrame {
+public:
+    CardSurface() {
+        setObjectName(QStringLiteral("graphicsPanelCard"));
+        setStyleSheet(QStringLiteral("QFrame#graphicsPanelCard { background: transparent; }"));
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(Spotlight::Color::StrokeSubtle(), 1));
+        painter.setBrush(Spotlight::Color::DialogSolid());
+        const int radius = Spotlight::Radius::Card + 2;
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+    }
+};
+
 class RuntimeCard {
 public:
     RuntimeCard(QWidget* panel, const QString& title, const QString& subtitle,
                 const QString& icon) {
         auto* outer = new QVBoxLayout(panel);
         outer->setContentsMargins(0, 0, 0, 0);
-        auto* card = Surface(QStringLiteral("#15161e"), QStringLiteral("rgba(255,255,255,20)"),
-                             Spotlight::Radius::Card + 2);
+        auto* card = new CardSurface;
         outer->addWidget(card);
         auto* root = new QVBoxLayout(card);
         root->setContentsMargins(24, 24, 24, 24);

@@ -704,7 +704,7 @@ void Maxwell3D::CallConstBufferWords(Core::System& system, const u32* methods,
     }
     // As CallMethodFast for each word: the first may issue a deferred draw, before any upload.
     for (u32 i = 0; i < count; ++i) {
-        ProcessDirtyRegisters(methods[i], ProcessShadowRam(methods[i], arguments[i]));
+        ProcessDirtyRegisters<true>(methods[i], ProcessShadowRam(methods[i], arguments[i]));
     }
     if (!WriteBoundConstantBuffer(offset, values.data(), static_cast<u32>(bytes))) {
         if (VideoCommon::Nx2FastDraw::Enabled()) {
