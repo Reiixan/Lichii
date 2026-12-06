@@ -98,7 +98,7 @@ inline void ResetUniformStreamReuse() noexcept {
 template <class Runtime, class DeviceMemory>
 [[nodiscard]] bool BindSmallUniformReusing(Runtime& runtime, DeviceMemory& device_memory,
                                            size_t stage, u32 index, u32 binding_index,
-                                           u64 device_addr, u32 size) {
+                                           u64 device_addr, u32 size, bool verify_keeps = true) {
     using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
     if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
         index >= Reuse::NumSlots) {
@@ -108,13 +108,19 @@ template <class Runtime, class DeviceMemory>
     typename Reuse::Slot& slot = reuse.slots[stage][index];
     slot.device_addr = device_addr;
     if (slot.direct != 0) {
-        // A slot whose bytes change every bind: read straight into its bytes, no compare (from
-        // skolvolt 9267908a3d). The bytes stay the last bind's, for keeps and their verify.
-        --slot.direct;
-        device_memory.ReadBlockUnsafe(device_addr, slot.bytes.data(), size);
+        // Keeps use the allocation, not its CPU copy. The next comparison and the verifier
+        // still need the previous bind's bytes.
+        const bool snapshot = --slot.direct == 0 || verify_keeps;
+        if (snapshot) {
+            device_memory.ReadBlockUnsafe(device_addr, slot.bytes.data(), size);
+        }
         slot.size = size;
         const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
-        std::memcpy(span.data(), slot.bytes.data(), size);
+        if (snapshot) {
+            std::memcpy(span.data(), slot.bytes.data(), size);
+        } else {
+            device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
+        }
         slot.ref = runtime.LastStreamUniformRef();
         slot.tick = runtime.CurrentTick();
         return true;
@@ -181,7 +187,7 @@ template <class Runtime>
 }
 
 /// EDEN_NX2_UBO_KEEP_VERIFY: whether guest memory still holds the bytes the slot's last
-/// bind read from the range RebindKeptUniform would reuse.
+/// bind read from the range RebindKeptUniform would reuse, with `verify_keeps` enabled.
 template <class Runtime, class DeviceMemory>
 [[nodiscard]] bool KeptUniformHolds(DeviceMemory& device_memory, size_t stage, u32 index,
                                     u64 device_addr, u32 size) {

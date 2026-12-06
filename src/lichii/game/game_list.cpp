@@ -48,11 +48,13 @@
 #include "lichii/game/search_field.h"
 #include "lichii/main_window.h"
 #include "lichii/shader_warm_dialog.h"
+#include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/util/controller_navigation.h"
 #include "lichii/util/icon_search.h"
+#include "lichii/util/steamgriddb.h"
 #include "lichii/util/util.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/game_list_p.h"
@@ -200,8 +202,9 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
                 QCoreApplication::postEvent(m_currentView, event);
             });
 
+    connect(item_model, &GameListModel::RowsReady, this, &GameList::OnRowsReady);
     connect(item_model, &GameListModel::PopulatingCompleted, this,
-            &GameList::OnPopulatingCompleted);
+            &GameList::PopulatingCompleted);
 
     connect(item_model, &GameListModel::ShowList, this, &GameList::ShowList);
     connect(item_model, &GameListModel::SaveConfig, this, &GameList::SaveConfig);
@@ -381,6 +384,9 @@ void GameList::PlaySingleResult() {
 }
 
 void GameList::ShowSelectedGameMenu(const QPoint& position) {
+    if (IsVerifyingVisibleRows()) {
+        return;
+    }
     const auto game = SelectedGame();
     if (!game.isValid()) {
         return;
@@ -393,7 +399,11 @@ void GameList::ShowSelectedGameMenu(const QPoint& position) {
 }
 
 bool GameList::IsPopulating() const {
-    return m_populating;
+    return m_populating || item_model->IsVerifying();
+}
+
+bool GameList::IsVerifyingVisibleRows() const {
+    return !m_populating && item_model->IsVerifying();
 }
 
 void GameList::OnPopulate() {
@@ -573,43 +583,10 @@ void GameList::UpdateLibrary() {
     emit LibraryChanged(SelectedGame(), result_count);
 }
 
-void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
-    // Watcher updates
-    auto* watcher = item_model->GetWatcher();
-    auto current_watch_list = watcher->directories();
-
-    constexpr qsizetype LIMIT_WATCH_DIRECTORIES = 5000;
-    constexpr int SLICE_SIZE = 25;
-
-    QStringList to_remove, to_add;
-
-    const auto slice = [&](const QStringList& list, std::function<void(const QStringList&)> callback) {
-        const int len = (std::min)(list.size(), LIMIT_WATCH_DIRECTORIES);
-        for (int i = 0; i < len; i += SLICE_SIZE) {
-            auto chunk = list.mid(i, SLICE_SIZE);
-            if (!chunk.isEmpty()) {
-                callback(chunk);
-            }
-        }
-    };
-
-    // remove any paths not in the new watch list
-    for (const auto& path : std::as_const(current_watch_list)) {
-        if (!watch_list.contains(path)) {
-            to_remove.emplaceBack(path);
-        }
-    }
-
-    slice(to_remove, [watcher](const QStringList& chunk) { watcher->removePaths(chunk); });
-
-    // add any paths not in the old watch list
-    for (const auto& path : std::as_const(watch_list)) {
-        if (!current_watch_list.contains(path)) {
-            to_add.emplaceBack(path);
-        }
-    }
-
-    slice(to_add, [watcher](const QStringList& chunk) { watcher->addPaths(chunk); });
+void GameList::OnRowsReady() {
+    grid_view->SetFolderRow(item_model->HasLibraryFolderNames());
+    carousel_view->SetFolderRow(item_model->HasLibraryFolderNames());
+    UpdateIconSizes();
 
     m_populating = false;
     m_currentView->setEnabled(true);
@@ -625,7 +602,6 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
     }
     artwork_saved.clear();
 
-    emit PopulatingCompleted();
     QueueArtworkLookups();
 }
 
@@ -647,7 +623,31 @@ QString GameList::GameTitle(u64 program_id) const {
 }
 
 void GameList::QueueArtworkLookups() {
-    if (UISettings::values.steamgriddb_api_key.GetValue().empty()) {
+    if (!UISettings::values.steamgriddb_auto_art.GetValue()) {
+        // Automatic lookups are dropped, and running ones save nothing; lookups the user asked
+        // for still run. Turning it back on looks the dropped games up again.
+        artwork_queue.removeIf([this](const ArtworkLookup& queued) {
+            if (queued.forced) {
+                return false;
+            }
+            // A running forced lookup keeps the newest entry, which a rename looks for.
+            if (artwork_newest.value(queued.program_id) == queued.serial &&
+                !artwork_forced.contains(queued.program_id)) {
+                artwork_newest.remove(queued.program_id);
+            }
+            artwork_attempted.remove(queued.program_id);
+            return true;
+        });
+        QSet<u64> forced_ids = artwork_forced;
+        for (const auto& queued : artwork_queue) {
+            forced_ids.insert(queued.program_id);
+        }
+        for (const u64 program_id : artwork_newest.keys()) {
+            if (!forced_ids.contains(program_id)) {
+                artwork_newest.remove(program_id);
+                artwork_attempted.remove(program_id);
+            }
+        }
         return;
     }
     const std::function<void(const QStandardItem*)> visit = [&](const QStandardItem* parent) {
@@ -655,11 +655,13 @@ void GameList::QueueArtworkLookups() {
             const QStandardItem* item = parent->child(row);
             if (item->data(GameListItem::TypeRole).value<GameListItemType>() ==
                 GameListItemType::Game) {
+                const u64 program_id = item->data(GameListItemPath::ProgramIdRole).toULongLong();
+                const QString title = item->data(GameListItemPath::TitleRole).toString();
                 // Games with an icon in the file or custom artwork already have a picture.
                 if (!item->data(GameListItemPath::HasIconRole).toBool()) {
-                    QueueArtworkLookup(item->data(GameListItemPath::ProgramIdRole).toULongLong(),
-                                       item->data(GameListItemPath::TitleRole).toString(), false);
+                    QueueArtworkLookup(program_id, title, false);
                 }
+                Spotlight::HeroArt::Instance().Prefetch(program_id, title);
             } else {
                 visit(item);
             }
@@ -670,7 +672,9 @@ void GameList::QueueArtworkLookups() {
 
 void GameList::QueueArtworkLookup(u64 program_id, const QString& title, bool forced) {
     const std::string& key = UISettings::values.steamgriddb_api_key.GetValue();
-    if (program_id == 0 || title.trimmed().isEmpty() || key.empty()) {
+    if (program_id == 0 || title.trimmed().isEmpty() ||
+        (!forced && (!UISettings::values.steamgriddb_auto_art.GetValue() ||
+                     SteamGridDb::ArtworkDeclined(program_id)))) {
         return;
     }
     // A new key gives the games looked up with the old one another try.
@@ -722,11 +726,18 @@ void GameList::StartArtworkLookups() {
                 artwork_forced.remove(lookup.program_id);
             }
             // An automatic lookup only fills a game without artwork: artwork the user set while
-            // it ran stays.
+            // it ran stays. Once automatic artwork was turned off it saves nothing, and the game
+            // is looked up again when it is turned back on.
+            const bool auto_off =
+                !lookup.forced && !UISettings::values.steamgriddb_auto_art.GetValue();
+            if (auto_off && newest) {
+                artwork_attempted.remove(lookup.program_id);
+            }
             std::error_code ec;
             const bool artwork_added =
                 !lookup.forced &&
-                std::filesystem::exists(QtCommon::Game::CustomArtworkPath(lookup.program_id), ec);
+                (auto_off ||
+                 std::filesystem::exists(QtCommon::Game::CustomArtworkPath(lookup.program_id), ec));
             // A lookup whose key was cleared or replaced while it ran saves nothing.
             const bool key_current =
                 lookup.key == UISettings::values.steamgriddb_api_key.GetValue();
@@ -734,11 +745,15 @@ void GameList::StartArtworkLookups() {
                 key_current) {
                 if (QtCommon::Game::SaveCustomArtwork(lookup.program_id, result.image)) {
                     LOG_INFO(Frontend, "SteamGridDB artwork saved for {:016X}", lookup.program_id);
+                    if (lookup.forced) {
+                        SteamGridDb::SetArtworkDeclined(lookup.program_id, false);
+                    }
                     artwork_saved.insert(lookup.program_id);
                     ShowCustomArtwork(lookup.program_id);
                 }
             } else if (newest && result.status != ArtworkLookupStatus::Found &&
                        result.status != ArtworkLookupStatus::Cancelled &&
+                       result.status != ArtworkLookupStatus::ProxyUnavailable &&
                        !artwork_failure_logged) {
                 // A found picture that was dropped is no failure, and neither is the result of a
                 // lookup replaced by a newer one, so the one log stays free.
@@ -766,8 +781,10 @@ void GameList::StartArtworkLookups() {
         const bool prefer_newest = (lookup.program_id >> 56) == 0x04;
         watcher->setFuture(QtConcurrent::run(
             &artwork_pool, [title = lookup.title.toStdString(), key = lookup.key,
-                            cancel = artwork_cancel, prefer_newest] {
-                return LookUpSteamGridDbArtwork(title, key, *cancel, prefer_newest);
+                            cancel = artwork_cancel, prefer_newest, program_id = lookup.program_id] {
+                return LookUpSteamGridDbArtwork(title, key, *cancel, prefer_newest,
+                                                SteamGridDbArt::Square,
+                                                SteamGridDb::ChosenGame(program_id));
             }));
     }
 }
@@ -849,9 +866,14 @@ void GameList::SetGameTitle(u64 program_id, const QString& title) {
     const bool forced = artwork_forced.contains(program_id);
     artwork_newest.remove(program_id);
     artwork_forced.remove(program_id);
-    // An automatic lookup only fills a game that still has no artwork.
+    // An automatic lookup only fills a game that still has no artwork. One dropped because
+    // automatic artwork is off runs again when it is turned back on.
+    if (!forced && !UISettings::values.steamgriddb_auto_art.GetValue()) {
+        artwork_attempted.remove(program_id);
+        return;
+    }
     std::error_code ec;
-    if (search_title.isEmpty() || UISettings::values.steamgriddb_api_key.GetValue().empty() ||
+    if (search_title.isEmpty() ||
         (!forced && std::filesystem::exists(QtCommon::Game::CustomArtworkPath(program_id), ec))) {
         return;
     }
@@ -862,6 +884,10 @@ void GameList::SetGameTitle(u64 program_id, const QString& title) {
 }
 
 void GameList::OnCustomArtworkChanged(u64 program_id) {
+    // Artwork the user removed is not looked up again on its own.
+    std::error_code ec;
+    SteamGridDb::SetArtworkDeclined(
+        program_id, !std::filesystem::exists(QtCommon::Game::CustomArtworkPath(program_id), ec));
     // A running lookup's result is dropped and a waiting one is not started.
     artwork_newest.remove(program_id);
     artwork_forced.remove(program_id);
@@ -869,12 +895,29 @@ void GameList::OnCustomArtworkChanged(u64 program_id) {
         [program_id](const ArtworkLookup& queued) { return queued.program_id == program_id; });
 }
 
-void GameList::RefreshGameDirectory() {
-    item_model->RefreshGameDirectory();
+void GameList::RefreshPresentation() {
+    tree_view->UpdateColumnVisibility();
+    UpdateIconSizes();
+    ApplyFilter();
+    m_currentView->viewport()->update();
+    QueueArtworkLookups();
 }
 
-void GameList::RefreshExternalContent() {
-    item_model->RefreshExternalContent();
+void GameList::RefreshContent(bool reload_keys) {
+    item_model->RefreshContent(reload_keys);
+}
+
+void GameList::InvalidateCache() {
+    item_model->InvalidateCache();
+}
+
+void GameList::RefreshPath(const QString& path) {
+    item_model->QueuePathChange(path);
+}
+
+void GameList::UpdatePlayTime(u64 program_id) {
+    item_model->UpdatePlayTime(program_id);
+    UpdateLibrary();
 }
 
 void GameList::UpdateIconSizes() {
@@ -1057,7 +1100,6 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
     QMenu* artwork = group(*more, tr("Artwork"), u"image");
     artwork->menuAction()->setVisible(program_id != 0);
     QAction* lookup_artwork = artwork->addAction(tr("Look up artwork on SteamGridDB"));
-    lookup_artwork->setEnabled(!UISettings::values.steamgriddb_api_key.GetValue().empty());
     if (program_id != 0 && program_id == reportable_program_id) {
         auto* report = add(*more, tr("Submit compatibility report…"), u"bug");
         connect(report, &QAction::triggered, this,

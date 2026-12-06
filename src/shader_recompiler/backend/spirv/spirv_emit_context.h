@@ -171,6 +171,8 @@ struct CooperativeHmmaTypes {
     Id matrix_a{};
     Id matrix_b{};
     Id matrix_c{};
+    Id matrix_f32{}; ///< The fp32 accumulator of 8x8 tiles, unset for the other shapes
+    Id product{};    ///< The type multiply-adds return
 };
 
 class EmitContext final : public Sirit::Module {
@@ -342,6 +344,7 @@ public:
     u32 rescaling_textures_member_index{};
     u32 rescaling_images_member_index{};
     u32 rescaling_downfactor_member_index{};
+    u32 mesh_base_member_index{};
     u32 texture_rescaling_index{};
     u32 image_rescaling_index{};
 
@@ -419,9 +422,11 @@ public:
 
     std::array<Id, 2> software_matrix_functions{};
     std::optional<CooperativeHmmaTypes> cooperative_hmma; ///< Set when a program lowers HMMA to it
-    /// Set when HMMA runs on 16x16x16 matrices: each 32-lane subgroup owns 384 words of shared
-    /// memory from this word (A, B and C/D tiles of 16x16 fp16, 128 words each).
+    /// Set when HMMA runs through shared memory on 16x16x16 matrices or 8x8 tiles: each 32-lane
+    /// subgroup owns 384 words (16x16x16: A, B and C/D of 16x16 fp16) or 256 words (8x8 tiles:
+    /// 16x16 A, 16x8 B and C/D) of shared memory from this word.
     std::optional<u32> tensor_scratch_word;
+    u32 tensor_scratch_warps{}; ///< The 32-lane warps tensor_scratch_word reserves for
     Id tensor_subgroup_id{};
     /// Set when the software matrix helpers stage their operands in shared memory: 48 uvec4 a
     /// 32-lane subgroup, A's 16 rows then B's 8 columns, 2 uvec4 each.
@@ -470,6 +475,8 @@ public:
     Id mesh_task_args_buffer{};
     Id mesh_task_lookup{};
     Id mesh_group_index{};
+
+    Id compute_mesh_prologue{};
     /// NumWorkgroups of a native mesh program (Profile::has_broken_mesh_user_sgprs only).
     Id mesh_num_workgroups{};
 
@@ -516,13 +523,16 @@ private:
     void DefineStorageBuffers(const Info& info, u32& binding);
     void DefineTextureBuffers(const Info& info, u32& binding);
     void DefineImageBuffers(const Info& info, u32& binding);
-    void DefineTextures(const Info& info, u32& binding, u32& scaling_index);
+    void DefineTextures(const Info& info, u32& binding, u32& separate_binding, u32& scaling_index);
     void DefineImages(const Info& info, u32& binding, u32& scaling_index);
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
     void DefineGlobalMemoryFunctions(const IR::Program& program);
     void DefineRescalingInput(const Info& info);
-    void DefineRescalingInputPushConstant();
+    bool UsesMeshPushConstants() const noexcept {
+        return runtime_info.mesh_as_compute || runtime_info.mesh_primitive_id_base;
+    }
+    void DefineRescalingInputPushConstant(bool mesh_render_area = false);
     void DefineRescalingInputUniformConstant();
     void DefineRenderArea(const Info& info);
 
@@ -531,6 +541,7 @@ private:
     void DefineMesh(const IR::Program& program);
     void DefineMeshEmulationOutput();
     void DefineMeshTaskLookup();
+    void DefineComputeMeshPrologue();
 };
 
 } // namespace Shader::Backend::SPIRV

@@ -501,6 +501,17 @@ VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memor
 
 } // Anonymous namespace
 
+VkFlags AllocatorCreateFlags(bool memory_budget, bool buffer_device_address) {
+    VmaAllocatorCreateFlags flags = 0;
+    if (memory_budget) {
+        flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+    }
+    if (buffer_device_address) {
+        flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    }
+    return flags;
+}
+
 void Device::RemoveExtension(bool& extension, const std::string& extension_name) {
     extension = false;
     loaded_extensions.erase(extension_name);
@@ -1023,13 +1034,8 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     functions.vkAllocateMemory = TimedAllocateMemory;
     functions.vkFreeMemory = TimedFreeMemory;
 
-    VmaAllocatorCreateFlags flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT;
-    if (extensions.memory_budget) {
-        flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
-    }
-    if (extensions.buffer_device_address) {
-        flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
-    }
+    const VmaAllocatorCreateFlags flags =
+        AllocatorCreateFlags(extensions.memory_budget, extensions.buffer_device_address);
     // EDEN_NX2_VRAM_LIMIT_MIB: VMA fails allocations past the limit, like a smaller card.
     std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_size_limits;
     heap_size_limits.fill(VK_WHOLE_SIZE);
@@ -2332,6 +2338,25 @@ void Device::RemoveUnsuitableExtensions() {
             properties.subgroup_size_control.maxSubgroupSize == GuestWarpSize;
         cooperative_hmma_16x16x16 =
             usable && has_shape(16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+        // Apple GPUs through MoltenVK have 8x8x8 shapes only. HMMA then runs on 8x8 tiles with
+        // fp16 inputs and an fp32 accumulator, which it rounds to fp16 as Ampere does. Other
+        // drivers keep the paths above.
+        cooperative_hmma_8x8x8 =
+            usable && driver_id == VK_DRIVER_ID_MOLTENVK &&
+            std::ranges::any_of(shapes,
+                                [](const VkCooperativeMatrixPropertiesKHR& shape) {
+                                    return shape.MSize == 8 && shape.NSize == 8 &&
+                                           shape.KSize == 8 &&
+                                           shape.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                           shape.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                           shape.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                           shape.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                           shape.saturatingAccumulation == VK_FALSE &&
+                                           shape.scope == VK_SCOPE_SUBGROUP_KHR;
+                                }) &&
+            // Apple GPUs run compute shaders in 32-lane SIMD-groups. MoltenVK cannot require a
+            // subgroup size and reports 4 as its guess of the minimum.
+            properties.subgroup_properties.subgroupSize == GuestWarpSize;
         const auto has_fp32_result_shape = [&](VkComponentTypeKHR input) {
             return std::ranges::any_of(shapes, [=](const VkCooperativeMatrixPropertiesKHR& shape) {
                 return shape.MSize == 16 && shape.NSize == 16 && shape.KSize == 16 &&
@@ -2344,7 +2369,8 @@ void Device::RemoveUnsuitableExtensions() {
         };
         fp8_matrix_shapes = has_fp32_result_shape(VK_COMPONENT_TYPE_FLOAT16_KHR) &&
                             has_fp32_result_shape(VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT);
-        extensions.cooperative_matrix = cooperative_hmma_16x8x16 || cooperative_hmma_16x16x16;
+        extensions.cooperative_matrix =
+            cooperative_hmma_16x8x16 || cooperative_hmma_16x16x16 || cooperative_hmma_8x8x8;
         features.cooperative_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         RemoveExtensionFeatureIfUnsuitable(extensions.cooperative_matrix,
                                            features.cooperative_matrix,

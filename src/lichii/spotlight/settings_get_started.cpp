@@ -55,7 +55,7 @@ QString FirmwareVersion(Core::System& system) {
         return {};
     }
     const auto [firmware, result] = FirmwareManager::GetFirmwareVersion(system);
-    return result.IsError() ? QString{} : QString::fromUtf8(firmware.display_version.data());
+    return result.IsError() ? QString{} : QString::fromStdString(firmware.DisplayVersion());
 }
 
 bool IsKeyboardFocus(const QFocusEvent* event) {
@@ -406,7 +406,7 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
     setWindowTitle(tr("Get Started"));
     setStyleSheet(
         QStringLiteral("QWidget[spotlightTransparent=true] { background: transparent; }"));
-    setWindowFlag(Qt::FramelessWindowHint, ClientFrame);
+    UseClientFrame(this);
     setGeometry(parent->geometry());
     FadeInOnShow(this);
 
@@ -559,7 +559,7 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
     bar_column->addLayout(bar_row);
     bar_column->addStretch();
     title_bar = bar;
-    if constexpr (ClientFrame) {
+    if (ClientFrame()) {
         edges = new FrameEdges(this);
     }
 
@@ -782,15 +782,19 @@ bool GetStarted::StepDone(int step) const {
 
 void GetStarted::paintEvent(QPaintEvent*) {
     QPainter painter(this);
-    QLinearGradient backdrop(SidebarWidth, 0, SidebarWidth + (width() - SidebarWidth) * 0.3,
+    const QList<QColor> colors{Color::SettingsTop(), Color::SettingsBottom(),
+                               Color::SettingsSidebar(), Color::SettingsSidebarBottom()};
+    backdrop.Draw(painter, colors, [&](QPainter& image) {
+        QLinearGradient fill(SidebarWidth, 0, SidebarWidth + (width() - SidebarWidth) * 0.3,
                              height());
-    backdrop.setColorAt(0, Color::SettingsTop());
-    backdrop.setColorAt(1, Color::SettingsBottom());
-    painter.fillRect(rect(), backdrop);
-    QLinearGradient sidebar(0, 0, 0, height());
-    sidebar.setColorAt(0, Color::SettingsSidebar());
-    sidebar.setColorAt(0.55, Color::SettingsSidebarBottom());
-    painter.fillRect(QRect(0, 0, SidebarWidth, height()), sidebar);
+        fill.setColorAt(0, colors[0]);
+        fill.setColorAt(1, colors[1]);
+        image.fillRect(rect(), fill);
+        QLinearGradient sidebar(0, 0, 0, height());
+        sidebar.setColorAt(0, colors[2]);
+        sidebar.setColorAt(0.55, colors[3]);
+        image.fillRect(QRect(0, 0, SidebarWidth, height()), sidebar);
+    });
     painter.setPen(Color::Divider());
     painter.drawLine(SidebarWidth - 1, 0, SidebarWidth - 1, height());
 }
@@ -813,5 +817,20 @@ void GetStarted::keyPressEvent(QKeyEvent* event) {
     }
     QDialog::keyPressEvent(event);
 }
+
+#ifdef Q_OS_WIN
+bool GetStarted::event(QEvent* event) {
+    WindowsWindowFrame::HandleEvent(*this, event);
+    return QDialog::event(event);
+}
+
+bool GetStarted::nativeEvent(const QByteArray& event_type, void* message, qintptr* result) {
+    if (event_type == QByteArrayLiteral("windows_generic_MSG") && ClientFrame() &&
+        window_frame.HandleMessage(*this, message, result)) {
+        return true;
+    }
+    return QDialog::nativeEvent(event_type, message, result);
+}
+#endif
 
 } // namespace Spotlight
