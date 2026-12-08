@@ -57,8 +57,8 @@ struct PerformancePreset {
 inline constexpr std::array PerformancePresets{
     PerformancePreset{Settings::ResolutionSetup::Res3_4X, Settings::ScalingFilter::Bilinear,
                       Settings::AntiAliasing::None, false},
-    PerformancePreset{Settings::ResolutionSetup::Res1X, Settings::ScalingFilter::ScaleForce,
-                      Settings::AntiAliasing::None, false},
+    PerformancePreset{Settings::ResolutionSetup::Res1X, Settings::ScalingFilter::Fsr3,
+                      Settings::AntiAliasing::Fxaa, false},
     PerformancePreset{Settings::ResolutionSetup::Res2X, Settings::ScalingFilter::Fsr,
                       Settings::AntiAliasing::Smaa, false},
 };
@@ -97,8 +97,10 @@ struct AdvancedSection {
     QString hint;
     int column = 0;
     QStringList items;
-    /// The chip that scrolls to this section; sections sharing a chip label share one chip.
+    /// The tab this section belongs to; sections sharing a chip label show together.
     QString chip;
+    /// Sits at the right of the section's title, such as an "Add folder" button.
+    QWidget* action = nullptr;
 };
 
 /// A rounded message line with an icon, tinted by its tone. An empty message hides it.
@@ -142,8 +144,11 @@ public:
     /// Adds the category's hand-built Advanced rows the first time its Advanced view is built.
     void SetAdvancedBuilder(int category, std::function<void()> build);
     void AddBlock(int category, QWidget* widget, QString search_label, bool advanced = false);
-    /// Shows an existing settings page as Spotlight rows, built when first needed. The page stays
-    /// hidden and keeps its own load and apply logic; the rows edit its controls.
+    /// Shows an existing settings page as Spotlight rows, built when first needed. `make` creates
+    /// or returns the page the first time its rows are needed. The page stays hidden and keeps its
+    /// own load and apply logic; the rows edit its controls.
+    void AddPage(int category, std::function<QWidget*()> make, const QString& name,
+                 bool advanced = true);
     void AddPage(int category, QWidget* page, const QString& name, bool advanced = true);
     /// Lays the category's Advanced view out in these sections. Rows of its advanced pages that
     /// match no item and are not in `removed` collect under "More".
@@ -152,6 +157,11 @@ public:
     /// Adds a hand-built row to the Advanced section that lists `key`.
     QLabel* AddAdvancedRow(int category, const QString& key, const QString& title,
                            const QString& description, QWidget* control);
+    /// Adds a hand-built widget, such as a list or a card grid, to the section that lists `key`.
+    bool AddAdvancedWidget(int category, const QString& key, QWidget* widget,
+                           const QString& search_text);
+    void AddAdvancedNote(int category, const QString& key, const QString& text,
+                         const QAbstractButton* toggle = nullptr);
     void SetCategory(int category);
     void ShowAdvancedPage(int category, QWidget* page);
     void SetFooter(QWidget* widget);
@@ -172,6 +182,8 @@ public:
     static QAbstractButton* Manage(const QString& text = {});
     /// Indents a row AddRow made under the one before it, with an elbow.
     static void NestRow(QLabel* detail);
+    /// The row AddRow made around the detail label it returned.
+    static QWidget* RowOf(QLabel* detail);
     static ConfigurationShared::Widget* Editor(QWidget* page,
                                                const Settings::BasicSetting& setting);
     static QWidget* BindSetting(ConfigurationShared::Widget* source);
@@ -209,7 +221,8 @@ private:
         bool advanced;
     };
     struct Page {
-        QWidget* source;
+        std::function<QWidget*()> make;
+        QWidget* source = nullptr;
         QString name;
         bool advanced;
         QWidget* anchor = nullptr;
@@ -241,6 +254,7 @@ private:
         bool advanced_only = false;
         QString advanced_subtitle;
         QHash<QString, QWidget*> chip_groups;
+        QString active_chip;
         int advanced_pages = 0;
         QList<AdvancedSection> sections;
         QHash<QString, Slot> slot_map;
@@ -257,18 +271,17 @@ private:
 
     void Build(int category, bool with_advanced);
     void BuildPage(int category, Page& page);
+    static QWidget* Source(Page& page);
     void BuildSections(int category);
     QWidget* AdvancedArea(int category);
     QVBoxLayout* NewSection(int category, const QString& title, const QString& hint, int column,
-                            const QString& chip);
+                            const QString& chip, QWidget* action = nullptr);
     QLabel* PlaceRow(int category, const Slot& slot, const QString& title,
                      const QString& description, const QString& tooltip, QWidget* control);
     bool HasAdvanced(int category) const;
     QString SearchContext(const Category& entry, const QWidget* row, bool advanced) const;
     bool ShowsAdvanced(int category) const;
-    void UpdateMode();
     bool RefreshCategory(int category);
-    void UpdateAdvanced();
     void UpdateSearch();
 
     QWidget* navigation;
@@ -288,10 +301,6 @@ private:
     QLabel* empty;
     QLabel* game_icon = nullptr;
     QLabel* game_title = nullptr;
-    QAbstractButton* everyday_mode;
-    QAbstractButton* advanced_mode;
-    QWidget* mode_switch;
-    bool show_advanced = false;
     QList<Category> categories;
     int current_category = -1;
     int unfiltered_category = -1;

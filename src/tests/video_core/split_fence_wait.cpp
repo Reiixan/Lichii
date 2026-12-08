@@ -193,6 +193,55 @@ TEST_CASE("Immediate fence waits still submit outstanding work", "[video_core][s
     REQUIRE(callback.load());
 }
 
+TEST_CASE("A forced fence wait under Immediate fences waits for the fences before it",
+          "[video_core][split_fence_wait]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    Cache texture, buffer, query;
+    Submission submission;
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT { Settings::values.gpu_fence_behavior.SetValue(previous); };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Immediate);
+
+    // The host GPU "runs behind": the fencing thread's first wait holds until the gate opens.
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool gate_open = false;
+    std::atomic<bool> first_wait{true};
+    const auto open_gate = [&] {
+        {
+            std::scoped_lock lock{gate_mutex};
+            gate_open = true;
+        }
+        gate_cv.notify_all();
+    };
+    {
+        FenceManager manager{rasterizer, gpu, texture, buffer, query, submission};
+        std::future<void> waiter;
+        // Declared after the manager and the waiter: the gate opens before either is destroyed
+        // (both wait for it), also when a REQUIRE below throws.
+        SCOPE_EXIT { open_gate(); };
+        manager.on_wait = [&] {
+            if (first_wait.exchange(false)) {
+                std::unique_lock lock{gate_mutex};
+                gate_cv.wait(lock, [&] { return gate_open; });
+            }
+        };
+        manager.SignalFence([] {});
+
+        waiter = std::async(std::launch::async, [&] { manager.WaitPendingFences(true); });
+        // Before the fix the forced wait's own callback ran inside SignalFence, so it returned at
+        // once while the earlier fence's GPU work was still running.
+        REQUIRE(waiter.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
+        open_gate();
+        REQUIRE(waiter.wait_for(std::chrono::seconds{2}) == std::future_status::ready);
+        REQUIRE_FALSE(first_wait.load());
+        REQUIRE_FALSE(submission.timed_out.load());
+    }
+}
+
 TEST_CASE("Destroying the fence manager wakes a fencing thread about to sleep",
           "[video_core][split_fence_wait]") {
     ScopedSystemTestContext context;

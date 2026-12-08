@@ -358,3 +358,32 @@ TEST_CASE("Device unmaps wait for deferred page count changes", "[memory_manager
     unmapper.join();
     REQUIRE(unmapped);
 }
+
+TEST_CASE("IsRangeUnbackedZero distinguishes unbacked zeros from kept writes", "[memory_manager]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    NullRasterizer rasterizer;
+    constexpr u64 big_page_bits = 16;
+    constexpr u64 big_page = 1ULL << big_page_bits;
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, big_page_bits};
+    memory.BindRasterizer(&rasterizer);
+
+    constexpr GPUVAddr window = 0x5000'0000;
+    constexpr DAddr dev = 0x1000'0000;
+    // Completely unmapped GMMU range reads as unbacked zero.
+    REQUIRE(memory.IsRangeUnbackedZero(window, 2 * big_page));
+
+    // Mapped to unbacked device pages (like a lazy Switch 2 GPU-only region): still unbacked zero.
+    memory.Map(window, dev, 2 * big_page, Tegra::PTEKind::PITCH, true);
+    REQUIRE(memory.IsRangeUnbackedZero(window, 2 * big_page));
+
+    // Once a non-zero kept write lands on a page in the range, IsRangeUnbackedZero must return false.
+    device_memory.KeepWrites(dev + big_page, 0x1000);
+    const u32 marker = 0x12345678;
+    REQUIRE(device_memory.WriteKept(dev + big_page, &marker, sizeof(marker)));
+    REQUIRE_FALSE(memory.IsRangeUnbackedZero(window, 2 * big_page));
+    REQUIRE_FALSE(memory.IsRangeUnbackedZero(window + big_page, 0x1000));
+    REQUIRE(memory.IsRangeUnbackedZero(window, big_page));
+}

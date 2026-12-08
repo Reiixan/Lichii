@@ -7,9 +7,13 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -27,6 +31,7 @@
 #include "common/settings.h"
 #include "shader_recompiler/byte_addressed_image.h"
 #include "shader_recompiler/exception.h"
+#include "shader_recompiler/typeless_read_format.h"
 
 #include <atomic>
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -42,12 +47,15 @@
 #include "video_core/renderer_vulkan/framebuffer_limits.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
+#include "video_core/renderer_vulkan/vk_depth_stencil_download.h"
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/compatible_formats.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/formatter.h"
+#include "video_core/texture_cache/image_pool.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/dlss_contract.h"
@@ -566,8 +574,8 @@ constexpr std::array<VkFormat, 2> OpaqueAstcViewFormats{VK_FORMAT_BC1_RGBA_UNORM
     return HugeAstcHostFormat(device, info);
 }
 
-// Finished decode images wait for the next texture of their shape, up to this much memory.
-constexpr u64 MaxFreeTranscodeBytes = u64{256} << 20;
+// Finished fallback decode images wait for the next texture of their shape, up to this much memory.
+constexpr u64 MaxFreeTranscodeBytes = u64{64} << 20;
 
 // ASTC that the GPU decodes and re-compresses to BC1/BC3 itself (TranscodeAstcToBcn): no CPU
 // decode, so streamed textures are ready the frame they are first used instead of seconds later.
@@ -727,11 +735,99 @@ constexpr u64 MaxFreeTranscodeBytes = u64{256} << 20;
     return image_ci;
 }
 
+[[nodiscard]] VideoCommon::TransientImageReuseKey MakeTransientImageReuseKey(
+    const Device& device, const ImageInfo& info, std::span<const VkFormat> view_formats) {
+    if (info.is_sparse || info.type != ImageType::e2D || info.size.width == 0 ||
+        info.size.height == 0 || info.size.depth != 1) {
+        return {};
+    }
+    if (device.DisablesColorCompression() &&
+        VideoCore::Surface::GetFormatType(info.format) ==
+            VideoCore::Surface::SurfaceType::ColorTexture) {
+        return {};
+    }
+    VkImageCreateInfo image_ci = MakeImageCreateInfo(device, info);
+    u64 view_formats_hash = 0;
+    if (view_formats.size() > 1) {
+        image_ci.flags |=
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        const bool has_storage_compatible_view =
+            std::any_of(view_formats.begin(), view_formats.end(), [&device](VkFormat view_format) {
+                return device.IsFormatSupported(view_format, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+                                                FormatType::Optimal);
+            });
+        if (has_storage_compatible_view) {
+            image_ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+        view_formats_hash = 14695981039346656037ULL ^ static_cast<u64>(view_formats.size());
+        for (const VkFormat vf : view_formats) {
+            view_formats_hash ^= static_cast<u64>(vf);
+            view_formats_hash *= 1099511628211ULL;
+        }
+    }
+    return VideoCommon::TransientImageReuseKey{
+        .format = static_cast<u32>(image_ci.format),
+        .width = image_ci.extent.width,
+        .height = image_ci.extent.height,
+        .layers = image_ci.arrayLayers,
+        .levels = image_ci.mipLevels,
+        .samples = static_cast<u32>(image_ci.samples),
+        .flags = static_cast<u32>(image_ci.flags),
+        .usage = static_cast<u32>(image_ci.usage),
+        .view_formats_hash = view_formats_hash,
+    };
+}
+
+// EDEN_NX2_IMAGE_POOL=1: the host images of destroyed cache images (the texture cache sentenced
+// them until the host GPU was done) are kept for a few seconds, and a new image with the same
+// create info takes one instead of a new VkImage and allocation. Ocarina of Time puts each frame's
+// render targets at shifting offsets of a transient heap: while the camera moves, about 80 a second
+// are made and collected again, with a handful of shapes. A taken image starts with an undefined
+// layout and its previous user's contents; where its first use defines none of it, the texture
+// cache gives it zeros (DefineRecycledContents). EDEN_NX2_IMAGE_POOL_MIB caps retained allocation
+// bytes including deferred frees (initially 256 MiB, maximum 1024 MiB).
+[[nodiscard]] bool ImagePoolEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_IMAGE_POOL");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
+
+/// The pool, made on first use (only with EDEN_NX2_IMAGE_POOL: every caller checks
+/// ImagePoolEnabled first) and kept for the process. Null for good if it could not be made: every
+/// caller then goes on as without the pool. Made once under the function-local static's own guard,
+/// so threads that reach it together wait for one another. It logs nothing: a log line allocates
+/// too, in a noexcept backend, and would end the process in just the state that left no pool.
+/// TextureCacheRuntime::TickFrame logs its absence, once.
+[[nodiscard]] ImagePool* GetImagePool() noexcept {
+    static ImagePool* const pool = []() noexcept {
+        const char* value = std::getenv("EDEN_NX2_IMAGE_POOL_MIB");
+        const u64 mib = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+        const u64 fixed_cap = (std::min)(mib, ImagePool::MaxPoolBytes >> 20) << 20;
+        static std::optional<ImagePool> storage;
+        return VideoCommon::TryMakePool(storage, fixed_cap);
+    }();
+    return pool;
+}
+
 [[nodiscard]] vk::Image MakeImage(const Device& device, const MemoryAllocator& allocator,
                                   const ImageInfo& info, std::span<const VkFormat> view_formats,
                                   std::optional<VkFormat> format_override = {},
                                   bool unbacked = false, bool aliased = false,
-                                  bool may_fail = false) {
+                                  bool may_fail = false, ImagePoolKey* pool_key = nullptr,
+                                  bool* taken = nullptr, bool may_take = true) {
+    if (taken != nullptr) {
+        // Each make says whether its own image came from the pool.
+        *taken = false;
+    }
+    if (pool_key != nullptr) {
+        // The caller may make several images in turn: a key left from an earlier one must not
+        // describe this one.
+        *pool_key = {};
+    }
     if (info.type == ImageType::Buffer) {
         return vk::Image{};
     }
@@ -774,6 +870,40 @@ constexpr u64 MaxFreeTranscodeBytes = u64{256} << 20;
     }
     if (unbacked) {
         if (vk::Image image = allocator.CreateUnbackedImage(image_ci, aliased)) {
+            return image;
+        }
+    }
+    const bool poolable = pool_key != nullptr && ImagePoolEnabled() && !format_override &&
+                          info.format != PixelFormat::Invalid &&
+                          (info.format != PixelFormat::S8_UINT || image_ci.format == VK_FORMAT_S8_UINT) &&
+                          VideoCore::Surface::DefaultBlockWidth(info.format) == 1 &&
+                          VideoCore::Surface::DefaultBlockHeight(info.format) == 1;
+    ImagePool* const pool = poolable ? GetImagePool() : nullptr;
+    if (pool != nullptr) {
+        u64 formats = view_formats.size();
+        for (const VkFormat format : view_formats) {
+            formats = formats * 1000003ULL ^ static_cast<u64>(format);
+        }
+        *pool_key = ImagePoolKey{
+            .valid = true,
+            .compression_disabled = image_ci.pNext == &compression_control,
+            .flags = image_ci.flags,
+            .type = image_ci.imageType,
+            .format = image_ci.format,
+            .width = image_ci.extent.width,
+            .height = image_ci.extent.height,
+            .depth = image_ci.extent.depth,
+            .levels = image_ci.mipLevels,
+            .layers = image_ci.arrayLayers,
+            .samples = image_ci.samples,
+            .tiling = image_ci.tiling,
+            .usage = image_ci.usage,
+            .view_formats = formats,
+        };
+        if (vk::Image image = may_take ? pool->Take(*pool_key) : vk::Image{}) {
+            if (taken != nullptr) {
+                *taken = true;
+            }
             return image;
         }
     }
@@ -1163,11 +1293,11 @@ void CopyBufferToImage(vk::CommandBuffer cmdbuf, VkBuffer src_buffer, VkImage im
                        VkImageAspectFlags aspect_mask, bool is_initialized,
                        std::span<const VkBufferImageCopy> copies) {
     static constexpr VkAccessFlags WRITE_ACCESS_FLAGS =
-                                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    static constexpr VkAccessFlags READ_ACCESS_FLAGS = VK_ACCESS_SHADER_READ_BIT |
-                                                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    static constexpr VkAccessFlags READ_ACCESS_FLAGS =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
 
     //  Compute exact mip/layer range being written to
     RangedBarrierRange range;
@@ -1202,18 +1332,11 @@ void CopyBufferToImage(vk::CommandBuffer cmdbuf, VkBuffer src_buffer, VkImage im
             .subresourceRange = subresource_range,
     };
 
-    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                           read_barrier);
+    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, read_barrier);
     cmdbuf.CopyBufferToImage(src_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copies);
-    // TODO: Move this to another API
-    cmdbuf.PipelineBarrier(
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            0, nullptr, nullptr, write_barrier);
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, write_barrier);
 }
 
 [[nodiscard]] VkImageBlit MakeImageBlit(const Region2D& dst_region, const Region2D& src_region,
@@ -1312,6 +1435,23 @@ void TryTransformSwizzleIfNeeded(PixelFormat format, std::array<SwizzleSource, 4
 }
 
 
+
+/// SPIR-V's Rgba8 family takes R8G8B8A8 views (the Vulkan formats it is compatible with), where
+/// the cache keeps A8B8G8R8 images.
+[[nodiscard]] std::optional<VkFormat> TypelessReadViewFormat(VkFormat host_format) {
+    switch (host_format) {
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+        return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+        return VK_FORMAT_R8G8B8A8_SNORM;
+    case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+        return VK_FORMAT_R8G8B8A8_UINT;
+    case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+        return VK_FORMAT_R8G8B8A8_SINT;
+    default:
+        return std::nullopt;
+    }
+}
 
 [[nodiscard]] VkFormat Format(Shader::ImageFormat format) {
     switch (format) {
@@ -1529,6 +1669,7 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
                              : "RGBA8");
         }
     }
+    memory_allocator.SetImageReclaimCallback([this] { return ReclaimTransientImages(); });
     // Huge ASTC arrays always decode on the GPU (IsHugeAstcArray), whatever the decode setting.
     if (Settings::values.accelerate_astc.GetValue() == Settings::AstcDecodeMode::Gpu ||
         !device.IsOptimalAstcSupported()) {
@@ -1537,6 +1678,11 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
         if (Settings::GetAstcRecompression() != Settings::AstcRecompression::Uncompressed) {
             bc_encoder_pass.emplace(device, scheduler, descriptor_pool,
                                     compute_pass_descriptor_queue);
+            const char* fused = std::getenv("EDEN_NX2_ASTC_FUSED");
+            if (fused != nullptr && std::string_view{fused} == "1") {
+                astc_bc_pass.emplace(device, scheduler, descriptor_pool,
+                                     compute_pass_descriptor_queue);
+            }
         }
     }
     if (!device.IsKhrImageFormatListSupported()) {
@@ -1554,6 +1700,11 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
                 const auto view_info =
                     MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, view_format);
                 view_formats[index_a].push_back(view_info.format);
+                if (!device.IsFormatlessImageLoadSupported()) {
+                    if (const auto read_format = TypelessReadViewFormat(view_info.format)) {
+                        view_formats[index_a].push_back(*read_format);
+                    }
+                }
             }
         }
     }
@@ -1562,6 +1713,14 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
         bl3d_unswizzle_pass.emplace(device, scheduler, descriptor_pool,
                                    staging_buffer_pool, compute_pass_descriptor_queue);
     }
+}
+
+TextureCacheRuntime::~TextureCacheRuntime() {
+    memory_allocator.SetImageReclaimCallback({});
+    // The pool's images belong to this device: destroyed before it is. Neither getting the pool
+    // nor Trim throws. With the pool on and never used, this makes it only to trim nothing:
+    // telling whether it was made would take a second static.
+    TrimImagePool(0);
 }
 
 void TextureCacheRuntime::Finish() {
@@ -3269,6 +3428,27 @@ u64 TextureCacheRuntime::GetDeviceLocalMemory() const {
     return device.GetDeviceLocalMemory();
 }
 
+u64 TextureCacheRuntime::PooledImageBytes() const {
+    ImagePool* const pool = ImagePoolEnabled() ? GetImagePool() : nullptr;
+    if (pool == nullptr) {
+        return 0;
+    }
+    std::scoped_lock lock{pool->mutex};
+    return pool->RetainedBytes();
+}
+
+void TextureCacheRuntime::SetImagePoolCap(u64 cap_bytes) {
+    if (ImagePool* const pool = ImagePoolEnabled() ? GetImagePool() : nullptr) {
+        pool->SetCap(cap_bytes);
+    }
+}
+
+void TextureCacheRuntime::TrimImagePool(u64 target_bytes) {
+    if (ImagePool* const pool = ImagePoolEnabled() ? GetImagePool() : nullptr) {
+        pool->Trim(target_bytes);
+    }
+}
+
 u64 TextureCacheRuntime::GetDeviceMemoryUsage() const {
     return device.GetDeviceMemoryUsage();
 }
@@ -3406,47 +3586,268 @@ bool TextureCacheRuntime::DepthImageReuseEnabled() const {
 
 bool TextureCacheRuntime::PrepareDepthImageRetirement(bool under_pressure) {
     using namespace Common::Literals;
-    if (!depth_image_pool || !DepthImageReuseEnabled()) {
-        return false;
-    }
     const auto commit_room = Common::GetProcessCommitRoom();
-    if (under_pressure || (commit_room && *commit_room < 1_GiB)) {
-        depth_image_pool->Clear();
-        return false;
+    const bool clear_pool = under_pressure || (commit_room && *commit_room < 1_GiB);
+    decltype(depth_image_pool->TakeEntries()) evicted;
+    {
+        std::scoped_lock lk{transient_pool_mutex};
+        if (!depth_image_pool || !DepthImageReuseEnabled()) {
+            return false;
+        }
+        if (clear_pool) {
+            evicted = depth_image_pool->TakeEntries();
+            return false;
+        }
     }
     return true;
 }
 
 void TextureCacheRuntime::RetireDepthImage(Image& image) {
-    image.RecycleDepthImage(*depth_image_pool);
+    std::scoped_lock lk{transient_pool_mutex};
+    if (depth_image_pool) {
+        image.RecycleDepthImage(*depth_image_pool);
+    }
 }
 
 vk::Image TextureCacheRuntime::AcquireDepthImage(const ImageInfo& info) {
-    if (depth_image_pool && DepthImageReuseEnabled()) {
-        if (const auto key = DepthImageKey(info)) {
+    if (!DepthImageReuseEnabled()) {
+        return {};
+    }
+    if (const auto key = DepthImageKey(info)) {
+        std::scoped_lock lk{transient_pool_mutex};
+        if (depth_image_pool) {
             return depth_image_pool->Acquire(*key);
         }
     }
     return {};
 }
 
-void TextureCacheRuntime::TickFrame() {
-    using namespace Common::Literals;
-    if (DepthImageReuseEnabled()) {
-        if (!depth_image_pool) {
-            depth_image_pool.emplace();
-            depth_image_pool_frames = 0;
+bool TextureCacheRuntime::TransientImageReuseEnabled() const {
+    if (ImagePoolEnabled()) {
+        return false;
+    }
+    std::scoped_lock lk{transient_pool_mutex};
+    return transient_image_pool.has_value();
+}
+
+u64 TextureCacheRuntime::TransientImagePoolBytes() const noexcept {
+    std::scoped_lock lk{transient_pool_mutex};
+    u64 bytes = 0;
+    if (transient_image_pool) {
+        bytes += transient_image_pool->Bytes();
+    }
+    if (depth_image_pool) {
+        bytes += depth_image_pool->Bytes();
+    }
+    return bytes;
+}
+
+bool TextureCacheRuntime::ReclaimTransientImages() noexcept {
+    decltype(transient_image_pool->TakeEntries()) evicted_transient;
+    decltype(depth_image_pool->TakeEntries()) evicted_depth;
+    bool freed = false;
+    {
+        std::scoped_lock lk{transient_pool_mutex};
+        if (transient_image_pool && transient_image_pool->Bytes() != 0) {
+            evicted_transient = transient_image_pool->TakeEntries();
+            freed = true;
         }
-        depth_image_pool->Tick();
-        if (VideoCommon::StutterTrace::Enabled() && ++depth_image_pool_frames % 120 == 0) {
-            LOG_INFO(Render_Vulkan,
-                     "Depth image reuse: frame={} hits={} misses={} recycled={} held={} charged_mib={:.1f}",
-                     depth_image_pool_frames, depth_image_pool->Hits(), depth_image_pool->Misses(),
-                     depth_image_pool->Recycled(), depth_image_pool->Size(),
-                     static_cast<double>(depth_image_pool->Bytes()) / 1_MiB);
+        if (depth_image_pool && depth_image_pool->Bytes() != 0) {
+            evicted_depth = depth_image_pool->TakeEntries();
+            freed = true;
+        }
+    }
+    return freed;
+}
+
+u8 TextureCacheRuntime::GetFormatViewCaps(VkFormat vk_format) {
+    if (const auto it = format_view_caps.find(vk_format); it != format_view_caps.end()) {
+        return it->second;
+    }
+    u8 caps = 0;
+    if (device.ApiVersion() >= VK_API_VERSION_1_3) {
+        const VkFormatProperties3 properties3 =
+            device.GetPhysical().GetFormatProperties3(vk_format);
+        if ((properties3.optimalTilingFeatures &
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT) != 0) {
+            caps |= 1u;
+        }
+        if ((properties3.optimalTilingFeatures &
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT) != 0) {
+            caps |= 2u;
         }
     } else {
-        depth_image_pool.reset();
+        caps |= 1u;
+        if ((device.GetPhysical().GetFormatProperties(vk_format).optimalTilingFeatures &
+             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT) != 0) {
+            caps |= 2u;
+        }
+    }
+    format_view_caps.emplace(vk_format, caps);
+    return caps;
+}
+
+bool TextureCacheRuntime::PrepareTransientImageRetirement(bool hard_pressure, bool soft_pressure,
+                                                          u64 headroom_bytes) {
+    using namespace Common::Literals;
+    decltype(transient_image_pool->TakeEntries()) evicted;
+    {
+        std::scoped_lock lk{transient_pool_mutex};
+        if (!transient_image_pool) {
+            return false;
+        }
+        if (hard_pressure || transient_image_commit_low) {
+            evicted = transient_image_pool->TakeEntries();
+            transient_pool_soft_capped = false;
+            return false;
+        }
+        if (soft_pressure) {
+            const u64 min_bytes = resolution.active ? 96_MiB : 64_MiB;
+            const u64 target_bytes = (std::min)(transient_pool_normal_bytes,
+                                                (std::max)(min_bytes, headroom_bytes / 2));
+            const size_t target_images = resolution.active ? 192U : 128U;
+            const u64 target_age = resolution.active ? 24U : 20U;
+            if (!transient_pool_soft_capped || transient_pool_configured_bytes != target_bytes ||
+                transient_pool_configured_images != target_images ||
+                transient_pool_configured_age != target_age) {
+                transient_pool_soft_capped = true;
+                transient_pool_configured_bytes = target_bytes;
+                transient_pool_configured_images = target_images;
+                transient_pool_configured_age = target_age;
+                transient_image_pool->Configure(target_bytes, target_images, target_age);
+            }
+            return true;
+        }
+        if (transient_pool_soft_capped ||
+            transient_pool_configured_bytes != transient_pool_normal_bytes ||
+            transient_pool_configured_images != transient_pool_normal_images ||
+            transient_pool_configured_age != transient_pool_normal_age) {
+            transient_pool_soft_capped = false;
+            transient_pool_configured_bytes = transient_pool_normal_bytes;
+            transient_pool_configured_images = transient_pool_normal_images;
+            transient_pool_configured_age = transient_pool_normal_age;
+            transient_image_pool->Configure(transient_pool_normal_bytes,
+                                            transient_pool_normal_images,
+                                            transient_pool_normal_age);
+        }
+    }
+    return true;
+}
+
+void TextureCacheRuntime::RetireTransientImages(Image& image) {
+    std::scoped_lock lk{transient_pool_mutex};
+    if (transient_image_pool) {
+        image.RecycleTransientImages(*transient_image_pool);
+    }
+}
+
+vk::Image TextureCacheRuntime::AcquireTransientImage(
+    const VideoCommon::TransientImageReuseKey& key) {
+    if (!key.IsValid()) {
+        return {};
+    }
+    std::scoped_lock lk{transient_pool_mutex};
+    if (transient_image_pool) {
+        return transient_image_pool->Acquire(key);
+    }
+    return {};
+}
+
+void TextureCacheRuntime::TickFrame() {
+    if (ImagePoolEnabled()) {
+        if (ImagePool* const pool = GetImagePool()) {
+            pool->Maintain();
+        } else if (!std::exchange(image_pool_absence_logged, true)) {
+            LOG_WARNING(Render_Vulkan, "Image pool not made (no memory for it): images are made "
+                                       "and destroyed as without EDEN_NX2_IMAGE_POOL");
+        }
+    }
+    using namespace Common::Literals;
+    {
+        decltype(depth_image_pool->TakeEntries()) evicted_depth;
+        decltype(transient_image_pool->TakeEntries()) evicted_transient;
+        const bool depth_enabled = DepthImageReuseEnabled();
+        const bool image_pool_enabled = ImagePoolEnabled();
+        const bool check_transient =
+            !transient_image_reuse_checked || transient_image_pool_frames % 60 == 0;
+        const u64 budget = check_transient && CanReportMemoryUsage() ? GetDeviceMemoryBudget() : 0;
+        const auto commit_room = check_transient ? Common::GetProcessCommitRoom() : std::nullopt;
+        std::scoped_lock lk{transient_pool_mutex};
+        if (depth_enabled) {
+            if (!depth_image_pool) {
+                depth_image_pool.emplace();
+                depth_image_pool_frames = 0;
+            }
+            depth_image_pool->Tick();
+            if (VideoCommon::StutterTrace::Enabled() && ++depth_image_pool_frames % 120 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Depth image reuse: frame={} hits={} misses={} recycled={} held={} charged_mib={:.1f}",
+                         depth_image_pool_frames, depth_image_pool->Hits(),
+                         depth_image_pool->Misses(), depth_image_pool->Recycled(),
+                         depth_image_pool->Size(),
+                         static_cast<double>(depth_image_pool->Bytes()) / 1_MiB);
+            }
+        } else if (depth_image_pool) {
+            evicted_depth = depth_image_pool->TakeEntries();
+            depth_image_pool.reset();
+        }
+        if (check_transient) {
+            transient_image_reuse_checked = true;
+            transient_image_commit_low = commit_room && *commit_room < 1_GiB;
+            transient_image_reuse_allowed = budget >= 5500_MiB && !image_pool_enabled;
+            if (transient_image_reuse_allowed) {
+                if (!transient_image_pool) {
+                    transient_image_pool.emplace();
+                    transient_image_pool_frames = 0;
+                }
+                if (budget >= 16000_MiB) {
+                    transient_pool_normal_bytes = 1024_MiB;
+                    transient_pool_normal_images = 512;
+                    transient_pool_normal_age = 120;
+                } else if (budget >= 9000_MiB) {
+                    transient_pool_normal_bytes = 512_MiB;
+                    transient_pool_normal_images = 384;
+                    transient_pool_normal_age = 90;
+                } else {
+                    transient_pool_normal_bytes = resolution.active ? 320_MiB : 192_MiB;
+                    transient_pool_normal_images = resolution.active ? 256U : 192U;
+                    transient_pool_normal_age = 60;
+                }
+                if (!transient_pool_soft_capped &&
+                    (transient_pool_configured_bytes != transient_pool_normal_bytes ||
+                     transient_pool_configured_images != transient_pool_normal_images ||
+                     transient_pool_configured_age != transient_pool_normal_age)) {
+                    transient_pool_configured_bytes = transient_pool_normal_bytes;
+                    transient_pool_configured_images = transient_pool_normal_images;
+                    transient_pool_configured_age = transient_pool_normal_age;
+                    transient_image_pool->Configure(transient_pool_normal_bytes,
+                                                    transient_pool_normal_images,
+                                                    transient_pool_normal_age);
+                }
+            }
+        }
+        if (transient_image_reuse_allowed) {
+            if (!transient_image_pool) {
+                transient_image_pool.emplace();
+                transient_image_pool_frames = 0;
+            }
+            transient_image_pool->Tick();
+            ++transient_image_pool_frames;
+            if (VideoCommon::StutterTrace::Enabled() && transient_image_pool_frames % 120 == 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Transient image reuse: frame={} hits={} misses={} recycled={} held={} charged_mib={:.1f}",
+                         transient_image_pool_frames, transient_image_pool->Hits(),
+                         transient_image_pool->Misses(), transient_image_pool->Recycled(),
+                         transient_image_pool->Size(),
+                         static_cast<double>(transient_image_pool->Bytes()) / 1_MiB);
+            }
+        } else {
+            ++transient_image_pool_frames;
+            if (transient_image_pool) {
+                evicted_transient = transient_image_pool->TakeEntries();
+                transient_image_pool.reset();
+            }
+        }
     }
     // Descriptor allocation/capture can submit between the copy and the draw. Retire at the
     // frame boundary, after all consuming draws, rather than using the copy's submission tick.
@@ -3474,20 +3875,13 @@ void TextureCacheRuntime::TickFrame() {
         transcode_creates = transcode_reuses = 0;
     }
     static constexpr u32 MAX_UNUSED_SCRATCH_FRAMES = 60;
-    const auto decode_bytes = [](const PendingTranscode& t) {
-        u64 bytes{};
-        for (u32 level = 0; level < t.levels; ++level) {
-            bytes += u64{(std::max)(t.width >> level, 1U)} * (std::max)(t.height >> level, 1U) * 4;
-        }
-        return bytes * t.layers;
-    };
     u64 free_bytes{};
     for (const PendingTranscode& t : free_transcodes) {
-        free_bytes += decode_bytes(t);
+        free_bytes += t.DecodeBytes();
     }
     while (!pending_transcodes.empty() && scheduler.IsFree(pending_transcodes.front().tick)) {
         PendingTranscode& done = pending_transcodes.front();
-        const u64 bytes = decode_bytes(done);
+        const u64 bytes = done.DecodeBytes();
         if (free_bytes + bytes <= MaxFreeTranscodeBytes) {
             done.unused_frames = 0;
             free_bytes += bytes;
@@ -3526,12 +3920,27 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
                                   : runtime_.ViewFormats(info.format);
     const auto format_override = AstcHostFormat(device, info);
     const auto make = [&](const ImageInfo& host, bool sparse = false, bool aliased = false) {
+        // Each call leaves pool_key describing the image it returns, or invalid for an unbacked
+        // one, so the key always matches whichever of these ends up as original_image.
+        // An image of 64 MiB or more in guest memory does not take from the pool (the pool's key
+        // is the host shape alone, which a smaller image may share). It still gets its key, so
+        // that the pool declines and counts it when it is destroyed.
         return MakeImage(device, runtime_.memory_allocator, host, view_formats, format_override,
-                         sparse, aliased, true);
+                         sparse, aliased, true, &pool_key, &recycled,
+                         ImagePool::KeepsGuestSize(guest_size_bytes));
     };
     const ImageInfo host = TrimmedHostInfo(device, info, host_level_offset);
     if (!layered && !sparse_tiles && !unwritten) {
         original_image = runtime_.AcquireDepthImage(host);
+        if (!format_override && runtime_.TransientImageReuseEnabled()) {
+            original_reuse_key = MakeTransientImageReuseKey(device, host, view_formats);
+            if (!original_image && original_reuse_key.IsValid()) {
+                original_image = runtime_.AcquireTransientImage(original_reuse_key);
+            }
+        }
+        if (original_image) {
+            recycled = true;
+        }
     }
     if (!original_image) {
         original_image = make(host, layered || sparse_tiles || unwritten,
@@ -3671,6 +4080,15 @@ Image::~Image() {
             runtime->EraseResolveShadow(*scaled_image);
         }
     }
+    if (pool_allowed && pool_key.valid && original_image && !original_image.IsUnbacked() &&
+        ImagePoolEnabled()) {
+        // Put does not throw (an image it cannot keep is destroyed). The pool exists: the key is
+        // valid only if it did when this image was made, and it is kept for good once made.
+        const u64 size = original_image.GetMemoryBlock().size;
+        if (ImagePool* const pool = GetImagePool()) {
+            pool->Put(pool_key, std::move(original_image), size, guest_size_bytes);
+        }
+    }
 }
 
 void Image::RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool) {
@@ -3694,6 +4112,46 @@ void Image::RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool)
     if (pool.Recycle(*key, original_image, (std::max)(memory.size, memory.block_size)) &&
         ENABLE_MSAA_RESOLVE_CONSUME) {
         runtime->EraseResolveShadow(handle);
+    }
+}
+
+void Image::RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Image>& pool) {
+    if (host_level_offset != 0 ||
+        True(flags & (VideoCommon::ImageFlagBits::Remapped | VideoCommon::ImageFlagBits::Sparse |
+                      VideoCommon::ImageFlagBits::Unbacked)) ||
+        sparse_layers.allocator != nullptr || compute_unswizzle_buffer) {
+        return;
+    }
+    const bool can_original =
+        original_image && !original_image.IsUnbacked() && original_reuse_key.IsValid();
+    const bool can_scaled =
+        scaled_image && !scaled_image.IsUnbacked() && scaled_reuse_key.IsValid();
+    if (!can_original && !can_scaled) {
+        return;
+    }
+    // Destroy views and framebuffers attached to these images before pooling the VkImage handles.
+    scale_framebuffer.reset();
+    normal_framebuffer.reset();
+    scale_view.reset();
+    normal_view.reset();
+    storage_image_views.clear();
+    storage_layer_views.clear();
+
+    if (can_original) {
+        const auto memory = original_image.GetMemoryBlock();
+        const VkImage handle = *original_image;
+        if (pool.Recycle(original_reuse_key, original_image, memory.size) &&
+            ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
+            runtime->EraseResolveShadow(handle);
+        }
+    }
+    if (can_scaled) {
+        const auto memory = scaled_image.GetMemoryBlock();
+        const VkImage handle = *scaled_image;
+        if (pool.Recycle(scaled_reuse_key, scaled_image, memory.size) &&
+            ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
+            runtime->EraseResolveShadow(handle);
+        }
     }
 }
 
@@ -3856,6 +4314,22 @@ void Image::UploadMemory(const StagingBufferRef& map, std::span<const BufferImag
     UploadMemory(map.buffer, map.offset, copies);
 }
 
+VkFormat Image::PackedDepthStencilHostFormat() const {
+    if (info.num_samples != 1 || (info.format != PixelFormat::S8_UINT_D24_UNORM &&
+                                  info.format != PixelFormat::D24_UNORM_S8_UINT)) {
+        return VK_FORMAT_UNDEFINED;
+    }
+    const auto format =
+        MaxwellToVK::SurfaceFormat(runtime->device, FormatType::Optimal, false, info.format).format;
+    return format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT
+               ? format
+               : VK_FORMAT_UNDEFINED;
+}
+
+bool Image::CanPackDepthStencil() const {
+    return PackedDepthStencilHostFormat() != VK_FORMAT_UNDEFINED;
+}
+
 void Image::DownloadMemory(VkBuffer buffer, size_t offset,
                            std::span<const VideoCommon::BufferImageCopy> copies) {
     std::array buffer_handles{
@@ -3875,8 +4349,9 @@ void Image::DownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t> o
             copies, host_copies, HostMipLevels(),
             [](const auto& copy) { return copy.image_subresource.base_level; });
         copies = host_copies;
-        if (copies.empty())
-            return;
+    }
+    if (copies.empty()) {
+        return;
     }
 
     if (!original_image) {
@@ -4042,14 +4517,39 @@ void Image::DownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t> o
         boost::container::small_vector<VkBuffer, 8> buffers_vector{};
         boost::container::small_vector<boost::container::small_vector<VkBufferImageCopy, 16>, 8>
             vk_copies;
-        for (size_t index = 0; index < buffers_span.size(); index++) {
-            buffers_vector.emplace_back(buffers_span[index]);
-            vk_copies.emplace_back(
-                TransformBufferImageCopies(copies, offsets_span[index], aspect_mask));
+        const VkFormat packed_format = PackedDepthStencilHostFormat();
+        StagingBufferRef scratch{};
+        boost::container::small_vector<D24S8DownloadPlanes, 8> planes;
+        boost::container::small_vector<VkBufferImageCopy, 16> packed_copies;
+        if (packed_format != VK_FORMAT_UNDEFINED) {
+            packed_copies = TransformBufferImageCopies(copies, 0, VK_IMAGE_ASPECT_DEPTH_BIT);
+            const auto alignment =
+                (std::max)(runtime->device.GetStorageBufferAlignment(), VkDeviceSize{4});
+            VkDeviceSize size = 0;
+            for (const auto& copy : packed_copies) {
+                planes.push_back(SplitD24S8Download(copy, size, alignment));
+                size = planes.back().End();
+            }
+            scratch = runtime->staging_buffer_pool.Request(size, MemoryUsage::DeviceLocal);
+            buffers_vector.push_back(scratch.buffer);
+            auto& regions = vk_copies.emplace_back();
+            for (const auto& plane : planes) {
+                for (auto copy : plane.copies) {
+                    copy.bufferOffset += scratch.offset;
+                    regions.push_back(copy);
+                }
+            }
+        } else {
+            for (size_t index = 0; index < buffers_span.size(); index++) {
+                buffers_vector.emplace_back(buffers_span[index]);
+                vk_copies.emplace_back(
+                    TransformBufferImageCopies(copies, offsets_span[index], aspect_mask));
+            }
         }
         scheduler->RequestOutsideRenderPassOperationContext();
         scheduler->Record([buffers = std::move(buffers_vector), image = *original_image,
-                           aspect_mask_ = aspect_mask, vk_copies](vk::CommandBuffer cmdbuf) {
+                               aspect_mask_ = aspect_mask,
+                               vk_copies = std::move(vk_copies)](vk::CommandBuffer cmdbuf) {
             const VkImageMemoryBarrier read_barrier{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .pNext = nullptr,
@@ -4101,8 +4601,57 @@ void Image::DownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t> o
                 },
             };
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
-                                   0, memory_write_barrier, nullptr, image_write_barrier);
+                                       0, memory_write_barrier, nullptr, image_write_barrier);
         });
+        if (packed_format != VK_FORMAT_UNDEFINED) {
+            auto& pack = runtime->depth_stencil_pack_pass;
+            if (!pack) {
+                pack.emplace(runtime->device, *scheduler, runtime->descriptor_pool,
+                             runtime->compute_pass_descriptor_queue);
+            }
+            for (const auto& plane : planes) {
+                pack->Pack(scratch.buffer, scratch.offset + plane.copies[0].bufferOffset,
+                           scratch.offset + plane.copies[1].bufferOffset, plane.texels,
+                           packed_format == VK_FORMAT_D32_SFLOAT_S8_UINT,
+                           info.format == PixelFormat::S8_UINT_D24_UNORM);
+            }
+            struct Scatter {
+                VkBuffer buffer;
+                boost::container::small_vector<VkBufferCopy, 8> copies;
+            };
+            boost::container::small_vector<Scatter, 2> destinations;
+            for (size_t i = 0; i < buffers_span.size(); ++i) {
+                auto& dst = destinations.emplace_back(Scatter{buffers_span[i], {}});
+                for (size_t j = 0; j < planes.size(); ++j) {
+                    AppendD24S8DownloadScatter(packed_copies[j],
+                                               scratch.offset + planes[j].copies[0].bufferOffset,
+                                               offsets_span[i], dst.copies);
+                }
+            }
+            scheduler->Record([src = scratch.buffer, destinations = std::move(destinations)](
+                                  vk::CommandBuffer cmdbuf) {
+                static constexpr VkMemoryBarrier to_copy{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, to_copy);
+                for (const auto& dst : destinations) {
+                    cmdbuf.CopyBuffer(src, dst.buffer, dst.copies);
+                }
+                static constexpr VkMemoryBarrier copied{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+                                     VK_ACCESS_HOST_READ_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
+                                           VK_PIPELINE_STAGE_HOST_BIT,
+                                       0, copied);
+            });
+        }
     }
 
     if (is_rescaled) {
@@ -4833,8 +5382,17 @@ bool Image::ScaleUp(bool ignore) {
         auto scaled_info = info;
         scaled_info.size.width = scaled_width;
         scaled_info.size.height = scaled_height;
-        scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
-                                 runtime->ViewFormats(info.format));
+        const auto view_formats = runtime->ViewFormats(info.format);
+        if (runtime->TransientImageReuseEnabled()) {
+            scaled_reuse_key = MakeTransientImageReuseKey(runtime->device, scaled_info, view_formats);
+            if (scaled_reuse_key.IsValid()) {
+                scaled_image = runtime->AcquireTransientImage(scaled_reuse_key);
+            }
+        }
+        if (!scaled_image) {
+            scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
+                                     view_formats);
+        }
         ignore = false;
     }
     current_image = &Image::scaled_image;
@@ -5009,20 +5567,9 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
                                  ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK
                                  : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     }
-    if (device->ApiVersion() >= VK_API_VERSION_1_3) {
-        const VkFormatProperties3 properties3 =
-            device->GetPhysical().GetFormatProperties3(format_info.format);
-        supports_depth_comparison =
-            (properties3.optimalTilingFeatures &
-             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT) != 0;
-        supports_minmax_filter = (properties3.optimalTilingFeatures &
-                                  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT) != 0;
-    } else {
-        supports_depth_comparison = true;
-        supports_minmax_filter =
-            (device->GetPhysical().GetFormatProperties(format_info.format).optimalTilingFeatures &
-             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT) != 0;
-    }
+    const u8 view_caps = runtime.GetFormatViewCaps(format_info.format);
+    supports_depth_comparison = (view_caps & 1u) != 0;
+    supports_minmax_filter = (view_caps & 2u) != 0;
     if (VideoCommon::RenderTrace::Enabled() &&
         (aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0) {
         LOG_DEBUG(Render_Vulkan,
@@ -5044,102 +5591,124 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
     };
     has_identity_swizzle = swizzle[0] == SwizzleSource::R && swizzle[1] == SwizzleSource::G &&
                            swizzle[2] == SwizzleSource::B && swizzle[3] == SwizzleSource::A;
+    InitSamplerVariantMask();
     const VkImageUsageFlags requested_view_usage = ImageUsageFlags(format_info, format);
     const VkImageUsageFlags image_usage = image.UsageFlags();
-    const VkImageUsageFlags clamped_view_usage = requested_view_usage & image_usage;
+    view_vk_format = format_info.format;
+    view_clamped_usage = requested_view_usage & image_usage;
+    view_subresource_range = MakeSubresourceRange(aspect_mask, HostRange(image, info.range));
+    view_astc_decode_mode =
+        device->IsExtAstcDecodeModeSupported() && IsLdrAstcFormat(format_info.format);
+    is_rescaled_cached = image.IsRescaled();
+    const auto allow = [&](TextureType tex_type) {
+        allowed_view_types_mask |= static_cast<u8>(1u << static_cast<size_t>(tex_type));
+    };
+    switch (info.type) {
+    case VideoCommon::ImageViewType::e1D:
+    case VideoCommon::ImageViewType::e1DArray:
+        allow(TextureType::Color1D);
+        allow(TextureType::ColorArray1D);
+        rt_texture_type = static_cast<u8>(TextureType::ColorArray1D);
+        break;
+    case VideoCommon::ImageViewType::e2D:
+    case VideoCommon::ImageViewType::e2DArray:
+    case VideoCommon::ImageViewType::Rect:
+        allow(TextureType::Color2D);
+        allow(TextureType::ColorArray2D);
+        rt_texture_type = static_cast<u8>(TextureType::ColorArray2D);
+        // Native shaders can sample six layers of a 2D array as a cube (point-light shadows).
+        // Adapted from Duck912/eden-fefw a1b23ac3.
+        if (info.type == VideoCommon::ImageViewType::e2DArray && info.range.extent.layers >= 6 &&
+            image.info.num_samples == 1 && IsCubeCompatible(*device, image.info)) {
+            allow(TextureType::ColorCube);
+            if (info.range.extent.layers % 6 == 0) {
+                allow(TextureType::ColorArrayCube);
+            }
+        }
+        break;
+    case VideoCommon::ImageViewType::e3D:
+        allow(TextureType::Color3D);
+        rt_texture_type = static_cast<u8>(TextureType::Color3D);
+        break;
+    case VideoCommon::ImageViewType::Cube:
+    case VideoCommon::ImageViewType::CubeArray:
+        allow(TextureType::ColorCube);
+        allow(TextureType::ColorArrayCube);
+        break;
+    case VideoCommon::ImageViewType::Buffer:
+        ASSERT(false);
+        break;
+    }
+    if (info.IsRenderTarget() && rt_texture_type != Shader::NUM_TEXTURE_TYPES) {
+        render_target = CreateLazyView(static_cast<TextureType>(rt_texture_type));
+    }
+}
+
+VkImageView ImageView::CreateLazyView(Shader::TextureType tex_type) const noexcept {
+    if (!device || image_handle == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
+    const size_t idx = static_cast<size_t>(tex_type);
     const VkImageViewUsageCreateInfo image_view_usage{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
         .pNext = nullptr,
-        .usage = clamped_view_usage,
+        .usage = view_clamped_usage,
     };
     const VkImageViewASTCDecodeModeEXT astc_decode_mode{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT,
         .pNext = &image_view_usage,
         .decodeMode = VK_FORMAT_R8G8B8A8_UNORM,
     };
-    const void* view_next = &image_view_usage;
-    if (device->IsExtAstcDecodeModeSupported() && IsLdrAstcFormat(format_info.format)) {
-        view_next = &astc_decode_mode;
-    }
-    const VkImageViewCreateInfo create_info{
+    const void* view_next = view_astc_decode_mode ? static_cast<const void*>(&astc_decode_mode)
+                                                  : static_cast<const void*>(&image_view_usage);
+    VkImageViewCreateInfo ci{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .pNext = view_next,
         .flags = 0,
-        .image = image.Handle(),
-        .viewType = VkImageViewType{},
-        .format = format_info.format,
+        .image = image_handle,
+        .viewType = ImageViewType(tex_type),
+        .format = view_vk_format,
         .components = swizzle_mapping,
-        .subresourceRange = MakeSubresourceRange(aspect_mask, HostRange(image, info.range)),
+        .subresourceRange = view_subresource_range,
     };
-    const auto create = [&](TextureType tex_type, std::optional<u32> num_layers) {
-        VkImageViewCreateInfo ci{create_info};
-        ci.viewType = ImageViewType(tex_type);
-        if (num_layers) {
-            ci.subresourceRange.layerCount = *num_layers;
-        }
-        vk::ImageView handle;
-        try {
-            handle = device->GetLogical().CreateImageView(ci);
-        } catch (const vk::Exception& exception) {
-            static std::atomic<u32> logged{};
-            const VkResult result = exception.GetResult();
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 32 ||
-                result == VK_ERROR_DEVICE_LOST) {
-                LOG_ERROR(Render_Vulkan,
-                          "vkCreateImageView failed: VkResult={} image={:#x} format={} type={} "
-                          "size={}x{}x{} levels={}+{} layers={}+{}",
-                          static_cast<s32>(result), image.gpu_addr, static_cast<s32>(ci.format),
-                          static_cast<s32>(ci.viewType), size.width, size.height, size.depth,
-                          ci.subresourceRange.baseMipLevel, ci.subresourceRange.levelCount,
-                          ci.subresourceRange.baseArrayLayer, ci.subresourceRange.layerCount);
-            }
-            if (result == VK_ERROR_DEVICE_LOST) {
-                device->ReportLoss();
-            }
-            flags |= VideoCommon::ImageViewFlagBits::CreationFailed;
-            return;
-        }
-        if (device->HasDebuggingToolAttached()) {
-            handle.SetObjectNameEXT(VideoCommon::Name(*this, gpu_addr).c_str());
-        }
-        image_views[static_cast<size_t>(tex_type)] = std::move(handle);
-    };
-    switch (info.type) {
-    case VideoCommon::ImageViewType::e1D:
-    case VideoCommon::ImageViewType::e1DArray:
-        create(TextureType::Color1D, 1);
-        create(TextureType::ColorArray1D, std::nullopt);
-        render_target = Handle(TextureType::ColorArray1D);
+    switch (tex_type) {
+    case Shader::TextureType::Color1D:
+    case Shader::TextureType::Color2D:
+        ci.subresourceRange.layerCount = 1;
         break;
-    case VideoCommon::ImageViewType::e2D:
-    case VideoCommon::ImageViewType::e2DArray:
-    case VideoCommon::ImageViewType::Rect:
-        create(TextureType::Color2D, 1);
-        create(TextureType::ColorArray2D, std::nullopt);
-        render_target = Handle(Shader::TextureType::ColorArray2D);
-        // Native shaders can sample six layers of a 2D array as a cube (point-light shadows).
-        // Adapted from Duck912/eden-fefw a1b23ac3.
-        if (info.type == VideoCommon::ImageViewType::e2DArray && info.range.extent.layers >= 6 &&
-            image.info.num_samples == 1 && IsCubeCompatible(*device, image.info)) {
-            create(TextureType::ColorCube, 6);
-            if (info.range.extent.layers % 6 == 0) {
-                create(TextureType::ColorArrayCube, std::nullopt);
-            }
-        }
+    case Shader::TextureType::ColorCube:
+        ci.subresourceRange.layerCount = 6;
         break;
-    case VideoCommon::ImageViewType::e3D:
-        create(TextureType::Color3D, std::nullopt);
-        render_target = Handle(Shader::TextureType::Color3D);
-        break;
-    case VideoCommon::ImageViewType::Cube:
-    case VideoCommon::ImageViewType::CubeArray:
-        create(TextureType::ColorCube, 6);
-        create(TextureType::ColorArrayCube, std::nullopt);
-        break;
-    case VideoCommon::ImageViewType::Buffer:
-        ASSERT(false);
+    default:
         break;
     }
+    vk::ImageView handle;
+    try {
+        handle = device->GetLogical().CreateImageView(ci);
+    } catch (const vk::Exception& exception) {
+        static std::atomic<u32> logged{};
+        const VkResult result = exception.GetResult();
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 32 ||
+            result == VK_ERROR_DEVICE_LOST) {
+            LOG_ERROR(Render_Vulkan,
+                      "vkCreateImageView failed: VkResult={} image={:#x} format={} type={} "
+                      "size={}x{}x{} levels={}+{} layers={}+{}",
+                      static_cast<s32>(result), gpu_addr, static_cast<s32>(ci.format),
+                      static_cast<s32>(ci.viewType), size.width, size.height, size.depth,
+                      ci.subresourceRange.baseMipLevel, ci.subresourceRange.levelCount,
+                      ci.subresourceRange.baseArrayLayer, ci.subresourceRange.layerCount);
+        }
+        if (result == VK_ERROR_DEVICE_LOST) {
+            device->ReportLoss();
+        }
+        const_cast<ImageView*>(this)->flags |= VideoCommon::ImageViewFlagBits::CreationFailed;
+        return VK_NULL_HANDLE;
+    }
+    if (device->HasDebuggingToolAttached()) {
+        handle.SetObjectNameEXT(VideoCommon::Name(*this, gpu_addr).c_str());
+    }
+    image_views[idx] = std::move(handle);
+    return *image_views[idx];
 }
 
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewInfo& info, ImageId image_id_, Image& image, const SlotVector<Image>& slot_imgs)
@@ -5151,10 +5720,13 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageInfo& info,
                      const VideoCommon::ImageViewInfo& view_info, GPUVAddr gpu_addr_)
     : VideoCommon::ImageViewBase{info, view_info, gpu_addr_},
-      buffer_size{static_cast<u32>(VideoCommon::CalculateGuestSizeInBytes(info))} {}
+      buffer_size{static_cast<u32>(VideoCommon::CalculateGuestSizeInBytes(info))} {
+    InitSamplerVariantMask();
+}
 
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageViewParams& params)
     : VideoCommon::ImageViewBase{params}, device{&runtime.device} {
+    InitSamplerVariantMask();
     if (device->HasNullDescriptor()) {
         return;
     }
@@ -5244,7 +5816,8 @@ VkImageView ImageView::ColorView() {
 }
 
 VkImageView ImageView::StorageView(Shader::TextureType texture_type,
-                                   Shader::ImageFormat image_format, bool is_byte_addressed) {
+                                   Shader::ImageFormat image_format, bool is_byte_addressed,
+                                   std::optional<Shader::TexturePixelFormat> read_format) {
     if (is_byte_addressed &&
         (texture_type != Shader::TextureType::Color2D ||
          image_format != Shader::ImageFormat::R32_UINT ||
@@ -5259,6 +5832,11 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
     }
     if (image_handle) {
         if (image_format == Shader::ImageFormat::Typeless) {
+            if (read_format) {
+                if (const VkImageView view = TypelessReadView(texture_type, *read_format)) {
+                    return view;
+                }
+            }
             if (!typeless_storage_view) {
                 auto info = MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format);
                 typeless_storage_view = MakeView(info.format, VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
@@ -5276,8 +5854,57 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
     return VK_NULL_HANDLE;
 }
 
+VkImageView ImageView::TypelessReadView(Shader::TextureType texture_type,
+                                        Shader::TexturePixelFormat read_format) {
+    const auto read_pixel_format{static_cast<PixelFormat>(read_format)};
+    for (const ReadFormatView& view : typeless_read_views) {
+        if (view.format == read_pixel_format && view.texture_type == texture_type) {
+            return *view.handle;
+        }
+    }
+    const VkFormat host_format{
+        MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, false, read_pixel_format).format};
+    // Without format lists images aren't mutable: keep the layout-identical A8B8G8R8 format.
+    const auto rgba_format{device->IsKhrImageFormatListSupported()
+                               ? TypelessReadViewFormat(host_format)
+                               : std::nullopt};
+    const VkFormat vk_format{rgba_format.value_or(host_format)};
+    const bool view_compatible{
+        VideoCore::Surface::IsViewCompatible(format, read_pixel_format, false, true)};
+    const bool same_host_format{
+        !rgba_format &&
+        host_format == MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format};
+    if (!view_compatible && !same_host_format) {
+        static std::atomic_bool logged{};
+        if (!logged.exchange(true)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Typeless image read declared format {} but the bound image at 0x{:x} is "
+                        "{}, which it can't view as; reading it in its own format",
+                        read_pixel_format, gpu_addr, format);
+        }
+        return VK_NULL_HANDLE;
+    }
+    if (Shader::TypelessReadFormat(static_cast<Shader::TexturePixelFormat>(format), true) !=
+        read_format) {
+        static std::atomic_bool logged{};
+        if (!logged.exchange(true)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Typeless image read translated for a {} image now binds a {} image at "
+                        "0x{:x}, whose texels it reads as {}",
+                        read_pixel_format, format, gpu_addr, read_pixel_format);
+        }
+    }
+    return *typeless_read_views
+                .emplace_back(ReadFormatView{
+                    .format = read_pixel_format,
+                    .texture_type = texture_type,
+                    .handle = MakeView(vk_format, VK_IMAGE_ASPECT_COLOR_BIT, texture_type),
+                })
+                .handle;
+}
+
 bool ImageView::IsRescaled() const noexcept {
-    return (*slot_images)[image_id].IsRescaled();
+    return is_rescaled_cached;
 }
 
 vk::ImageView ImageView::MakeView(VkFormat vk_format, VkImageAspectFlags aspect_mask,
@@ -5474,9 +6101,25 @@ Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& t
     };
     variants.reserve(1);
     Emplace(VariantKey{}, &runtime.fallback_sampler);
+    default_handle = variants.front().binding.handle;
+    variant_check_mask = static_cast<u8>(
+        (has_added_anisotropy ? 0x01u : 0u) | (has_linear_filtering ? 0x02u : 0u) |
+        (has_minmax_reduction ? 0x04u : 0u) | (has_custom_border_colors ? 0x08u : 0u) |
+        (has_srgb_border_color ? 0x10u : 0u) | (needs_swizzle_mapping ? 0x20u : 0u) |
+        (has_depth_comparison ? 0x40u : 0u) | (added_lod_bias != 0.0f ? 0x80u : 0u));
     if (!runtime.fallback_sampler.handle) {
         runtime.fallback_sampler = variants.front().binding;
     }
+}
+
+void ImageView::InitSamplerVariantMask() noexcept {
+    sampler_variant_mask = static_cast<u8>(
+        (!SupportsAnisotropy() ? 0x01u : 0u) |
+        (IsPixelFormatInteger(format) ? 0x02u : 0u) |
+        (!supports_minmax_filter ? 0x04u : 0u) |
+        (requires_border_color_format ? 0x08u : 0u) |
+        (IsPixelFormatSRGB(format) ? 0x10u : 0u) |
+        (!has_identity_swizzle ? 0x20u : 0u));
 }
 
 Sampler::VariantKey Sampler::MakeKey(const ImageView& image_view, bool is_depth) const noexcept {
@@ -5636,15 +6279,19 @@ VkSampler Sampler::Emplace(VariantKey key, const SamplerBinding* fallback) {
     return variants.back().binding.handle;
 }
 
-VkSampler Sampler::HandleFor(const ImageView& image_view, bool is_depth) {
+VkSampler Sampler::HandleForSlow(const ImageView& image_view, bool is_depth) {
     VariantKey key = MakeKey(image_view, is_depth);
     if (variants.size() >= MAX_VARIANTS) {
         key.srgb_border = false;
         key.swizzle = {};
     }
-    VkSampler handle = Find(key);
+    VkSampler handle = key == VariantKey{} ? default_handle : Find(key);
     if (handle == VK_NULL_HANDLE) {
         handle = Emplace(key);
+    }
+    if (key.drop_lod_bias && drop_lod_bias_handle == VK_NULL_HANDLE &&
+        key == VariantKey{.drop_lod_bias = true}) {
+        drop_lod_bias_handle = handle;
     }
     if (VideoCommon::RenderTrace::Enabled() && (is_depth || has_depth_comparison)) {
         static thread_local std::set<std::tuple<VkSampler, VkImage, s32, s32, s32, bool, bool>> seen;
@@ -5922,6 +6569,63 @@ void TextureCacheRuntime::AccelerateImageUploadLayers(
     astc_decoder_pass->AssembleLayers(image, map, swizzles, layers);
 }
 
+u64 TextureCacheRuntime::PendingTranscode::DecodeBytes() const {
+    u64 bytes{};
+    for (u32 level = 0; level < levels; ++level) {
+        bytes += u64{(std::max)(width >> level, 1U)} * (std::max)(height >> level, 1U) * 4;
+    }
+    return bytes * layers;
+}
+
+void TextureCacheRuntime::NoteAstcTranscode(bool fused, u64 output_bytes, u64 rgba8_bytes,
+                                           bool chunked) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_TRANSCODE_LOG");
+        return value != nullptr && std::string_view{value} == "1";
+    }();
+    if (!enabled) {
+        return;
+    }
+    auto& meter = astc_transcode_meter;
+    const auto now = std::chrono::steady_clock::now();
+    if (meter.fused == 0 && meter.two_pass == 0) {
+        meter.window_start = now;
+    }
+    ++(fused ? meter.fused : meter.two_pass);
+    meter.chunked += chunked ? 1U : 0U;
+    meter.rgba8_bytes += rgba8_bytes;
+    meter.bc_bytes += output_bytes;
+    u64 in_flight{};
+    u64 resident{};
+    for (const auto& pending : pending_transcodes) {
+        const u64 bytes = pending.DecodeBytes();
+        resident += bytes;
+        if (!scheduler.IsFree(pending.tick)) {
+            in_flight += bytes;
+        }
+    }
+    for (const auto& free : free_transcodes) {
+        resident += free.DecodeBytes();
+    }
+    meter.peak_in_flight = (std::max)(meter.peak_in_flight, in_flight);
+    meter.peak_resident = (std::max)(meter.peak_resident, resident);
+    const auto elapsed = now - meter.window_start;
+    if (elapsed >= std::chrono::seconds{5}) {
+        constexpr double mib = 1.0 / (1024 * 1024);
+        LOG_INFO(Render_Vulkan,
+                 "ASTC BC transcode: {} fused, {} two-pass in {} ms ({} chunked); "
+                 "RGBA8 payload {:.1f} MiB, BC output {:.1f} MiB; peak decode images "
+                 "{:.1f} MiB in flight, {:.1f} MiB resident",
+                 meter.fused, meter.two_pass,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
+                 meter.chunked, static_cast<double>(meter.rgba8_bytes) * mib,
+                 static_cast<double>(meter.bc_bytes) * mib,
+                 static_cast<double>(meter.peak_in_flight) * mib,
+                 static_cast<double>(meter.peak_resident) * mib);
+        meter = {};
+    }
+}
+
 void TextureCacheRuntime::TranscodeAstcToBcn(
     Image& image, const StagingBufferRef& map,
     std::span<const VideoCommon::SwizzleParameters> swizzles) {
@@ -5930,89 +6634,143 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
     const u32 height = info.size.height;
     const u32 levels = static_cast<u32>(HostMipCount(info));
     const u32 layers = static_cast<u32>(info.resources.layers);
-    // A decode of more than 128 MiB goes through a smaller decode image, a batch of layers at a
-    // time: Ocarina's terrain material arrays (1365x1365x90) took an 860 MiB dedicated decode
-    // image each, which stalled 80-230 ms with VRAM full and once landed in host memory.
-    constexpr u64 MaxDecodeBytes = u64{128} << 20;
-    // EDEN_NX2_TRANSCODE_REUSE=0 turns this off: a decode image at least as large as this
-    // texture is reused at once, even while the GPU still works on its last decode (commands run
-    // in submission order and the decode starts with a barrier after the encoder's reads). Each
-    // new texture took a dedicated decode image of its exact shape: a zone change in Ocarina
-    // created ~430 of them (1.7 GB) in a second, ~220 ms of allocations alone. New decode
-    // images are made a size class larger, so later textures of other shapes fit too.
-    static const bool reuse_larger = [] {
-        const char* const value = std::getenv("EDEN_NX2_TRANSCODE_REUSE");
-        return value == nullptr || value[0] != '0';
-    }();
-    const auto size_class = [](u32 size) {
-        return size <= 512 ? std::bit_ceil((std::max)(size, 4U)) : Common::AlignUp(size, 512U);
-    };
-    // The exact shape, widened only as far as all `levels` need: a rescaled image has the levels
-    // of its rounded size (769x769 rounded to 1024 keeps 11, which 769 does not have).
-    const u32 chain_size = 1U << (levels - 1);
-    const u32 exact_width = (std::max)(width, width >= height ? chain_size : 1U);
-    const u32 exact_height = (std::max)(height, width >= height ? 1U : chain_size);
-    // Not const: when the size class does not fit, the exact shape is tried last.
-    u32 decode_width = reuse_larger ? size_class(width) : exact_width;
-    u32 decode_height = reuse_larger ? size_class(height) : exact_height;
-    u32 decode_levels =
-        reuse_larger ? static_cast<u32>(std::bit_width((std::max)(decode_width, decode_height)))
-                     : levels;
-    u64 layer_bytes = 0;
-    for (u32 level = 0; level < decode_levels; ++level) {
-        layer_bytes += u64{(std::max)(decode_width >> level, 1U)} *
-                       (std::max)(decode_height >> level, 1U) * 4;
+    const bool bc3 = !IsOpaqueBc1Astc(device, info) &&
+                     Settings::GetAstcRecompression() != Settings::AstcRecompression::Bc1;
+    const u64 block_bytes = bc3 ? 16 : 8;
+    // RescalesUnevenBc: the decode keeps the guest size and the encoder resamples each level to
+    // the host size.
+    const bool rescaled = RescalesUnevenBc(info);
+    const u32 host_width = rescaled ? RescaledBcInfo(info).size.width : width;
+    const u32 host_height = rescaled ? RescaledBcInfo(info).size.height : height;
+    boost::container::small_vector<VideoCommon::BufferImageCopy, 16> copies;
+    u64 total = 0;
+    for (u32 level = 0; level < levels; ++level) {
+        const u32 level_width = (std::max)(host_width >> level, 1U);
+        const u32 level_height = (std::max)(host_height >> level, 1U);
+        const u32 blocks_x = Common::DivCeil(level_width, 4U);
+        const u32 blocks_y = Common::DivCeil(level_height, 4U);
+        const u64 size = u64{blocks_x} * blocks_y * block_bytes * layers;
+        copies.push_back({
+            .buffer_offset = total,
+            .buffer_size = size,
+            .buffer_row_length = blocks_x * 4,
+            .buffer_image_height = blocks_y * 4,
+            .image_subresource{
+                .base_level = static_cast<s32>(level),
+                .base_layer = 0,
+                .num_layers = static_cast<s32>(layers),
+            },
+            .image_offset{0, 0, 0},
+            .image_extent{level_width, level_height, 1},
+        });
+        total += size;
     }
-    const u32 batch_layers =
-        layer_bytes * layers > MaxDecodeBytes && info.layer_stride != 0
-            ? static_cast<u32>(std::clamp<u64>(MaxDecodeBytes / layer_bytes, 1, layers))
-            : layers;
+    const auto copy_output = [&](StagingBufferRef& output) {
+        scheduler.Record([](vk::CommandBuffer cmdbuf) {
+            const VkMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, barrier);
+        });
+        image.UploadMemory(output, copies);
+        staging_buffer_pool.FreeDeferred(output);
+    };
+
+    constexpr u32 max_reciprocal_extent = 32768;
+    const auto max_storage = device.GetMaxStorageBufferRange();
+    // The fused pass encodes at the guest size: a rescaled image takes the two passes, whose
+    // encoder resamples.
+    if (astc_bc_pass && !rescaled && image.guest_size_bytes <= max_storage && total <= max_storage &&
+        width <= max_reciprocal_extent && height <= max_reciprocal_extent &&
+        layers <= device.GetMaxComputeWorkGroupCount()[2]) {
+        auto output = staging_buffer_pool.Request(total, MemoryUsage::DeviceLocal, true);
+        astc_bc_pass->Transcode(info, image.guest_size_bytes, map, output, total, swizzles, copies,
+                               bc3);
+        copy_output(output);
+        NoteAstcTranscode(true, total, 0, false);
+        return;
+    }
+
     // The BC encoder declares layout(rgba8). Identical byte layout is not enough:
     // its storage image view must have the matching R8G8B8A8_UNORM format.
     constexpr VkFormat DecodeFormat = VK_FORMAT_R8G8B8A8_UNORM;
-    // A decode image of the same shape the GPU is done with: title 1's title screen decodes
-    // dozens of textures a frame, mostly of a few shapes. Making one took 263 us; from VMA's
-    // shared blocks 90 us, but freeing them there left ~1 GB of those blocks unused.
-    const auto fits = [&](const PendingTranscode& t) {
-        if (!reuse_larger) {
-            return t.width == exact_width && t.height == exact_height && t.levels == levels &&
-                   t.layers == batch_layers;
+    // Decode images are made a size class larger than the texture and reused by any later
+    // texture that fits, even while the GPU still works on their last decode: commands run in
+    // submission order and a reused image's decode starts with a barrier after the encoder's
+    // reads (initialized below). Exact shapes only matched a few textures: a zone change in
+    // title 1 made ~430 decode images (1.7 GB of dedicated allocations, ~220 ms) in a second.
+    const auto size_class = [](u32 size) {
+        return size <= 512 ? std::bit_ceil((std::max)(size, 4U)) : Common::AlignUp(size, 512U);
+    };
+    // Not const: when the size class does not fit, the exact shape is tried last.
+    u32 decode_width = size_class(width);
+    u32 decode_height = size_class(height);
+    // A decode of more than 128 MiB goes a batch of layers at a time through a smaller image:
+    // title 1's terrain material arrays (1365x1365x90, 11 levels) took an ~890 MiB decode image
+    // each, which stalled 80-230 ms with VRAM full and once landed in host memory. On a full card
+    // the whole-array allocation failed on every use of the texture (#1035), and on an integrated
+    // GPU it came out of host RAM (#1756); 128 MiB stays under the free pool's 256 MiB there too.
+    constexpr u64 MaxDecodeBytes = u64{128} << 20;
+    const auto decode_chain_bytes = [&](u32 mip_levels) {
+        u64 bytes = 0;
+        for (u32 level = 0; level < mip_levels; ++level) {
+            bytes += u64{(std::max)(decode_width >> level, 1U)} *
+                     (std::max)(decode_height >> level, 1U) * 4;
         }
+        return bytes;
+    };
+    // The full mip chain lets later textures with more levels reuse the image, but only when one
+    // layer of it fits the budget: batching cannot go below a layer, so an 8192x4096 single-level
+    // texture would otherwise decode through ~171 MiB instead of its exact 128 MiB.
+    const u32 capacity_levels =
+        static_cast<u32>(std::bit_width((std::max)(decode_width, decode_height)));
+    u32 decode_levels = decode_chain_bytes(capacity_levels) <= MaxDecodeBytes
+                            ? (std::max)(levels, capacity_levels)
+                            : levels;
+    const u64 decode_layer_bytes = decode_chain_bytes(decode_levels);
+    u32 batch = layers;
+    if (decode_layer_bytes * layers > MaxDecodeBytes && info.layer_stride != 0) {
+        batch = static_cast<u32>(std::clamp<u64>(MaxDecodeBytes / decode_layer_bytes, 1, layers));
+    }
+    const auto fits = [&](const PendingTranscode& t, u32 batch_layers) {
         return t.width >= width && t.height >= height && t.levels >= levels &&
                t.layers >= batch_layers;
     };
     const auto smaller = [](const PendingTranscode& a, const PendingTranscode& b) {
         return u64{a.width} * a.height * a.layers < u64{b.width} * b.height * b.layers;
     };
-    PendingTranscode pending;
-    bool reused = false;
-    auto reusable = free_transcodes.end();
-    for (auto it = free_transcodes.begin(); it != free_transcodes.end(); ++it) {
-        if (fits(*it) && (reusable == free_transcodes.end() || smaller(*it, *reusable))) {
-            reusable = it;
-        }
-    }
-    auto in_flight = pending_transcodes.end();
-    if (reuse_larger && reusable == free_transcodes.end()) {
-        for (auto it = pending_transcodes.begin(); it != pending_transcodes.end(); ++it) {
-            if (fits(*it) && (in_flight == pending_transcodes.end() || smaller(*it, *in_flight))) {
-                in_flight = it;
+    // The smallest image that fits: one the GPU is done with first, else one in flight.
+    const auto take = [&](u32 batch_layers, PendingTranscode& out) {
+        auto best_free = free_transcodes.end();
+        for (auto it = free_transcodes.begin(); it != free_transcodes.end(); ++it) {
+            if (fits(*it, batch_layers) && (best_free == free_transcodes.end() || smaller(*it, *best_free))) {
+                best_free = it;
             }
         }
-    }
-    if (reusable != free_transcodes.end()) {
-        pending = std::move(*reusable);
-        free_transcodes.erase(reusable);
-        reused = true;
-        ++transcode_reuses;
-    } else if (in_flight != pending_transcodes.end()) {
-        pending = std::move(*in_flight);
-        pending_transcodes.erase(in_flight);
-        reused = true;
-        ++transcode_reuses;
-    } else {
-        ++transcode_creates;
-        VkImageCreateInfo decode_ci{
+        if (best_free != free_transcodes.end()) {
+            out = std::move(*best_free);
+            free_transcodes.erase(best_free);
+            return true;
+        }
+        auto best_busy = pending_transcodes.end();
+        for (auto it = pending_transcodes.begin(); it != pending_transcodes.end(); ++it) {
+            if (fits(*it, batch_layers) && (best_busy == pending_transcodes.end() || smaller(*it, *best_busy))) {
+                best_busy = it;
+            }
+        }
+        if (best_busy != pending_transcodes.end()) {
+            out = std::move(*best_busy);
+            pending_transcodes.erase(best_busy);
+            return true;
+        }
+        return false;
+    };
+    const auto make_decode = [&](u32 batch_layers, bool scratch = true) {
+        const VkImageCreateInfo decode_ci{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
@@ -6030,35 +6788,60 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
         // Scratch attempts stay within the memory budget and a miss counts for nothing: the
-        // size class went over budget to host memory where the exact shape still fit, and a miss
-        // another attempt recovered made the texture cache collect as out of memory.
-        vk::Image decode = memory_allocator.TryCreateImage(decode_ci, true, true);
-        if (!decode && !free_transcodes.empty()) {
+        // allocator placed the size class over budget in host memory where a smaller attempt
+        // still fit, and a miss another attempt recovered made the texture cache collect as out
+        // of memory. Only the last attempt (scratch false) may go over the budget, and counts.
+        return memory_allocator.TryCreateImage(decode_ci, true, scratch);
+    };
+    const u32 planned_batch = batch;
+    PendingTranscode pending;
+    bool reused = take(batch, pending);
+    if (!reused) {
+        vk::Image decode = make_decode(batch);
+        // It does not fit (#1035). An image for fewer layers comes first, then the free images'
+        // memory goes back to the driver, then fewer layers a batch.
+        for (u32 fewer = batch; !decode && !reused && fewer > 1;) {
+            fewer = Common::DivCeil(fewer, 2U);
+            if (take(fewer, pending)) {
+                batch = fewer;
+                reused = true;
+            }
+        }
+        if (!decode && !reused && !free_transcodes.empty()) {
             // The GPU is done with these: their memory goes back to the driver now.
             free_transcodes.clear();
-            decode = memory_allocator.TryCreateImage(decode_ci, true, true);
+            decode = make_decode(batch);
         }
+        // The exact shape, widened only as far as all `levels` need: a rescaled image has the
+        // levels of its rounded size (769x769 rounded to 1024 keeps 11, which 769 does not have).
+        const u32 chain_size = 1U << (levels - 1);
+        const u32 exact_width = (std::max)(width, width >= height ? chain_size : 1U);
+        const u32 exact_height = (std::max)(height, width >= height ? 1U : chain_size);
         const auto use_exact_shape = [&] {
             decode_width = exact_width;
             decode_height = exact_height;
             decode_levels = levels;
-            decode_ci.extent = {decode_width, decode_height, 1};
-            decode_ci.mipLevels = decode_levels;
         };
-        if (!decode && (decode_width != exact_width || decode_height != exact_height ||
-                        decode_levels != levels)) {
+        if (!decode && !reused &&
+            (decode_width != exact_width || decode_height != exact_height ||
+             decode_levels != levels)) {
             // The size class (made for reuse) is larger than the texture: a 4097x4097 level
-            // decodes in a 4608x4608 full chain, ~108 MiB against ~64 MiB. Try the exact shape.
+            // decodes in a 4608x4608 full chain, ~108 MiB against ~64 MiB. The exact shape is
+            // never larger, so it comes before fewer layers a batch.
             use_exact_shape();
-            decode = memory_allocator.TryCreateImage(decode_ci, true, true);
+            decode = make_decode(batch);
         }
-        if (!decode) {
+        while (!decode && !reused && batch > 1) {
+            batch = Common::DivCeil(batch, 2U);
+            decode = make_decode(batch);
+        }
+        if (!decode && !reused) {
             // Last, the exact shape over the budget if it must (host memory), counted as a
             // pressure event or, when even that fails, a failed image.
             use_exact_shape();
-            decode = memory_allocator.TryCreateImage(decode_ci, true);
+            decode = make_decode(batch, false);
         }
-        if (!decode) {
+        if (!decode && !reused) {
             static u32 logged{};
             if (logged++ < 32) {
                 LOG_ERROR(Render_Vulkan,
@@ -6067,115 +6850,125 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
                           image.gpu_addr, width, height, levels);
             }
             image.flags |= VideoCommon::ImageFlagBits::CpuModified;
+            VideoCommon::NoteSamplingChange();
             TransitionImageLayout(image);
             return;
         }
-        pending = PendingTranscode{
-            .tick = 0,
-            .image = std::move(decode),
-            .views = {},
-            .width = decode_width,
-            .height = decode_height,
-            .levels = decode_levels,
-            .layers = batch_layers,
-            .unused_frames = 0,
-        };
-        for (u32 level = 0; level < decode_levels; ++level) {
-            pending.views.push_back(
-                MakeStorageView(device.GetLogical(), level, *pending.image, DecodeFormat));
+        if (batch != planned_batch) {
+            static u32 batch_logged{};
+            if (batch_logged++ < 32) {
+                LOG_WARNING(Render_Vulkan,
+                            "ASTC image {:#x} ({}x{}, {} levels, {} layers) decoded {} layers at a "
+                            "time: not enough device memory for {}",
+                            image.gpu_addr, width, height, levels, layers, batch, planned_batch);
+            }
+        }
+        if (!reused) {
+            pending = PendingTranscode{
+                .tick = 0,
+                .image = std::move(decode),
+                .views = {},
+                .width = decode_width,
+                .height = decode_height,
+                .levels = decode_levels,
+                .layers = batch,
+                .unused_frames = 0,
+            };
+            for (u32 level = 0; level < decode_levels; ++level) {
+                pending.views.push_back(
+                    MakeStorageView(device.GetLogical(), level, *pending.image, DecodeFormat));
+            }
         }
     }
 
-    // Encode every level into one buffer, then copy it into the image.
-    const bool bc3 = !IsOpaqueBc1Astc(device, info) &&
-                     Settings::GetAstcRecompression() != Settings::AstcRecompression::Bc1;
-    const u64 block_bytes = bc3 ? 16 : 8;
-    // RescalesUnevenBc: the decode keeps the guest size and the encoder resamples each level to
-    // the host size.
-    const bool rescaled = RescalesUnevenBc(info);
-    const u32 host_width = rescaled ? RescaledBcInfo(info).size.width : width;
-    const u32 host_height = rescaled ? RescaledBcInfo(info).size.height : height;
-    boost::container::small_vector<VideoCommon::BufferImageCopy, 16> copies;
-    u64 total = 0;
-    for (u32 level = 0; level < levels; ++level) {
-        const u32 level_width = (std::max)(host_width >> level, 1U);
-        const u32 level_height = (std::max)(host_height >> level, 1U);
-        const u32 blocks_x = Common::DivCeil(level_width, 4U);
-        const u32 blocks_y = Common::DivCeil(level_height, 4U);
-        const u64 size = u64{blocks_x} * blocks_y * layers * block_bytes;
-        copies.push_back({
-            .buffer_offset = total,
-            .buffer_size = size,
-            .buffer_row_length = blocks_x * 4,
-            .buffer_image_height = blocks_y * 4,
-            .image_subresource{
-                .base_level = static_cast<s32>(level),
-                .base_layer = 0,
-                .num_layers = static_cast<s32>(layers),
-            },
-            .image_offset{0, 0, 0},
-            .image_extent{level_width, level_height, 1},
-        });
-        total += size;
-    }
-    // Deferred, and stamped once the copy below is recorded: a decode submits (wait), so a buffer
-    // stamped now carried the decode's tick while the encode and the copy ran a tick later, and
-    // the pool could free it, or hand it out again, once the GPU was past the decode.
+    // Deferred, and stamped once the copy below is recorded. The decode submits (wait), so a
+    // buffer stamped now carried the tick before that submit while the encode and the copy ran
+    // in the next one: the pool could hand it to the next transcode, or free it, once the GPU
+    // was past the decode, and two textures' blocks met in one buffer.
     auto output = staging_buffer_pool.Request(total, MemoryUsage::DeviceLocal, true);
-    // Batches don't submit between them: `map` carries this tick, and a later batch reading it a
-    // submit later could find it freed or refilled with the next upload (another texture's
-    // layers). The decode image is never sampled, so nothing needs the submit.
-    const bool batched = batch_layers < layers;
-    // Each layer's guest data is its whole mip chain (layer_stride bytes), so a batch of layers
-    // is a slice of the input; its blocks land after the previous layers' in each level.
-    for (u32 first = 0; first < layers; first += batch_layers) {
-        const u32 count = (std::min)(batch_layers, layers - first);
-        ImageInfo batch_info = info;
-        batch_info.resources.layers = static_cast<s32>(count);
-        StagingBufferRef batch_map = map;
-        batch_map.offset += u64{first} * info.layer_stride;
-        astc_decoder_pass->AssembleInto(
-            batch_info, 0,
-            count == layers ? image.guest_size_bytes : size_t{count} * info.layer_stride,
-            ASTCDecoderPass::Target{
-                .image = *pending.image,
-                .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
-                // A reused decode image may still be read by an encode in flight: the barrier
-                // has to wait for it (initialized), not start from top of pipe.
-                .initialized = reused || first != 0,
-                .level_view = [&pending](s32 level) { return *pending.views[level]; },
-                .wait = !batched,
-                .levels = levels,
-            },
-            batch_map, swizzles);
-        for (u32 level = 0; level < levels; ++level) {
-            const u64 layer_blocks_bytes = u64{Common::DivCeil(copies[level].image_extent.width,
-                                                               4U)} *
-                                           Common::DivCeil(copies[level].image_extent.height, 4U) *
-                                           block_bytes;
-            bc_encoder_pass->Encode(*pending.views[level], copies[level].image_extent.width,
-                                    copies[level].image_extent.height, count, bc3, output.buffer,
-                                    output.offset, total,
-                                    copies[level].buffer_offset + first * layer_blocks_bytes,
-                                    (std::max)(width >> level, 1U),
-                                    (std::max)(height >> level, 1U),
-                                    IsPixelFormatSRGB(info.format));
-        }
+
+    // A rescaled image encodes at its host size from the decode at the guest size.
+    boost::container::small_vector<u64, 16> level_offsets;
+    boost::container::small_vector<u64, 16> layer_bytes;
+    for (const auto& copy : copies) {
+        level_offsets.push_back(copy.buffer_offset);
+        layer_bytes.push_back(copy.buffer_size / layers);
     }
-    scheduler.Record([](vk::CommandBuffer cmdbuf) {
-        const VkMemoryBarrier barrier{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, barrier);
-    });
-    image.UploadMemory(output.buffer, output.offset, copies);
-    staging_buffer_pool.FreeDeferred(output);
+    ++(reused ? transcode_reuses : transcode_creates);
+    // A reused image may have more levels than this texture (and still be read by an encode in
+    // flight): only this texture's levels are decoded and encoded.
+    TranscodeAstcBatches(*astc_decoder_pass, *bc_encoder_pass, info, image.guest_size_bytes, map,
+                         swizzles, *pending.image, std::span(pending.views).first(levels), batch,
+                         bc3, output.buffer, output.offset, total, level_offsets, layer_bytes,
+                         host_width, host_height, IsPixelFormatSRGB(info.format), reused);
+    copy_output(output);
     pending.tick = scheduler.CurrentTick();
     pending_transcodes.push_back(std::move(pending));
+    NoteAstcTranscode(false, total, decode_layer_bytes * layers, batch < layers);
+}
+
+VideoCommon::RecycledFill TextureCacheRuntime::DefineRecycledContents(Image& image, bool) {
+    using VideoCommon::RecycledFill;
+    const PixelFormat host_format = image.HostFormat();
+    if (host_format == PixelFormat::Invalid ||
+        VideoCore::Surface::DefaultBlockWidth(host_format) != 1 ||
+        VideoCore::Surface::DefaultBlockHeight(host_format) != 1) {
+        TransitionImageLayout(image);
+        return RecycledFill::Left;
+    }
+    // One already initialized has contents of its own.
+    if (image.IsInitialized()) {
+        return RecycledFill::HadContents;
+    }
+    const VkImageSubresourceRange range{
+        .aspectMask = image.AspectMask(),
+        .baseMipLevel = 0,
+        .levelCount = VK_REMAINING_MIP_LEVELS,
+        .baseArrayLayer = 0,
+        .layerCount = VK_REMAINING_ARRAY_LAYERS,
+    };
+    const auto barrier = [&](VkAccessFlags src, VkAccessFlags dst, VkImageLayout from,
+                             VkImageLayout to) {
+        return VkImageMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = src,
+            .dstAccessMask = dst,
+            .oldLayout = from,
+            .newLayout = to,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image.Handle(),
+            .subresourceRange = range,
+        };
+    };
+    const bool depth_stencil =
+        (range.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record(
+        [to_clear = barrier(VK_ACCESS_NONE, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+         to_general = barrier(VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+         handle = image.Handle(), range, depth_stencil](vk::CommandBuffer cmdbuf) {
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, to_clear);
+            if (depth_stencil) {
+                static constexpr VkClearDepthStencilValue zero{.depth = 0.0f, .stencil = 0};
+                cmdbuf.ClearDepthStencilImage(handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                              zero, range);
+            } else {
+                static constexpr VkClearColorValue zero{.uint32 = {0, 0, 0, 0}};
+                cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, zero, range);
+            }
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, to_general);
+        });
+    // Only once the clear is recorded: if recording throws, the image is left unmarked, so a
+    // later definition still gives it its zeros and its layout.
+    void(image.ExchangeInitialization());
+    return RecycledFill::Zeroed;
 }
 
 void TextureCacheRuntime::TransitionImageLayout(Image& image) {
@@ -6204,6 +6997,88 @@ void TextureCacheRuntime::TransitionImageLayout(Image& image) {
                                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, barrier);
         });
     }
+}
+
+bool TextureCacheRuntime::CanClearZeroImage(const Image& image) const noexcept {
+    if (image.info.type == ImageType::Buffer || image.info.num_samples != 1 ||
+        image.Handle() == VK_NULL_HANDLE) {
+        return false;
+    }
+    constexpr ImageFlagBits excluded = ImageFlagBits::Converted | ImageFlagBits::Rescaled |
+                                       ImageFlagBits::SparseTiles | ImageFlagBits::SparseLayers |
+                                       ImageFlagBits::CompactLayers | ImageFlagBits::Unbacked |
+                                       ImageFlagBits::TrimmedLevels;
+    if (True(image.flags & excluded)) {
+        return false;
+    }
+    const PixelFormat format = image.info.format;
+    if (IsPixelFormatASTC(format) || VideoCore::Surface::IsPixelFormatBCn(format) ||
+        VideoCore::Surface::IsPixelFormatETC2(format) ||
+        VideoCore::Surface::DefaultBlockWidth(format) != 1 ||
+        VideoCore::Surface::DefaultBlockHeight(format) != 1) {
+        return false;
+    }
+    return image.AspectMask() != 0;
+}
+
+void TextureCacheRuntime::ClearZeroImage(Image& image) {
+    if (ENABLE_MSAA_RESOLVE_CONSUME) {
+        InvalidateResolveShadow(image.Handle());
+    }
+    const bool initialized = image.ExchangeInitialization();
+    const VkImage vk_image = image.Handle();
+    const VkImageAspectFlags aspect_mask = image.AspectMask();
+    const VkImageSubresourceRange range{
+        .aspectMask = aspect_mask,
+        .baseMipLevel = 0,
+        .levelCount = VK_REMAINING_MIP_LEVELS,
+        .baseArrayLayer = 0,
+        .layerCount = VK_REMAINING_ARRAY_LAYERS,
+    };
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([vk_image, aspect_mask, range, initialized](vk::CommandBuffer cmdbuf) {
+        const VkImageMemoryBarrier pre_barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask =
+                initialized ? VkAccessFlags(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+                            : VkAccessFlags(VK_ACCESS_NONE),
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vk_image,
+            .subresourceRange = range,
+        };
+        cmdbuf.PipelineBarrier(initialized ? vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER
+                                           : VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, pre_barrier);
+        if ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
+            constexpr VkClearColorValue zero_color{};
+            cmdbuf.ClearColorImage(vk_image, VK_IMAGE_LAYOUT_GENERAL, zero_color, range);
+        } else {
+            constexpr VkClearDepthStencilValue zero_ds{
+                .depth = 0.0f,
+                .stencil = 0,
+            };
+            cmdbuf.ClearDepthStencilImage(vk_image, VK_IMAGE_LAYOUT_GENERAL, zero_ds, range);
+        }
+        const VkImageMemoryBarrier post_barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = vk_image,
+            .subresourceRange = range,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, post_barrier);
+    });
 }
 
 } // namespace Vulkan

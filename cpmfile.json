@@ -147,6 +147,49 @@
         "repo": "eden-emulator/libadrenotools",
         "version": "8ba23b42d7"
     },
+    "libarchive": {
+        "bundled": true,
+        "hash": "6dba1d8899865304dc848b1ed43cfd2ee0d546084e6bb9ab1d6f693b048e54886e7323e92f19e164ef183afc785f7696c4010b81e63fe951ea9f07a267079d2f",
+        "options": [
+            "BUILD_SHARED_LIBS OFF",
+            "ENABLE_MBEDTLS OFF",
+            "ENABLE_NETTLE OFF",
+            "ENABLE_OPENSSL OFF",
+            "ENABLE_MD OFF",
+            "ENABLE_LIBB2 OFF",
+            "ENABLE_LZ4 OFF",
+            "ENABLE_LZO OFF",
+            "ENABLE_LZMA ON",
+            "ENABLE_ZSTD OFF",
+            "ENABLE_ZLIB OFF",
+            "ENABLE_BZip2 OFF",
+            "ENABLE_LIBXML2 OFF",
+            "ENABLE_BSDXML OFF",
+            "ENABLE_EXPAT OFF",
+            "ENABLE_WIN32_XMLLITE OFF",
+            "ENABLE_PCREPOSIX OFF",
+            "ENABLE_PCRE2POSIX OFF",
+            "ENABLE_LIBGCC OFF",
+            "POSIX_REGEX_LIB NONE",
+            "ENABLE_CNG OFF",
+            "ENABLE_TAR OFF",
+            "ENABLE_CPIO OFF",
+            "ENABLE_CAT OFF",
+            "ENABLE_UNZIP OFF",
+            "ENABLE_XATTR OFF",
+            "ENABLE_ACL OFF",
+            "ENABLE_ICONV OFF",
+            "ENABLE_TEST OFF",
+            "ENABLE_INSTALL OFF",
+            "ENABLE_WERROR OFF"
+        ],
+        "package": "LibArchive",
+        "patches": [
+            "0001-7zip-dictionary-limit.patch"
+        ],
+        "repo": "libarchive/libarchive",
+        "version": "v3.8.11"
+    },
     "libusb": {
         "find_args": "MODULE",
         "hash": "98c5f7940ff06b25c9aa65aa98e23de4c79a4c1067595f4c73cc145af23a1c286639e1ba11185cd91bab702081f307b973f08a4c9746576dc8d01b3620a3aeb5",
@@ -177,11 +220,11 @@
         "version": "ebb370ca83"
     },
     "moltenvk": {
-        "artifact": "MoltenVK-macOS-95fe5ad4.tar",
+        "artifact": "MoltenVK-macOS-95fe5ad4-r651bae27.tar",
         "bundled": true,
-        "hash": "88e79943ad34fce8e36f4a4a42826cb2dd09ebeb9c29d1f8fce63fa6b14c04c5d6e72eda8d8eda2b79578860177a9ba40eaae5fb247eabd6ef036aa2bc9a32c2",
+        "hash": "ee375697f30e3ce11ed53b1b3cc56c0217ad2d8806b61593ad49f740bd77bcd2aabab3880d190507bca351ec3eef430d6c34923363914ed1a0162ec45b191541",
         "repo": "zortos293/Lichii",
-        "version": "moltenvk-1.4.1-ryujinx-spirvcross-95fe5ad4"
+        "version": "moltenvk-1.4.1-ryujinx-spirvcross-95fe5ad4-r651bae27"
     },
     "nlohmann": {
         "hash": "6cc1e86261f8fac21cc17a33da3b6b3c3cd5c116755651642af3c9e99bb3538fd42c1bd50397a77c8fb6821bc62d90e6b91bcdde77a78f58f2416c62fc53b97d",
@@ -373,6 +416,27 @@
         "hash": "8b5c8b9aad4e869f28310b12cc314037feda81d92f26c23eaecdb35dc65042ca2e65f2e9606033e62a31bcc737a9a950500ffcbdb8677d6ab20e820ea14f2b79",
         "repo": "Cyan4973/xxHash",
         "version": "v0.8.3"
+    },
+    "xz": {
+        "bundled": true,
+        "hash": "7b1f6439cf69fac45cc5a70e038a6794eb0cbcbe00717e33da93ba20d01d01339d237dd3a8a6d683ffe111566a4d3d977ba2099ca4c76e7e861651b860252481",
+        "options": [
+            "BUILD_SHARED_LIBS OFF",
+            "XZ_NLS OFF",
+            "XZ_DOC OFF",
+            "XZ_TOOL_XZDEC OFF",
+            "XZ_TOOL_LZMADEC OFF",
+            "XZ_TOOL_LZMAINFO OFF",
+            "XZ_TOOL_XZ OFF",
+            "XZ_THREADS no",
+            "XZ_MICROLZMA_ENCODER OFF",
+            "XZ_MICROLZMA_DECODER OFF",
+            "XZ_LZIP_DECODER OFF",
+            "XZ_SANDBOX no"
+        ],
+        "package": "xz",
+        "repo": "tukaani-project/xz",
+        "version": "v5.8.5"
     },
     "zbic": {
         "hash": "fbe2f37986377d7f0d96ae3224c80b5971df6e8b6961f68061f1975ebb2e8cb78f07b90f014b007be4023dbf5513581504e7f7d61a5237cb2a8a7a61ae11e482",

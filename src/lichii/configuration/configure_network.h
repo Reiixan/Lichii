@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <vector>
 #include <QWidget>
 #include "common/nextendo.h"
@@ -19,19 +20,21 @@ class ConfigureNetwork : public QWidget {
     Q_OBJECT
 
 public:
-    explicit ConfigureNetwork(const Core::System& system_, QWidget* parent = nullptr,
-                              bool per_game = false);
+    explicit ConfigureNetwork(const Core::System& system_, QWidget* parent = nullptr);
     ~ConfigureNetwork() override;
 
     void ApplyConfiguration();
 
     // Why nextendo.network refuses online play, from GET /api/online-status's reason.
     static QString OnlineRefusal(const std::string& reason);
+    static QString ClockOverrideNote();
 
     enum class NextendoTone { Info, Success, Warning, Error };
     // The profile the Nextendo status, sign-in and sign-out apply to.
     Common::UUID NextendoProfile() const;
     QString NextendoStatus() const;
+    // The network adapter row's description, which says when a saved adapter is unavailable.
+    QString NetworkInterfaceNote() const;
     NextendoTone NextendoStatusTone() const {
         return nextendo_tone;
     }
@@ -42,6 +45,8 @@ public:
     // The outcome of the last friends request, empty when it needs no message.
     QString NextendoFriendsMessage() const;
     void RefreshNextendoFriends();
+    /// Rereads the profile list after profiles were added or removed.
+    void RefreshNextendoProfiles();
     void AddNextendoFriend(const QString& code);
     // Asks before a removal, over the ask widget.
     void AnswerNextendoFriend(u64 pid, Common::Nextendo::FriendAction action, QWidget* ask);
@@ -56,6 +61,8 @@ private:
     void showEvent(QShowEvent*) override;
     void RetranslateUI();
     void SetConfiguration();
+    // Lists Automatic and every adapter with an IPv4 address, each with its address.
+    void ShowNetworkInterfaces(const std::string& saved);
     // Fills the picker with the users there are now, keeping the shown one while it exists.
     void ShowNextendoProfiles();
     void SwitchNextendoProfile();
@@ -78,6 +85,8 @@ private:
     bool nextendo_signing_in{};
     NextendoTone nextendo_tone{NextendoTone::Info};
     bool network_interface_chosen{};
+    // The saved adapter while it is unavailable and Automatic stands in for it.
+    QString network_interface_missing;
     std::optional<Common::Nextendo::OnlineStatus> nextendo_online;
     struct NextendoProfileEntry {
         Common::UUID uuid;
@@ -87,6 +96,4 @@ private:
     std::vector<NextendoProfileEntry> nextendo_profiles;
 
     const Core::System& system;
-    // The accounts belong to profiles, not games, so a game's properties don't offer them.
-    const bool per_game;
 };

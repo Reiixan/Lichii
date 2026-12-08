@@ -86,15 +86,19 @@ Result NcaReader::Initialize(VirtualFile base_storage, const NcaCryptoConfigurat
     // Check that we successfully created the storage.
     R_UNLESS(work_header_storage != nullptr, ResultAllocationMemoryFailedInNcaReaderA);
 
-    // Read the header.
-    work_header_storage->ReadObject(std::addressof(m_header), 0);
+    // Read the header. A file whose size is a claim (a range of its container) can hold fewer bytes
+    // than the header despite the size check above: the AES-XTS header storage then reads nothing
+    // and leaves the raw bytes it got in the header, so a short read is refused.
+    R_UNLESS(work_header_storage->ReadObject(std::addressof(m_header), 0) == sizeof(m_header),
+             ResultInvalidNcaHeader);
 
     // Validate the magic.
     if (const Result magic_result = CheckNcaMagic(m_header.magic); R_FAILED(magic_result)) {
         R_UNLESS(!require_signature, magic_result);
 
         // Try to use a plaintext header, as a decrypted NCA (DNCA magic) has.
-        base_storage->ReadObject(std::addressof(m_header), 0);
+        R_UNLESS(base_storage->ReadObject(std::addressof(m_header), 0) == sizeof(m_header),
+                 ResultInvalidNcaHeader);
         R_UNLESS(m_header.magic == NcaHeader::MagicDecrypted ||
                      R_SUCCEEDED(CheckNcaMagic(m_header.magic)),
                  magic_result);

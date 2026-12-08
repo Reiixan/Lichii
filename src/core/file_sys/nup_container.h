@@ -149,17 +149,20 @@ private:
         u8 codec{};
     };
 
+    struct ZstdProbeScratch;
     bool Parse();
     bool ParseMeta(PackageInfo& package);
     bool ValidateDirTree() const;
     /// With serve_stand_ins, a .zs member with no zstd header is served from a sound sibling.
-    void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins);
+    void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins,
+                      ZstdProbeScratch& scratch);
     VirtualFile OpenFileAs(std::size_t file_index, const std::string& name);
     /// Whether a member starts with the zstd frame magic; nothing when it cannot be read.
-    std::optional<bool> HasZstdMagic(std::size_t file_index) const;
+    std::optional<bool> HasZstdMagic(std::size_t file_index, ZstdProbeScratch& scratch) const;
     /// A sound sibling to serve in place of a damaged .zs member, if any.
     std::optional<std::size_t> FindStandIn(std::size_t damaged,
-                                           std::span<const std::size_t> siblings) const;
+                                           std::span<const std::size_t> siblings,
+                                           ZstdProbeScratch& scratch) const;
     VirtualDir BuildPackageDir(u32 dir_index, bool serve_stand_ins);
     std::vector<u8> ReadExtentRaw(const FileNode& node) const;
 

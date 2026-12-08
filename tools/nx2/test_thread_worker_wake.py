@@ -48,17 +48,21 @@ class RunnerExitCodes(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", RUNNER, "--cxx", self.compiler, *arguments],
                               capture_output=True, text=True, env=env, timeout=120)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
     def test_both_cases_wake(self):
         self.assertEqual(self.run_runner(STUB_RESULT="woke").returncode, 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
     def test_lost_wake(self):
         self.assertEqual(self.run_runner(STUB_RESULT="lost").returncode, 1)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
     def test_signal_is_a_harness_failure(self):
         run = self.run_runner(STUB_RESULT="signal")
         self.assertEqual(run.returncode, 2)
         self.assertIn("killed by signal", run.stdout)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
     def test_unexpected_exit_code_is_a_harness_failure(self):
         run = self.run_runner(STUB_RESULT="odd")
         self.assertEqual(run.returncode, 2)
@@ -67,13 +71,16 @@ class RunnerExitCodes(unittest.TestCase):
     def test_unsupported(self):
         self.assertEqual(self.run_runner(STUB_RESULT="unsupported").returncode, 77)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
     def test_build_failure(self):
         self.assertEqual(self.run_runner(STUB_BUILD_FAILS="1").returncode, 2)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
     def test_missing_compiler(self):
         missing = os.path.join(self.work.name, "missing-cxx")
         self.assertEqual(self.run_runner("--cxx", missing, STUB_RESULT="woke").returncode, 2)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
     def test_unknown_revision(self):
         run = self.run_runner("--rev", "does-not-exist", STUB_RESULT="woke")
         self.assertEqual(run.returncode, 2)

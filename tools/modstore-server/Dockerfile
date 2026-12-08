@@ -9,6 +9,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /modstore .
 
 FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /modstore /modstore
 USER 65532:65532
 ENV MODSTORE_DATA_DIR=/data MODSTORE_PUBLIC_ADDR=0.0.0.0:8767 GOMEMLIMIT=120MiB

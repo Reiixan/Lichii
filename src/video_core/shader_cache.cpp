@@ -27,6 +27,7 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/fire_emblem_upscale.h"
+#include "video_core/nx2_compute_writes.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_debug_control.h"
@@ -190,12 +191,20 @@ u64 ShaderCache::MeshStateHash() const {
 bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     auto& dirty{maxwell3d->dirty.flags};
     const u64 removals{removal_serial.load(std::memory_order_acquire)};
+    const u64 map_serial{gpu_memory->HostPointerSerial()};
+    const bool cache_valid =
+        removals == seen_removal_serial && map_serial == seen_map_serial &&
+        gpu_memory == seen_gpu_memory;
     if (!dirty[VideoCommon::Dirty::Shaders] && removals == seen_removal_serial &&
-        (last_shaders_valid || seen_map_serial == gpu_memory->HostPointerSerial())) {
+        (last_shaders_valid || map_serial == seen_map_serial)) {
         return last_shaders_valid;
     }
+    if (!cache_valid) {
+        stage_addr_cache = {};
+    }
     seen_removal_serial = removals;
-    seen_map_serial = gpu_memory->HostPointerSerial();
+    seen_map_serial = map_serial;
+    seen_gpu_memory = gpu_memory;
     dirty[VideoCommon::Dirty::Shaders] = false;
 
     const GPUVAddr base_addr{maxwell3d->regs.program_region.Address()};
@@ -221,76 +230,88 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
         const GPUVAddr shader_addr{native
             ? (static_cast<u64>(shader_config.reserved[0] & 0xff) << 32) | shader_config.reserved[1]
             : base_addr + shader_config.offset};
-        const std::optional<VAddr> cpu_shader_addr{gpu_memory->GpuToCpuAddress(shader_addr)};
-        if (!cpu_shader_addr) {
-            LOG_ERROR(HW_GPU, "Invalid GPU address for shader {:#016x}", shader_addr);
-            last_shaders_valid = false;
-            return false;
-        }
-        const ShaderInfo* shader_info{TryGet(*cpu_shader_addr)};
+        const size_t cache_idx =
+            static_cast<size_t>(((shader_addr >> 6) * 0x9E3779B97F4A7C15ULL) >> 57);
+        StageAddrEntry& cache_entry = stage_addr_cache[cache_idx];
+        const ShaderInfo* shader_info =
+            (cache_entry.info != nullptr && cache_entry.gpu_addr == shader_addr)
+                ? cache_entry.info
+                : nullptr;
         if (!shader_info) {
-            if (const auto error = LookupRejection(*cpu_shader_addr, shader_addr, seen_map_serial)) {
-                if (!native) {
-                    std::rethrow_exception(error);
-                }
-                // A rejected native program skips draws without throwing again.
-                maxwell3d->GetNativeMacroEngine().native_execution_failed = true;
+            const std::optional<VAddr> cpu_shader_addr{gpu_memory->GpuToCpuAddress(shader_addr)};
+            if (!cpu_shader_addr) {
+                LOG_ERROR(HW_GPU, "Invalid GPU address for shader {:#016x}", shader_addr);
                 last_shaders_valid = false;
                 return false;
             }
-            const u32 start_address{native ? 0 : shader_config.offset};
-            try {
-                // Native programs are lowered while the environment is built (once: the
-                // ShaderInfo keeps the result for the pipeline's environments).
-                const Nx2Profile::Scope profile_scope{Nx2Profile::Zone::ShaderCapture};
-                GraphicsEnvironment env{*maxwell3d, *gpu_memory, program, native ? shader_addr : base_addr, start_address,
-                                        {}, shader_cache_v2};
-                shader_info = MakeShaderInfo(env, *cpu_shader_addr);
-            } catch (const Shader::Exception&) {
-                RememberRejection(*cpu_shader_addr, shader_addr, seen_map_serial);
-                // Once per program: which stage slot it is bound to, its header and the slot's
-                // registers (to tell how a pipeline with task/mesh programs is set up).
-                static std::unordered_set<GPUVAddr> described;
-                if (native && described.insert(shader_addr).second) {
-                    std::array<u32, 5> header{};
-                    gpu_memory->ReadBlockUnsafe(shader_addr, header.data(), sizeof(header));
-                    std::array<u32, sizeof(shader_config) / sizeof(u32)> config{};
-                    std::memcpy(config.data(), &shader_config, sizeof(config));
-                    LOG_ERROR(HW_GPU, "Rejected program {:#x} is bound to stage {}: header {:08x}, slot {:08x}",
-                              shader_addr, index, fmt::join(header, " "), fmt::join(config, " "));
+            shader_info = TryGet(*cpu_shader_addr);
+            if (!shader_info) {
+                if (const auto error = LookupRejection(*cpu_shader_addr, shader_addr, seen_map_serial)) {
+                    if (!native) {
+                        std::rethrow_exception(error);
+                    }
+                    // A rejected native program skips draws without throwing again.
+                    maxwell3d->GetNativeMacroEngine().native_execution_failed = true;
+                    last_shaders_valid = false;
+                    return false;
                 }
-                if (native && std::getenv("EDEN_NX2_SHADER_DUMP")) {
-                    for (size_t next = index + 1; next < unique_hashes.size(); ++next) {
-                        const auto next_program =
-                            static_cast<Tegra::Engines::Maxwell3D::Regs::ShaderType>(next);
-                        if (!maxwell3d->regs.IsShaderConfigEnabled(next) ||
-                            (mesh && next_program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Geometry) ||
-                            (!maxwell3d->regs.rasterize_enable &&
-                             next_program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Pixel)) {
-                            continue;
-                        }
-                        const auto& next_config = maxwell3d->regs.pipelines[next];
-                        const GPUVAddr next_address =
-                            (static_cast<u64>(next_config.reserved[0] & 0xff) << 32) |
-                            next_config.reserved[1];
-                        if (!gpu_memory->IsFullyMappedRange(next_address, 128)) {
-                            LOG_WARNING(HW_GPU, "Downstream native stage {} at {:#x} is unmapped",
-                                        next, next_address);
-                            continue;
-                        }
-                        try {
-                            GraphicsEnvironment capture{*maxwell3d, *gpu_memory, next_program,
-                                                        next_address, 0};
-                            LOG_INFO(HW_GPU, "Preflighted downstream native stage {} at {:#x}",
-                                     next, next_address);
-                        } catch (const std::exception& error) {
-                            LOG_ERROR(HW_GPU, "Downstream native stage {} at {:#x} rejected: {}",
-                                      next, next_address, error.what());
+                const u32 start_address{native ? 0 : shader_config.offset};
+                try {
+                    // Native programs are lowered while the environment is built (once: the
+                    // ShaderInfo keeps the result for the pipeline's environments).
+                    const Nx2Profile::Scope profile_scope{Nx2Profile::Zone::ShaderCapture};
+                    GraphicsEnvironment env{*maxwell3d, *gpu_memory, program,
+                                            native ? shader_addr : base_addr, start_address, {},
+                                            shader_cache_v2};
+                    shader_info = MakeShaderInfo(env, *cpu_shader_addr);
+                } catch (const Shader::Exception&) {
+                    RememberRejection(*cpu_shader_addr, shader_addr, seen_map_serial);
+                    // Once per program: which stage slot it is bound to, its header and the slot's
+                    // registers (to tell how a pipeline with task/mesh programs is set up).
+                    static std::unordered_set<GPUVAddr> described;
+                    if (native && described.insert(shader_addr).second) {
+                        std::array<u32, 5> header{};
+                        gpu_memory->ReadBlockUnsafe(shader_addr, header.data(), sizeof(header));
+                        std::array<u32, sizeof(shader_config) / sizeof(u32)> config{};
+                        std::memcpy(config.data(), &shader_config, sizeof(config));
+                        LOG_ERROR(HW_GPU,
+                                  "Rejected program {:#x} is bound to stage {}: header {:08x}, slot {:08x}",
+                                  shader_addr, index, fmt::join(header, " "), fmt::join(config, " "));
+                    }
+                    if (native && std::getenv("EDEN_NX2_SHADER_DUMP")) {
+                        for (size_t next = index + 1; next < unique_hashes.size(); ++next) {
+                            const auto next_program =
+                                static_cast<Tegra::Engines::Maxwell3D::Regs::ShaderType>(next);
+                            if (!maxwell3d->regs.IsShaderConfigEnabled(next) ||
+                                (mesh && next_program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Geometry) ||
+                                (!maxwell3d->regs.rasterize_enable &&
+                                 next_program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Pixel)) {
+                                continue;
+                            }
+                            const auto& next_config = maxwell3d->regs.pipelines[next];
+                            const GPUVAddr next_address =
+                                (static_cast<u64>(next_config.reserved[0] & 0xff) << 32) |
+                                next_config.reserved[1];
+                            if (!gpu_memory->IsFullyMappedRange(next_address, 128)) {
+                                LOG_WARNING(HW_GPU, "Downstream native stage {} at {:#x} is unmapped",
+                                            next, next_address);
+                                continue;
+                            }
+                            try {
+                                GraphicsEnvironment capture{*maxwell3d, *gpu_memory, next_program,
+                                                            next_address, 0};
+                                LOG_INFO(HW_GPU, "Preflighted downstream native stage {} at {:#x}",
+                                         next, next_address);
+                            } catch (const std::exception& error) {
+                                LOG_ERROR(HW_GPU, "Downstream native stage {} at {:#x} rejected: {}",
+                                          next, next_address, error.what());
+                            }
                         }
                     }
+                    throw;
                 }
-                throw;
             }
+            cache_entry = {shader_addr, shader_info};
         }
         shader_infos[index] = shader_info;
         unique_hashes[index] = shader_info->unique_hash;
@@ -600,6 +621,7 @@ void ShaderCache::RemovePendingShaders() {
     if (marked_for_removal.empty()) {
         return;
     }
+    VideoCommon::Nx2ComputeWrites::InvalidateAll();
     // Remove duplicates
     std::ranges::sort(marked_for_removal);
     marked_for_removal.erase(std::unique(marked_for_removal.begin(), marked_for_removal.end()),

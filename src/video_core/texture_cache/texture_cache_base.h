@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <source_location>
@@ -41,6 +42,7 @@
 #include "video_core/texture_cache/pending_download.h"
 #include "common/thread_worker.h"
 #include "video_core/compatible_formats.h"
+#include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/engines/fermi_2d.h"
@@ -67,6 +69,14 @@ struct ChannelState;
 } // namespace Tegra
 
 namespace VideoCommon {
+
+/// What TextureCacheRuntime::DefineRecycledContents did with a pooled image whose first use
+/// defines none of it.
+enum class RecycledFill : u8 {
+    Zeroed,      ///< Given zeros
+    HadContents, ///< Already initialized: it had contents of its own, nothing was done
+    Left,        ///< Only its layout: no clear for its format and no zeros could be given
+};
 
 using Tegra::Texture::TICEntry;
 using Tegra::Texture::TSCEntry;
@@ -108,6 +118,7 @@ struct SampledTextureMemo {
         TSCEntry tsc{};
         u32 raw{};        ///< The handle word
         u32 view_index{}; ///< The texture header index the handle gives
+        u32 tic_index{};  ///< The clamped TIC table index bound_ids[] holds
         ImageViewId view{};
         SamplerId sampler{};
     };
@@ -268,13 +279,15 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     using BufferType = typename P::BufferType;
 
     static constexpr u32 LayerUploadMinSize = 64U << 20;
+    /// Smallest plain array whose layers are uploaded one at a time when only some are dirty.
+    static constexpr u32 PlainArrayUploadMinSize = 32U << 20;
     static constexpr size_t LargeScratchCapacity = 64U << 20;
 
     /// Splits large 2D image uploads into smaller chunks, avoiding multi-hundred MiB staging buffers.
     bool UploadInChunks(Image& image);
 
-    /// Large layered images whose refresh can decode only the layers written since the last one.
-    [[nodiscard]] bool UploadsByLayer(const ImageBase& image) const noexcept;
+    /// Large layered images whose refresh can upload only the layers written since the last one.
+    [[nodiscard]] static bool UploadsByLayer(const ImageBase& image) noexcept;
 
     /// Records the layers a write of [cpu_addr, +size) touches.
     void MarkLayersWritten(Image& image, DAddr cpu_addr, size_t size);
@@ -333,11 +346,23 @@ public:
     /// Notify the cache that a new frame has been queued
     void TickFrame();
 
+    /// Where the guest CPU writes into GPU-written memory that were collected but not applied yet
+    /// come from (as BufferCache::SetPendingCpuWrites): the collector's write-backs must not write
+    /// over them.
+    using PendingCpuWrites = std::function<void(const std::function<void(DAddr, size_t)>&)>;
+    void SetPendingCpuWrites(PendingCpuWrites source) {
+        pending_cpu_writes = std::move(source);
+    }
+
     /// Return a constant reference to the given image view id
     [[nodiscard]] const ImageView& GetImageView(ImageViewId id) const noexcept;
 
     /// Return a reference to the given image view id
     [[nodiscard]] ImageView& GetImageView(ImageViewId id) noexcept;
+
+    [[nodiscard]] ImageView* TryGetImageView(ImageViewId id) noexcept {
+        return slot_image_views.contains(id) ? &slot_image_views[id] : nullptr;
+    }
 
     [[nodiscard]] u32 ImageViewGeneration(ImageViewId id) const noexcept {
         return slot_image_views.Generation(id);
@@ -410,6 +435,69 @@ public:
     /// Get the sampler id from the graphics/compute descriptor table in the specified index
     SamplerId GetSamplerId(u32 index, bool compute);
 
+    [[nodiscard]] u64 FrameTick() const noexcept {
+        return frame_tick;
+    }
+
+    [[nodiscard]] u64 SamplingChangeSerial() const noexcept {
+        return g_sampling_change_serial.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] const void* GraphicsImageTableKey() const noexcept {
+        return &channel_state->graphics_image_table;
+    }
+    [[nodiscard]] u64 GraphicsImageTableChanges() const noexcept {
+        return channel_state->graphics_image_table.changes;
+    }
+    [[nodiscard]] const void* GpuMemoryKey() const noexcept {
+        return gpu_memory;
+    }
+    using ImageSnapshot = typename DescriptorTable<Tegra::Texture::TICEntry, ImageViewId>::Snapshot;
+
+    [[nodiscard]] bool CaptureGraphicsImages(std::span<const ImageViewInOut> views,
+                                             ImageSnapshot& snapshot) const;
+
+    [[nodiscard]] bool GraphicsImagesMatch(const ImageSnapshot& snapshot) const noexcept {
+        return channel_state->graphics_image_table.MatchesSnapshot(*gpu_memory, snapshot);
+    }
+
+    /// The graphics sampler table GetSamplerId(index, false) reads, and its binding generation.
+    [[nodiscard]] const void* GraphicsSamplerTableKey() const noexcept {
+        return &channel_state->graphics_sampler_table;
+    }
+    [[nodiscard]] u64 GraphicsSamplerTableChanges() const noexcept {
+        return channel_state->graphics_sampler_table.changes;
+    }
+    using SamplerSnapshot = typename DescriptorTable<Tegra::Texture::TSCEntry, SamplerId>::Snapshot;
+
+    void CaptureGraphicsSamplers(std::span<u32> indices, std::span<const SamplerId> ids,
+                                 SamplerSnapshot& snapshot) const {
+        const auto& table = channel_state->graphics_sampler_table;
+        for (size_t i = 0; i < indices.size(); ++i) {
+            if (table.ContainsIndex(indices[i]) && table.bound_ids[indices[i]] != ids[i]) {
+                snapshot.valid = false;
+                return;
+            }
+        }
+        table.CaptureSnapshot(indices, snapshot);
+    }
+
+    [[nodiscard]] bool GraphicsSamplersMatch(const SamplerSnapshot& snapshot) const noexcept {
+        return channel_state->graphics_sampler_table.MatchesSnapshot(*gpu_memory, snapshot);
+    }
+    /// Large ranges of graphics texture views (a 1,024-element texture array, say) repeat from
+    /// draw to draw. ReuseImageViewRange fills the ids FillImageViews resolved for the same header
+    /// indices earlier in this frame, while no view was removed, no header re-read and none of the
+    /// images needs preparing; KeepImageViewRange keeps a range FillImageViews just resolved.
+    /// `key`: nonzero names the range's indices (the caller knows they are the same whenever
+    /// the key is), else the indices are hashed and compared. Both return the range's distinct
+    /// views (nullptr when nothing was reused), good until the next frame.
+    /// `fill_serial`: set to a number that is the same exactly when the range's ids are.
+    [[nodiscard]] const std::vector<ImageViewInOut>* ReuseImageViewRange(
+        std::span<ImageViewInOut> views, u64 key = 0, u64* fill_serial = nullptr);
+    const std::vector<ImageViewInOut>* KeepImageViewRange(std::span<const ImageViewInOut> views,
+                                                          u64 key = 0, u64* fill_serial = nullptr);
+
     /// Return a constant reference to the given sampler id
     [[nodiscard]] const Sampler& GetSampler(SamplerId id) const noexcept;
 
@@ -434,12 +522,20 @@ public:
     /// UpdateRenderTargets should be called before this
     Framebuffer* GetFramebuffer();
 
+    [[nodiscard]] u64 RenderTargetsSerial() const noexcept {
+        return render_targets_serial;
+    }
+
     /// Whether render target `index` was first written in an earlier frame: a target the title
     /// draws every frame, rather than one it fills once (Eglantine #874).
     [[nodiscard]] bool ColorTargetWrittenBeforeThisFrame(u32 index) noexcept;
 
     [[nodiscard]] const RenderTargets& GetRenderTargets() const noexcept {
         return render_targets;
+    }
+
+    [[nodiscard]] bool HasA2B10G10R10ColorRT() const noexcept {
+        return has_a2b10g10r10_color_rt;
     }
 
     [[nodiscard]] Runtime& GetRuntime() noexcept {
@@ -552,9 +648,21 @@ public:
     /// Prepare an image to be used
     void PrepareImage(ImageId image_id, bool is_modification, bool invalidate);
 
+    /// Forget armed read-trap bookkeeping for pages disarmed or uncached externally.
+    void ForgetReadTraps(DAddr cpu_addr, u64 size) {
+        if (size == 0 || cpu_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Subtract(begin, end - begin);
+    }
+
     Common::SpinRecursiveMutex mutex;
 
 private:
+    PendingCpuWrites pending_cpu_writes;
+
     /// Iterate over all page indices in a range
     template <typename Func>
     static void ForEachCPUPage(DAddr addr, size_t size, Func&& func) {
@@ -593,6 +701,8 @@ private:
 
     /// Find or create an image view in the guest descriptor table
     ImageViewId VisitImageView(u32 index, bool compute);
+    ImageViewId VisitImageViewPrepared(u32 index, bool compute, bool uses_byte_offset,
+                                       bool native_tiling);
 
     /// Find or create a framebuffer with the given render target parameters
     FramebufferId GetFramebufferId(const RenderTargets& key);
@@ -637,17 +747,32 @@ private:
     /// Find or create a sampler from a guest descriptor sampler
     [[nodiscard]] SamplerId FindSampler(const TSCEntry& config, bool compute);
 
+    struct PendingRenderTarget {
+        ImageId image_id{};
+        ImageViewInfo view_info{};
+        ImageInfo info{};
+        GPUVAddr gpu_addr{};
+        size_t rt_cache_idx{};
+        bool uses_native_tiling{};
+        bool can_cache{};
+    };
+
     /// Find or create an image view for the given color buffer index
     [[nodiscard]] ImageViewId FindColorBuffer(size_t index);
+    [[nodiscard]] ImageViewId FindColorBufferPending(size_t index, PendingRenderTarget& pending);
 
     /// Find or create an image view for the depth buffer
     [[nodiscard]] ImageViewId FindDepthBuffer();
+    [[nodiscard]] ImageViewId FindDepthBufferPending(PendingRenderTarget& pending);
 
     [[nodiscard]] bool UsePaddedTargetWidths() const;
     void ClipPaddedTarget(ImageInfo& info) const;
 
     /// Find or create a view for a render target with the given image parameters
     [[nodiscard]] ImageViewId FindRenderTargetView(const ImageInfo& info, GPUVAddr gpu_addr);
+    [[nodiscard]] ImageViewId FindRenderTargetPending(const ImageInfo& info, GPUVAddr gpu_addr,
+                                                      PendingRenderTarget& pending);
+    [[nodiscard]] ImageViewId FinalizePendingRenderTarget(const PendingRenderTarget& pending);
 
     /// Iterates over all the images in a region calling func
     template <typename Func>
@@ -692,8 +817,28 @@ private:
     /// Per image view, the (channel, descriptor) entries of the channels' image_views maps that
     /// point to it. Deleting an image erased them by scanning every map (title 1: ~5,000 entries,
     /// 50-130 us for each deleted image, dozens a frame while the collector runs).
-    std::unordered_map<ImageViewId, boost::container::small_vector<std::pair<size_t, TICEntry>, 2>>
+    ::Common::unordered_map<ImageViewId,
+                            boost::container::small_vector<std::pair<size_t, TICEntry>, 2>>
         image_view_descriptors;
+
+    struct ImageViewTicSlot {
+        size_t channel;
+        u32 index;
+        bool compute;
+        bool operator==(const ImageViewTicSlot&) const noexcept = default;
+    };
+    struct ImageViewTicSlots {
+        static constexpr size_t MAX_TRACKED_SLOTS = 16;
+        boost::container::small_vector<ImageViewTicSlot, 4> slots;
+        bool overflowed{};
+    };
+    /// Flat per-ImageViewId index of the TIC table slots holding it, so DeleteImage and
+    /// InvalidateScale evict only those slots instead of invalidating every channel's full table.
+    std::vector<ImageViewTicSlots> image_view_tic_slots;
+
+    void BindImageViewTicSlot(DescriptorTable<TICEntry, ImageViewId>& table, u32 index,
+                              ImageViewId view_id, bool compute);
+    void EvictImageViewTicSlots(std::span<const ImageViewId> removed_views);
 
     /// Remove framebuffers using the given image views from the cache
     void RemoveFramebuffers(std::span<const ImageViewId> removed_views);
@@ -776,8 +921,10 @@ private:
     RenderTargets render_targets;
     u64 render_targets_serial = 0;
     u32 rt_active_mask = 0;
+    bool has_a2b10g10r10_color_rt = false;
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
+    bool has_failed_render_target = false;
     Churn churn;
     /// EDEN_NX2_GPU_PROFILE: ASTC images (decoded on the GPU where the host lacks ASTC) created,
     /// created again at the address and shape of one deleted before, deleted (young: within
@@ -800,12 +947,39 @@ private:
     static u64 AstcChurnKey(const ImageBase& image) noexcept;
     void ReportAstcChurn();
     u64 image_view_removal_serial = 0;
+    u64 image_structure_serial = 0;
     u64 feedback_render_targets_serial = 0;
     bool feedback_depth_dirty = true;
     FramebufferId last_framebuffer_id{};
     u64 last_framebuffer_serial = 0;
 
+    struct RenderTargetViewCacheEntry {
+        const Tegra::MemoryManager* gpu_memory{};
+        u64 host_serial{};
+        u64 structure_serial{};
+        u64 view_removal_serial{};
+        GPUVAddr gpu_addr{};
+        PixelFormat format{PixelFormat::Invalid};
+        ImageType type{ImageType::e1D};
+        SubresourceExtent resources{};
+        Extent3D size{};
+        Extent3D block{};
+        u32 pitch{};
+        u32 layer_stride{};
+        u32 num_samples{};
+        u32 tile_width_spacing{};
+        bool uses_native_tiling{};
+        bool maxwell_gob_layout{};
+        bool rescaleable{};
+        bool downscaleable{};
+        ImageViewId view_id{};
+    };
+    static constexpr size_t RenderTargetViewCacheSize = 32;
+    std::array<RenderTargetViewCacheEntry, RenderTargetViewCacheSize> rt_view_cache{};
+
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
+    ::Common::unordered_map<ImageViewId, boost::container::small_vector<RenderTargets, 4>>
+        view_framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;
     ::Common::unordered_map<ImageId, boost::container::small_vector<ImageViewId, 16>> sparse_views;
 
@@ -986,6 +1160,18 @@ private:
     u64 tc_stale_skip_bytes{};
     u64 tc_stale_gpu_written{};  ///< Stale but buffer-written pages: uploaded after all
 
+    /// Images from the image pool given zeros where their first use defined nothing (last 600
+    /// frames), by case: the stale-page skip, the host-memory backoff, the layered upload and the
+    /// single upload that could not allocate; and those left as they were (no clear for their
+    /// format, and no memory for zeros or no layout to put them in).
+    std::array<u64, 4> tc_recycled_defined{};
+    u64 tc_recycled_left{};
+    /// The four cases of tc_recycled_defined.
+    enum class RecycledCase : u8 { StaleSkip, MemoryBackoff, LayersNoMemory, UploadNoMemory };
+    /// A pooled image whose first use defines none of it is given zeros (see
+    /// TextureCacheRuntime::DefineRecycledContents), otherwise only its layout.
+    void LeaveWithoutContents(Image& image, bool recycled, RecycledCase what, bool may_allocate);
+
     /// The CPU address an image at gpu_addr is keyed by: its backing, or a fixed stand-in.
     [[nodiscard]] std::optional<DAddr> ImageCpuAddress(GPUVAddr gpu_addr, size_t size) const;
 
@@ -1015,6 +1201,9 @@ private:
     struct BufferDownload {
         GPUVAddr address;
         size_t size;
+        size_t row_bytes{};
+        size_t row_pitch{};
+        u32 rows{};
     };
 
     using PendingDownload = PendingImageDownload<Image>;
@@ -1081,6 +1270,8 @@ private:
     /// Bytes of images per device memory block, for the collector (refreshed every 60 frames).
     std::unordered_map<u64, u64> block_image_bytes;
     u64 block_image_bytes_frame{~0ULL};
+    std::vector<ImageId> gc_candidates;
+    std::vector<std::pair<double, ImageId>> gc_ordered;
     DelayedDestructionRing<ImageView, TICKS_TO_DESTROY> sentenced_image_view;
     DelayedDestructionRing<Framebuffer, TICKS_TO_DESTROY> sentenced_framebuffers;
 
@@ -1100,8 +1291,55 @@ private:
     } upload_trace;
     Tegra::Texture::UnswizzleWorker unswizzle_worker;
 
+    /// Arms fine-grained read traps for GPU-modified image memory so reactive flushing does not
+    /// need blanket read protection on read-only cached pages.
+    void ArmReadTraps(DAddr cpu_addr, u64 size) {
+        if (size == 0 || cpu_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Arm(begin, end - begin, [this](DAddr part, u64 part_size) {
+            device_memory.ArmReadTraps(part, part_size);
+        });
+    }
+
+    void ArmImageReadTraps(ImageBase& image) {
+        if (False(image.flags & ImageFlagBits::Tracked)) {
+            return;
+        }
+        if (False(image.flags & ImageFlagBits::Sparse)) {
+            ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
+            return;
+        }
+        ForEachSparseSegment(image,
+                             [this]([[maybe_unused]] GPUVAddr gpu_addr, DAddr cpu_addr,
+                                    size_t size) { ArmReadTraps(cpu_addr, size); });
+    }
+
+    ReadTrapTracker read_trapped_ranges;
     u64 modification_tick = 0;
     u64 frame_tick = 0;
+
+    struct KeptViewRange {
+        std::vector<u32> indices;
+        std::vector<ImageViewId> ids;
+        std::vector<ImageViewInOut> distinct;
+        typename DescriptorTable<Tegra::Texture::TICEntry, ImageViewId>::Snapshot headers;
+        u64 frame{};
+        std::optional<u64> sampling_serial; ///< Set only when `distinct` needs no preparing
+        u64 fill_serial{};     ///< New whenever `ids` are
+        u64 removal_serial{};
+        u64 image_changes{};
+        u64 epoch{};
+        const void* image_table{};
+        const void* memory{};
+    };
+    std::unordered_map<u64, KeptViewRange> kept_view_ranges;
+    u64 ViewRangeKey(std::span<const ImageViewInOut> views, u64 key);
+    std::vector<u32> view_range_scratch;
+    std::vector<u32> view_header_scratch;
+    u64 next_fill_serial{};
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};

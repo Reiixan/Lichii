@@ -245,7 +245,7 @@ constexpr u64 NearDecode = 1024 * 1024;
 constexpr std::size_t DecoderCharge = 256 * 1024;
 /// Partly decoded spilled members that keep their decoder, and with it a window of up to
 /// 128 MiB; another one restarts from its first frame when read past its prefix again.
-constexpr std::size_t MaxSpillDecoders = 2;
+constexpr std::size_t MaxSpillDecoders = 4;
 
 bool HasSwitch2ResourceTable(const VirtualDir& dir) {
     return std::ranges::any_of(dir->GetFiles(), [](const VirtualFile& file) {
@@ -386,7 +386,8 @@ public:
                std::size_t cache_index_)
         : backing(std::move(backing_)), extent_offset(extent_offset_), extent_size(extent_size_),
           uncompressed_size(uncompressed_size_), name(std::move(name_)), cache(std::move(cache_)),
-          cache_index(cache_index_), spilled(cache->Spills(uncompressed_size)) {}
+          cache_index(cache_index_), spilled(cache->Spills(uncompressed_size)),
+          spilled_member(spilled ? cache->Get(cache_index, uncompressed_size) : nullptr) {}
 
     std::string GetName() const override {
         return name;
@@ -419,8 +420,9 @@ public:
         length = std::min(length, static_cast<std::size_t>(uncompressed_size) - offset);
         const u64 end = static_cast<u64>(offset) + length;
 
-        const auto member = cache->Get(cache_index, uncompressed_size);
-        if (const u64 decoded = member->decoded.load(std::memory_order_acquire); decoded < end) {
+        const auto member = spilled ? spilled_member : cache->Get(cache_index, uncompressed_size);
+        u64 decoded = member->decoded.load(std::memory_order_acquire);
+        if (decoded < end) {
             // A read just past the decoded prefix, like the next chunk of a stream or the start of
             // a file, decodes only that far. A read further in decodes the whole member, as the
             // old reader did, so a random reader stalls once per member rather than repeatedly.
@@ -428,10 +430,16 @@ public:
             if (!DecodeTo(*member, end, target)) {
                 return 0;
             }
+            decoded = member->decoded.load(std::memory_order_acquire);
         }
         if (!spilled) {
             std::memcpy(data, member->data.get() + offset, length);
             return length;
+        }
+        // Once fully decoded and flushed, the spill file is immutable and safe for concurrent
+        // positional reads without serializing on file_mutex.
+        if (decoded >= uncompressed_size) {
+            return member->file.ReadAt(static_cast<u64>(offset), std::span{data, length});
         }
         std::scoped_lock lock{member->file_mutex};
         if (!member->file.Seek(static_cast<s64>(offset))) {
@@ -597,6 +605,21 @@ private:
         if (member.produced != uncompressed_size || member.last_result != 0) {
             return fail("the data does not end at the file size");
         }
+        if (spilled) {
+            std::scoped_lock file_lock{member.file_mutex};
+            if (!member.file.Flush()) {
+                return fail("cannot flush the temporary file");
+            }
+#ifdef _WIN32
+            if (!member.path.empty()) {
+                member.file.Close();
+                member.file.Open(member.path, Common::FS::FileAccessMode::Read);
+                if (!member.file.IsOpen()) {
+                    return fail("cannot reopen the temporary file");
+                }
+            }
+#endif
+        }
         member.decoded.store(uncompressed_size, std::memory_order_release);
         finish();
         return true;
@@ -610,6 +633,7 @@ private:
     std::shared_ptr<NupDecompressCache> cache;
     std::size_t cache_index;
     bool spilled;
+    std::shared_ptr<NupMember> spilled_member;
 };
 
 } // namespace
@@ -1098,7 +1122,13 @@ VirtualFile NupContainer::OpenFileAs(std::size_t file_index, const std::string& 
                                         name, cache, file_index);
 }
 
-std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
+struct NupContainer::ZstdProbeScratch {
+    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{nullptr, &ZSTD_freeDCtx};
+    std::vector<u8> buffer;
+};
+
+std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index,
+                                               ZstdProbeScratch& scratch) const {
     const FileNode& node = files[file_index];
     if (node.size < ZstdMagic.size()) {
         return false;
@@ -1114,17 +1144,26 @@ std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
     // The first block decodes the first bytes, and a block takes at most 128 KiB plus headers.
     const std::size_t compressed_size =
         static_cast<std::size_t>(std::min<u64>(node.extent_size, 132 * 1024));
-    const auto compressed =
-        file->ReadBytes(compressed_size, static_cast<std::size_t>(node.extent_offset));
-    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{ZSTD_createDCtx(), &ZSTD_freeDCtx};
-    if (compressed.size() != compressed_size || !dctx) {
+    if (scratch.buffer.size() < compressed_size) {
+        scratch.buffer.resize(compressed_size);
+    }
+    if (file->Read(scratch.buffer.data(), compressed_size,
+                   static_cast<std::size_t>(node.extent_offset)) != compressed_size) {
         return std::nullopt;
     }
-    ZSTD_DCtx_setParameter(dctx.get(), ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);
-    ZSTD_inBuffer input{compressed.data(), compressed.size(), 0};
+    if (!scratch.dctx) {
+        scratch.dctx.reset(ZSTD_createDCtx());
+        if (!scratch.dctx) {
+            return std::nullopt;
+        }
+        ZSTD_DCtx_setParameter(scratch.dctx.get(), ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);
+    } else {
+        ZSTD_DCtx_reset(scratch.dctx.get(), ZSTD_reset_session_only);
+    }
+    ZSTD_inBuffer input{scratch.buffer.data(), compressed_size, 0};
     ZSTD_outBuffer output{head.data(), head.size(), 0};
     while (output.pos < output.size && input.pos < input.size) {
-        if (ZSTD_isError(ZSTD_decompressStream(dctx.get(), &output, &input))) {
+        if (ZSTD_isError(ZSTD_decompressStream(scratch.dctx.get(), &output, &input))) {
             return std::nullopt;
         }
     }
@@ -1135,7 +1174,8 @@ std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
 }
 
 std::optional<std::size_t> NupContainer::FindStandIn(std::size_t damaged,
-                                                     std::span<const std::size_t> siblings) const {
+                                                     std::span<const std::size_t> siblings,
+                                                     ZstdProbeScratch& scratch) const {
     // Same directory and same last name token ("Nrm.bntx.zs"), longest common name prefix,
     // then the closest size: a texture of the same kind and, often, the same resolution.
     const std::string& name = files[damaged].name;
@@ -1161,7 +1201,7 @@ std::optional<std::size_t> NupContainer::FindStandIn(std::size_t damaged,
         if (best && (prefix < best_prefix || (prefix == best_prefix && gap >= best_gap))) {
             continue;
         }
-        if (HasZstdMagic(candidate) != true) {
+        if (HasZstdMagic(candidate, scratch) != true) {
             continue;
         }
         best = candidate;
@@ -1171,7 +1211,8 @@ std::optional<std::size_t> NupContainer::FindStandIn(std::size_t damaged,
     return best;
 }
 
-void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins) {
+void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins,
+                                ZstdProbeScratch& scratch) {
     const DirNode& node = dirs[dir_index];
     const u64 end = static_cast<u64>(node.first_child) + node.child_count;
     std::vector<std::size_t> dir_files;
@@ -1185,7 +1226,7 @@ void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool ser
             // which a zeroed range does: only those members need their header checked.
             const FileNode& member = files[index];
             if (serve_stand_ins && member.codec == CodecZstd && member.name.ends_with(".zs") &&
-                HasZstdMagic(index) == false) {
+                HasZstdMagic(index, scratch) == false) {
                 damaged.push_back(index);
             } else {
                 out.AddFile(OpenFile(index));
@@ -1194,12 +1235,12 @@ void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool ser
             auto sub = std::make_shared<VectorVfsDirectory>(std::vector<VirtualFile>{},
                                                             std::vector<VirtualDir>{},
                                                             dirs[child].name);
-            BuildDirTree(child, *sub, serve_stand_ins);
+            BuildDirTree(child, *sub, serve_stand_ins, scratch);
             out.AddDirectory(sub);
         }
     }
     for (const std::size_t index : damaged) {
-        const std::optional<std::size_t> stand_in = FindStandIn(index, dir_files);
+        const std::optional<std::size_t> stand_in = FindStandIn(index, dir_files, scratch);
         if (!stand_in) {
             LOG_WARNING(Loader,
                         "NUP: {} has no zstd header, so this dump is damaged and the game cannot "
@@ -1219,7 +1260,8 @@ void NupContainer::BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool ser
 VirtualDir NupContainer::BuildPackageDir(u32 dir_index, bool serve_stand_ins) {
     auto out = std::make_shared<VectorVfsDirectory>(std::vector<VirtualFile>{},
                                                     std::vector<VirtualDir>{}, dirs[dir_index].name);
-    BuildDirTree(dir_index, *out, serve_stand_ins);
+    ZstdProbeScratch scratch;
+    BuildDirTree(dir_index, *out, serve_stand_ins, scratch);
     return out;
 }
 

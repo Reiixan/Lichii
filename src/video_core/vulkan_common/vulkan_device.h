@@ -246,6 +246,12 @@ enum class NvidiaArchitecture {
     Arch_AmpereOrNewer,
 };
 
+/// The flags Device creates its VMA allocator with. Never
+/// VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: with the render thread on, the GPU back
+/// (buffer cache) and GPURender (texture cache) allocate at once, under different locks, so VMA
+/// keeps its own.
+[[nodiscard]] VkFlags AllocatorCreateFlags(bool memory_budget, bool buffer_device_address);
+
 /// Handles data specific to a physical device.
 class Device {
 public:
@@ -657,9 +663,11 @@ FN_MAX_LIMIT_LIST
         return extensions.buffer_device_address;
     }
 
-    /// Returns true if formatless image load is supported.
+    /// Returns true if formatless image load is supported. EDEN_NX2_NO_FORMATLESS_READS=1 turns it
+    /// off, so the path of devices without it (Kepler) runs anywhere, lavapipe included.
     bool IsFormatlessImageLoadSupported() const {
-        return features.features.shaderStorageImageReadWithoutFormat;
+        static const bool disabled{std::getenv("EDEN_NX2_NO_FORMATLESS_READS") != nullptr};
+        return features.features.shaderStorageImageReadWithoutFormat && !disabled;
     }
 
     /// Returns true if storage images of the extended formats (e.g. R16F, RG16F, R8) are supported.
@@ -781,6 +789,18 @@ FN_MAX_LIMIT_LIST
     /// matrices of 16-bit floats, with compute subgroups forced to the guest's 32 lanes.
     bool IsCooperativeHmma16x16x16Supported() const {
         return cooperative_hmma_16x16x16;
+    }
+
+    /// Returns true if the guest's HMMA can run through shared memory on 8x8x8 cooperative
+    /// matrices with fp16 inputs and an fp32 accumulator.
+    bool IsCooperativeHmma8x8x8Supported() const {
+        return cooperative_hmma_8x8x8;
+    }
+
+    /// Returns true if the device supports VK_KHR_shader_maximal_reconvergence.
+    bool IsKhrShaderMaximalReconvergenceSupported() const {
+        return extensions.shader_maximal_reconvergence &&
+               features.shader_maximal_reconvergence.shaderMaximalReconvergence;
     }
 
     /// Returns true if the device supports VK_KHR_shader_quad_control.
@@ -1533,6 +1553,7 @@ private:
     bool float16_math{};                       ///< Shaders may do float16 arithmetic.
     bool cooperative_hmma_16x8x16{};           ///< HMMA runs on the guest's matrix shape.
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.
+    bool cooperative_hmma_8x8x8{};             ///< HMMA runs on 8x8x8 matrices.
     bool fp8_matrix_shapes{}; ///< 16x16x16 FP16 and FP8 matrices with FP32 results (fsr4-vk).
     bool is_integrated{};                      ///< Is GPU an iGPU.
     bool is_virtual{};                         ///< Is GPU a virtual GPU.

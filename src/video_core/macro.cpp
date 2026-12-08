@@ -30,6 +30,7 @@
 #include "video_core/dirty_flags.h"
 #include "video_core/gpu_split.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_fast_draw.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/macro.h"
 #include "video_core/query_dma.h"
@@ -1463,6 +1464,7 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                     const bool dirty =
                         memory.IsMemoryDirty(source, read_bytes, VideoCommon::CacheType::BufferCache);
                     if (dirty) {
+                        VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Call);
                         memory.FlushRegion(source, read_bytes, VideoCommon::CacheType::BufferCache);
                         static u64 flushes{};
                         if (++flushes % 2000 == 1) {

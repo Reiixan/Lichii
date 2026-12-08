@@ -19,7 +19,6 @@
 #include <QImageReader>
 #include <QObject>
 #include <QPainter>
-#include <QRegularExpression>
 #include <QStandardItem>
 #include <QString>
 
@@ -48,7 +47,7 @@ Q_DECLARE_METATYPE(GameListItemType);
  * @return QPixmap default icon
  */
 static QPixmap GetDefaultIcon(u32 size) {
-    if (size == 0 || !UISettings::IsLichiiTheme()) {
+    if (size == 0) {
         QPixmap icon(size, size);
         icon.fill(Qt::transparent);
         return icon;
@@ -71,25 +70,17 @@ static QPixmap GetDefaultIcon(u32 size) {
 }
 
 static QPixmap ThemeIcon(const char* name) {
-    if (UISettings::IsLichiiTheme()) {
-        // Spotlight keeps folder rows compact with the 16 px line icons from its set.
-        const std::string_view icon{name};
-        const char* lichii_name = icon == "sd_card"    ? "sd"
-                                  : icon == "chip"     ? "cpu"
-                                  : icon == "list-add" ? "plus"
-                                  : icon == "star"     ? "star"
-                                                       : "folder";
-        QPixmap pixmap(
-            QStringLiteral(":/lichii/icons/menu_%1@2x.png").arg(QLatin1String(lichii_name)));
-        pixmap.setDevicePixelRatio(2.0);
-        return pixmap;
-    }
-
-    const int size = UISettings::values.folder_icon_size.GetValue();
-
-    return QIcon::fromTheme(QLatin1String(name))
-        .pixmap(size, size)
-        .scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    // Spotlight keeps folder rows compact with the 16 px line icons from its set.
+    const std::string_view icon{name};
+    const char* lichii_name = icon == "sd_card"    ? "sd"
+                              : icon == "chip"     ? "cpu"
+                              : icon == "list-add" ? "plus"
+                              : icon == "star"     ? "star"
+                                                   : "folder";
+    QPixmap pixmap(
+        QStringLiteral(":/lichii/icons/menu_%1@2x.png").arg(QLatin1String(lichii_name)));
+    pixmap.setDevicePixelRatio(2.0);
+    return pixmap;
 }
 
 class GameListItem : public QStandardItem {
@@ -120,39 +111,40 @@ public:
     static constexpr int HasIconRole = SortRole + 5;
     /// True when the game's main.npdm says it is a Switch 2 program.
     static constexpr int Switch2Role = SortRole + 6;
+    /// The library folder the game was found in: its path, or what the folder holds for the SD
+    /// card and NAND. Only the flat library sets it.
+    static constexpr int LibraryFolderRole = SortRole + 7;
+    /// The library folder's short name, set only when the same game is also in another folder.
+    static constexpr int LibraryFolderNameRole = SortRole + 8;
+    static constexpr int VersionRole = SortRole + 9;
 
     GameListItemPath() = default;
     GameListItemPath(const QString& game_path, const std::vector<u8>& picture_data,
                      const QString& game_name, const QString& game_type, u64 program_id,
-                     u64 play_time, const QString& patch_versions) {
+                     u64 play_time, const QString& version) {
         setData(type(), TypeRole);
         setData(game_path, FullPathRole);
         setData(game_name, TitleRole);
         setData(qulonglong(program_id), ProgramIdRole);
         setData(game_type, FileTypeRole);
 
-        const auto readable_play_time =
-            play_time > 0 ? QObject::tr("Play Time: %1")
-                                .arg(QString::fromStdString(
-                                    PlayTime::PlayTimeManager::GetReadablePlayTime(play_time)))
-                          : QObject::tr("Never Played");
-
-        const auto enabled_update = [patch_versions]() -> QString {
-            const QStringList lines = patch_versions.split(QLatin1Char('\n'));
-            const QRegularExpression regex{QStringLiteral(R"(^Update \(([0-9\.]+)\))")};
-            for (const QString& line : std::as_const(lines)) {
-                const auto match = regex.match(line);
-                if (match.hasMatch() && match.hasCaptured(1))
-                    return QObject::tr("Version: %1").arg(match.captured(1));
-            }
-            return QObject::tr("Version: 1.0.0");
-        }();
-
-        const auto tooltip = QStringLiteral("%1\n%2").arg(readable_play_time, enabled_update);
-
-        setData(tooltip, Qt::ToolTipRole);
+        setData(version, VersionRole);
+        SetPlayTimeTooltip(this, play_time);
 
         SetPicture(this, picture_data);
+    }
+
+    static void SetPlayTimeTooltip(QStandardItem* item, u64 seconds) {
+        const auto version = item->data(VersionRole).toString();
+        const auto play_time =
+            seconds > 0 ? QObject::tr("Play Time: %1")
+                              .arg(QString::fromStdString(
+                                  PlayTime::PlayTimeManager::GetReadablePlayTime(seconds)))
+                        : QObject::tr("Never Played");
+        item->setToolTip(version.isEmpty()
+                             ? play_time
+                             : QStringLiteral("%1\n%2").arg(
+                                   play_time, QObject::tr("Version: %1").arg(version)));
     }
 
     /// Shows an image file as a game's picture, or the default art when it is not an image.
@@ -354,13 +346,12 @@ class GameListDir : public GameListItem {
 public:
     static constexpr int GameDirRole = Qt::UserRole + 2;
 
-    explicit GameListDir(UISettings::GameDir& directory,
+    explicit GameListDir(const UISettings::GameDir& directory, qsizetype directory_index,
+                         bool folder_exists,
                          GameListItemType dir_type_ = GameListItemType::CustomDir)
         : dir_type{dir_type_} {
         setData(type(), TypeRole);
-
-        UISettings::GameDir* game_dir = &directory;
-        setData(QVariant(UISettings::values.game_dirs.indexOf(directory)), GameDirRole);
+        setData(QVariant(directory_index), GameDirRole);
 
         const char* icon_name = nullptr;
 
@@ -378,8 +369,8 @@ public:
             setData(QObject::tr("System Titles"), Qt::DisplayRole);
             break;
         case GameListItemType::CustomDir: {
-            const QString path = QString::fromStdString(game_dir->path);
-            icon_name = QFileInfo::exists(path) ? "folder" : "bad_folder";
+            const QString path = QString::fromStdString(directory.path);
+            icon_name = folder_exists ? "folder" : "bad_folder";
             setData(path, Qt::DisplayRole);
             break;
         }

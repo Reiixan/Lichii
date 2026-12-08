@@ -470,7 +470,7 @@ struct BufferCacheTestAccess {
         channel.compute_storage_write_marks[index] = write_mark;
     }
     static void NextFrame(Cache& cache) {
-        cache.native_indirect_uniforms_this_frame.clear();
+        cache.ResetNativeUniformUploadHistory();
     }
     static u32 CpuMarks(Cache& cache) {
         return cache.memory_tracker.cpu_marks;

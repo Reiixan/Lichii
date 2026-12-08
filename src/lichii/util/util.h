@@ -18,6 +18,11 @@
 /// without icons, so this returns a null icon unless Spotlight is active.
 [[nodiscard]] QIcon MenuIcon(const char* name);
 
+/// Gamescope shows each managed top-level window as its own surface scaled to the output, so
+/// passive overlay windows cover the whole view there (#2809). Gamescope sets both variables for
+/// its clients in nested and session mode.
+[[nodiscard]] bool RunningUnderGamescope();
+
 /**
  * Prompt the user for a profile ID. If there is only one valid profile, returns that profile.
  * @return The selected profile, or an std::nullopt if none were selected

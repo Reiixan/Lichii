@@ -5,10 +5,13 @@
 
 #pragma once
 
+#include <condition_variable>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include "common/intrusive_list.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
@@ -26,6 +29,8 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
+    size_t active_reads{};
+    size_t pending_closes{};
 };
 
 class RealVfsFile;
@@ -45,6 +50,9 @@ public:
     VirtualFile CreateFile(std::string_view path, OpenMode perms = OpenMode::ReadWrite) override;
     VirtualFile CopyFile(std::string_view old_path, std::string_view new_path) override;
     VirtualFile MoveFile(std::string_view old_path, std::string_view new_path) override;
+    // Publishes a closed staging file. Existing VFS readers reopen the destination on next use.
+    std::error_code ReplaceFileContents(const std::filesystem::path& staging,
+                                        const std::filesystem::path& destination);
     bool DeleteFile(std::string_view path) override;
     VirtualDir OpenDirectory(std::string_view path, OpenMode perms = OpenMode::Read) override;
     VirtualDir CreateDirectory(std::string_view path,
@@ -69,6 +77,7 @@ private:
     ReferenceListType open_references;
     ReferenceListType closed_references;
     std::mutex list_lock;
+    std::condition_variable reads_cv;
     const std::size_t max_open_files;
     size_t num_open_files{};
     // TODO: Workaround for improper dtor() ordering on clang + FreeBSD
@@ -86,9 +95,11 @@ private:
 
 private:
     VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
-    bool RenameFileLocked(const std::string& old_path, const std::string& new_path);
+    bool RenameFileLocked(std::unique_lock<std::mutex>& lk, const std::string& old_path,
+                          const std::string& new_path);
     Result DeleteFileWithResult(std::string_view path);
     void DetachReferenceLocked(FileCache::iterator entry);
+    void CloseCachedReferenceLocked(std::unique_lock<std::mutex>& lk, const std::string& path);
     void CloseReferenceLocked(FileReference& reference);
     void CloseFileLocked(FileReference& reference);
     void EvictSingleReferenceLocked();

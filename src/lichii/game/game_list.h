@@ -93,10 +93,13 @@ public:
     void PlaySingleResult();
     void ShowSelectedGameMenu(const QPoint& global_position);
     bool IsPopulating() const;
+    bool IsVerifyingVisibleRows() const;
 
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
     void SetScanEnabled(bool enabled, bool stop_worker = true);
     void SetReportableProgramId(u64 program_id);
+    /// The File menu's NAND install action: while it is disabled an install is running.
+    void SetInstallAction(QAction* action);
 
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();
@@ -111,13 +114,16 @@ public:
 public slots:
     void SetNupConversionRunning(bool running);
     void SetNxToolRunning(bool running);
-    void RefreshGameDirectory();
+    void RefreshPresentation();
+    void RefreshContent(bool reload_keys = false);
+    void InvalidateCache();
+    void RefreshPath(const QString& path);
+    void UpdatePlayTime(u64 program_id);
     /// Shows a new name for every library entry of the program, without a rescan.
     void SetGameTitle(u64 program_id, const QString& title);
     /// The user saved or removed the program's custom artwork: a lookup still running for it
     /// does not replace that choice.
     void OnCustomArtworkChanged(u64 program_id);
-    void RefreshExternalContent();
     void UpdateIconSizes();
     void OnPopulate();
 
@@ -131,6 +137,7 @@ signals:
     void PrepareShaderWarmRequested(u64 program_id, const std::string& game_path);
     void DeleteShaderWarmRequested(u64 program_id);
     void PrecompileShadersRequested(u64 program_id, const std::string& game_path, bool on);
+    void InstallContentRequested(u64 program_id);
     void RemoveInstalledEntryRequested(u64 program_id, QtCommon::Game::InstalledEntryType type);
     void RemoveFileRequested(u64 program_id, QtCommon::Game::GameListRemoveTarget target,
                              const std::string& game_path);
@@ -161,7 +168,7 @@ signals:
     void LibraryEnabledChanged(bool enabled);
 
 private slots:
-    void OnPopulatingCompleted(const QStringList& watch_list);
+    void OnRowsReady();
 
 private:
     void SetupViews();
@@ -183,7 +190,8 @@ private:
 
     void RetranslateUI();
 
-    /// Queues a SteamGridDB lookup for every game without artwork, once per game per session.
+    /// Queues a SteamGridDB lookup for every game without artwork and a banner prefetch for every
+    /// game, once per game per session, while automatic artwork is on.
     void QueueArtworkLookups();
     /// Queues one game; forced lookups run again and replace existing custom artwork.
     void QueueArtworkLookup(u64 program_id, const QString& title, bool forced);
@@ -217,11 +225,13 @@ private:
 
     bool m_isTreeMode = true;
     bool m_populating = false;
+    bool library_update_pending = false;
     bool refocus_view = false;
     QString selected_path;
     bool nup_conversion_running{};
     bool nx_tool_running{};
     u64 reportable_program_id{};
+    QAction* install_action{};
     QAbstractItemView* m_currentView = nullptr;
     QPersistentModelIndex first_result;
     int result_count = 0;

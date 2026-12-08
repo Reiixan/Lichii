@@ -290,7 +290,9 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     }
     if (!polled) {
         std::unique_lock lk{m_guard};
+        m_is_sleeping_on_cv = true;
         m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
+        m_is_sleeping_on_cv = false;
         // Under m_guard, as Interrupt writes it: no later interrupt can replace it yet.
         interrupt_time = m_interrupt_time.load(std::memory_order_relaxed);
     }
@@ -351,31 +353,33 @@ bool PhysicalCore::IsInterrupted() const {
 }
 
 void PhysicalCore::Interrupt() {
-    // Lock core context.
-    std::scoped_lock lk{m_guard};
+    bool notify_cv = false;
+    {
+        // Lock core context.
+        std::scoped_lock lk{m_guard};
 
-    // Load members.
-    auto* arm_interface = m_arm_interface;
-    auto* thread = m_current_thread;
+        // Load members.
+        auto* arm_interface = m_arm_interface;
+        auto* thread = m_current_thread;
 
-    if (m_idle_stats) {
-        m_interrupt_time.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                               std::memory_order_relaxed);
+        if (m_idle_stats) {
+            m_interrupt_time.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                   std::memory_order_relaxed);
+        }
+
+        // Add interrupt flag.
+        m_is_interrupted = true;
+        notify_cv = m_is_sleeping_on_cv;
+
+        // If a thread is running, interrupt the CPU while holding m_guard.
+        if (arm_interface != nullptr) {
+            arm_interface->SignalInterrupt(thread);
+        }
     }
 
-    // Add interrupt flag.
-    m_is_interrupted = true;
-
-    // Interrupt ourselves.
-    m_on_interrupt.notify_one();
-
-    // If there is no thread running, we are done.
-    if (arm_interface == nullptr) {
-        return;
+    if (notify_cv) {
+        m_on_interrupt.notify_one();
     }
-
-    // Interrupt the CPU.
-    arm_interface->SignalInterrupt(thread);
 }
 
 void PhysicalCore::ClearInterrupt() {

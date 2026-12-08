@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/settings.h"
 #include "core/hle/service/nx2_present_pacer.h"
 #include "video_core/host_vsync.h"
 
@@ -23,6 +24,7 @@ struct Listener {
     std::optional<Clock::time_point> last_signal;
     u32 rate{};
     bool active{};
+    bool timer_locked{};
 };
 
 struct State {
@@ -50,7 +52,8 @@ State& GetState() {
 } // Anonymous namespace
 
 bool Active() {
-    return GetState().active_listeners.load(std::memory_order_acquire) != 0;
+    return !Settings::OnlineSpeedLocked() &&
+           GetState().active_listeners.load(std::memory_order_acquire) != 0;
 }
 
 void AddListener(const void* owner, std::function<void()> start) {
@@ -82,7 +85,9 @@ void SetPacing(const void* owner, bool active, u32 rate) {
     listener->active = active;
     // The timer of a listener the display does not pace signals at once.
     listener->last_start.reset();
-    listener->last_signal.reset();
+    if (!Settings::OnlineSpeedLocked()) {
+        listener->last_signal.reset();
+    }
     state.CountActive();
 }
 
@@ -93,9 +98,17 @@ bool TimerTick(const void* owner, std::chrono::nanoseconds interval,
     Listener* const listener = state.Find(owner);
     const auto now = Clock::now();
     // Read under the lock StartFrame writes last_start under, after any start it made.
-    if (listener != nullptr &&
-        !Service::TimerVsyncSignals(listener->last_start, listener->rate, now, interval)) {
-        return false;
+    if (listener != nullptr) {
+        const bool locked = Settings::OnlineSpeedLocked();
+        const bool was_locked = std::exchange(listener->timer_locked, locked);
+        if (locked) {
+            listener->last_start.reset();
+            if (!was_locked && listener->last_signal && now - *listener->last_signal < interval) {
+                return false;
+            }
+        } else if (!Service::TimerVsyncSignals(listener->last_start, listener->rate, now, interval)) {
+            return false;
+        }
     }
     signal();
     if (listener != nullptr) {
@@ -107,6 +120,9 @@ bool TimerTick(const void* owner, std::chrono::nanoseconds interval,
 std::optional<Clock::time_point> NextStart(Clock::time_point displayed) {
     State& state = GetState();
     std::scoped_lock lock{state.mutex};
+    if (Settings::OnlineSpeedLocked()) {
+        return std::nullopt;
+    }
     std::optional<Clock::time_point> next;
     for (const Listener& listener : state.listeners) {
         if (!listener.active) {
@@ -122,6 +138,9 @@ std::optional<Clock::time_point> NextStart(Clock::time_point displayed) {
 void StartFrame() {
     State& state = GetState();
     std::scoped_lock lock{state.mutex};
+    if (Settings::OnlineSpeedLocked()) {
+        return;
+    }
     const auto now = Clock::now();
     for (Listener& listener : state.listeners) {
         if (listener.active) {

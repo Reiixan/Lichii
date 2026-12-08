@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <vector>
 #include <boost/algorithm/string.hpp>
 #include "common/common_types.h"
 #include "common/literals.h"
@@ -28,6 +30,7 @@ enum class InstallResult {
     Overwrite,
     Failure,
     BaseInstallAttempted,
+    PartialFailure, ///< Some titles of a container installed before a later one failed.
 };
 
 enum class GameVerificationResult {
@@ -35,6 +38,66 @@ enum class GameVerificationResult {
     Failed,
     NotImplemented,
 };
+
+/**
+ * \brief Lists the DLC title IDs of a game across every content source
+ * \param system Reference to the system instance
+ * \param program_id Program ID of the game
+ * \return Title IDs of the game's DLC
+ */
+inline std::vector<u64> GetAddOnContent(Core::System& system, const u64 program_id) {
+    const auto dlc_entries = system.GetContentProvider().ListEntriesFilter(
+        FileSys::TitleType::AOC, FileSys::ContentRecordType::Data);
+    std::vector<u64> add_on_content;
+    add_on_content.reserve(dlc_entries.size());
+    for (const auto& entry : dlc_entries) {
+        add_on_content.push_back(entry.title_id);
+    }
+    return FileSys::GetAddOnContent(program_id, add_on_content);
+}
+
+/**
+ * \brief Checks whether a title is installed in the NAND or on the SD card, where it can be removed
+ * \param fs_controller [FileSystemController] reference from the Core::System instance
+ * \param title_id Title ID to look for
+ * \param type Content record the title must have
+ * \return 'true' if installed
+ */
+inline bool IsInstalled(const Service::FileSystem::FileSystemController& fs_controller,
+                        const u64 title_id,
+                        const FileSys::ContentRecordType type = FileSys::ContentRecordType::Meta) {
+    const auto has = [title_id, type](const FileSys::RegisteredCache* contents) {
+        return contents != nullptr && contents->HasEntry(title_id, type);
+    };
+    return has(fs_controller.GetUserNANDContents()) || has(fs_controller.GetSDMCContents());
+}
+
+/**
+ * \brief Checks whether a game has an update installed that RemoveUpdate can remove
+ * \param fs_controller [FileSystemController] reference from the Core::System instance
+ * \param program_id Program ID of the game
+ * \return 'true' if an update is installed
+ */
+inline bool HasInstalledUpdate(const Service::FileSystem::FileSystemController& fs_controller,
+                               const u64 program_id) {
+    const u64 update_id = program_id | 0x800;
+    // An update NCA installed on its own has only a made-up CNMT with a Program record, which
+    // RemoveExistingEntry removes too.
+    return IsInstalled(fs_controller, update_id) ||
+           IsInstalled(fs_controller, update_id, FileSys::ContentRecordType::Program);
+}
+
+/**
+ * \brief Checks whether a game has DLC installed that RemoveAllDLC can remove
+ * \param system Reference to the system instance
+ * \param program_id Program ID of the game
+ * \return 'true' if any DLC is installed
+ */
+inline bool HasInstalledDLC(Core::System& system, const u64 program_id) {
+    const auto& fs_controller = system.GetFileSystemController();
+    return std::ranges::any_of(GetAddOnContent(system, program_id),
+                               [&](u64 title_id) { return IsInstalled(fs_controller, title_id); });
+}
 
 /**
  * \brief Removes a single installed DLC
@@ -57,15 +120,7 @@ inline bool RemoveDLC(const Service::FileSystem::FileSystemController& fs_contro
 inline size_t RemoveAllDLC(Core::System& system, const u64 program_id) {
     size_t count{};
     const auto& fs_controller = system.GetFileSystemController();
-    const auto dlc_entries = system.GetContentProvider().ListEntriesFilter(
-        FileSys::TitleType::AOC, FileSys::ContentRecordType::Data);
-    std::vector<u64> add_on_content;
-    add_on_content.reserve(dlc_entries.size());
-    for (const auto& entry : dlc_entries) {
-        add_on_content.push_back(entry.title_id);
-    }
-
-    for (const auto& entry : FileSys::GetAddOnContent(program_id, add_on_content)) {
+    for (const auto& entry : GetAddOnContent(system, program_id)) {
         if (RemoveDLC(fs_controller, entry)) {
             ++count;
         }
@@ -124,10 +179,42 @@ inline bool RemoveMod(const Service::FileSystem::FileSystemController& fs_contro
 }
 
 /**
- * \brief Installs an NSP
+ * \brief Installs the updates and DLC an NSP, NSZ, XCI or XCZ carries. A card image is opened as
+ * the loader opens it, through its secure partition. The base game is not installed.
+ * \param cache Registered cache to install to
+ * \param file The container file
+ * \param copy Copies each NCA into the cache
+ * \return [InstallResult] representing how the installation finished
+ */
+inline InstallResult InstallContainer(FileSys::RegisteredCache& cache,
+                                      const FileSys::VirtualFile& file,
+                                      const FileSys::VfsCopyFunction& copy) {
+    if (file == nullptr) {
+        return InstallResult::Failure;
+    }
+    const auto nsp = Loader::OpenContainerAsNsp(file, Loader::GuessFromFilename(file->GetName()));
+    if (nsp == nullptr || nsp->IsExtractedType()) {
+        return InstallResult::Failure;
+    }
+    switch (cache.InstallEntry(*nsp, true, copy)) {
+    case FileSys::InstallResult::Success:
+        return InstallResult::Success;
+    case FileSys::InstallResult::OverwriteExisting:
+        return InstallResult::Overwrite;
+    case FileSys::InstallResult::ErrorBaseInstall:
+        return InstallResult::BaseInstallAttempted;
+    case FileSys::InstallResult::ErrorPartial:
+        return InstallResult::PartialFailure;
+    default:
+        return InstallResult::Failure;
+    }
+}
+
+/**
+ * \brief Installs an NSP, NSZ, XCI or XCZ to the user NAND (see InstallContainer)
  * \param system Reference to the system instance
  * \param vfs Reference to the VfsFilesystem instance in Core::System
- * \param filename Path to the NSP file
+ * \param filename Path to the file
  * \param callback Callback to report the progress of the installation. The first size_t
  * parameter is the total size of the virtual file and the second is the current progress. If you
  * return true to the callback, it will cancel the installation as soon as possible.
@@ -140,35 +227,8 @@ inline InstallResult InstallNSP(Core::System& system, FileSys::VfsFilesystem& vf
                                  std::size_t block_size) {
         return FrontendCommon::CopyInstallFile(src, dest, block_size, callback);
     };
-
-    std::shared_ptr<FileSys::NSP> nsp;
-    FileSys::VirtualFile file = vfs.OpenFile(filename, FileSys::OpenMode::Read);
-    const auto lower_name = boost::to_lower_copy(file->GetName());
-
-    if (lower_name.ends_with("nsp") || lower_name.ends_with("nsz")) {
-        nsp = std::make_shared<FileSys::NSP>(file);
-        if (nsp->IsExtractedType()) {
-            return InstallResult::Failure;
-        }
-    } else {
-        return InstallResult::Failure;
-    }
-
-    if (nsp->GetStatus() != Loader::ResultStatus::Success) {
-        return InstallResult::Failure;
-    }
-    const auto res =
-        system.GetFileSystemController().GetUserNANDContents()->InstallEntry(*nsp, true, copy);
-    switch (res) {
-    case FileSys::InstallResult::Success:
-        return InstallResult::Success;
-    case FileSys::InstallResult::OverwriteExisting:
-        return InstallResult::Overwrite;
-    case FileSys::InstallResult::ErrorBaseInstall:
-        return InstallResult::BaseInstallAttempted;
-    default:
-        return InstallResult::Failure;
-    }
+    return InstallContainer(*system.GetFileSystemController().GetUserNANDContents(),
+                            vfs.OpenFile(filename, FileSys::OpenMode::Read), copy);
 }
 
 /**

@@ -266,6 +266,9 @@ struct FixedPipelineState {
     /// the vertex attribute formats put in the key.
     [[nodiscard]] static u64 DynamicAttributeTypes(const Maxwell& regs) noexcept;
 
+    /// Whether attachment 0 uses a dual-source blend factor (in the key even with EDS3 blend).
+    [[nodiscard]] static bool Attachment0DualSourceBlend(const Maxwell& regs) noexcept;
+
     size_t Hash() const noexcept;
 
     bool operator==(const FixedPipelineState& rhs) const noexcept;

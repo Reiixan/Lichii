@@ -50,7 +50,7 @@ const std::array<Shortcut, 36> default_hotkeys{{
     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Load/Remove Amiibo")).toStdString(),         QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("F2"),      std::string(""), Qt::WidgetWithChildrenShortcut, false}},
     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Browse Public Game Lobby")).toStdString(),   QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+B"),  std::string(""), Qt::ApplicationShortcut, false}},
     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Create Room")).toStdString(),                QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+N"),  std::string(""), Qt::ApplicationShortcut, false}},
-    {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Direct Connect to Room")).toStdString(),     QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+C"),  std::string(""), Qt::ApplicationShortcut, false}},
+    {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Direct Connect to Room")).toStdString(),     QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+C"),  std::string(""), Qt::WindowShortcut, false}},
     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Leave Room")).toStdString(),                 QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+L"),  std::string(""), Qt::ApplicationShortcut, false}},
     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Show Current Room")).toStdString(),          QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+R"),  std::string(""), Qt::ApplicationShortcut, false}},
     {QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Report a Bug")).toStdString(),               QStringLiteral(QT_TRANSLATE_NOOP("Hotkeys", "Main Window")).toStdString(), {std::string("Ctrl+F12"), std::string(""), Qt::WindowShortcut, false}},
@@ -71,25 +71,18 @@ const std::array<Shortcut, 36> default_hotkeys{{
 // clang-format on
 
 const Themes themes{{
-    {"Default", "default"},
-    {"Default Colorful", "colorful"},
-    {"Dark", "qdarkstyle"},
-    {"Dark Colorful", "colorful_dark"},
-    {"Midnight Blue", "qdarkstyle_midnight_blue"},
-    {"Midnight Blue Colorful", "colorful_midnight_blue"},
-    {"Lichii Dark", "lichii"},
-    {"Lichii Light", "lichii_light"},
+    {"Dark", "lichii"},
+    {"Light", "lichii_light"},
 }};
 
-bool IsLichiiTheme() {
-    return values.theme == "lichii" || values.theme == "lichii_light";
+std::string ThemeFromConfig(const std::string& theme) {
+    const bool light = theme == themes[size_t(Theme::Light)].second || theme == "default" ||
+                       theme == "colorful";
+    return themes[size_t(light ? Theme::Light : Theme::Dark)].second;
 }
 
 bool IsDarkTheme() {
-    const auto& theme = UISettings::values.theme;
-    return theme == std::string("qdarkstyle") || theme == std::string("qdarkstyle_midnight_blue") ||
-           theme == std::string("colorful_dark") ||
-           theme == std::string("colorful_midnight_blue") || theme == std::string("lichii");
+    return values.theme != themes[size_t(Theme::Light)].second;
 }
 
 Values values = {};
@@ -127,6 +120,7 @@ void SaveWindowState() {
     config.setValue(QStringLiteral("state"), values.state);
     config.setValue(QStringLiteral("geometryRenderWindow"), values.renderwindow_geometry);
     config.setValue(QStringLiteral("gameListHeaderState"), values.gamelist_header_state);
+    config.setValue(QStringLiteral("chatRoomSplitterState"), values.chat_room_splitter_state);
 
     config.sync();
 }
@@ -163,6 +157,8 @@ void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig) {
         config.value(QStringLiteral("geometryRenderWindow")).toByteArray();
     values.gamelist_header_state =
         config.value(QStringLiteral("gameListHeaderState")).toByteArray();
+    values.chat_room_splitter_state =
+        config.value(QStringLiteral("chatRoomSplitterState")).toByteArray();
 }
 
 } // namespace UISettings

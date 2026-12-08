@@ -232,6 +232,11 @@ void Writes::NoteBind(size_t stage, u32 slot) noexcept {
 
 Packet Writes::Pack(Maxwell3D& engine, bool events) {
     Packet packet;
+    PackInto(engine, events, packet);
+    return packet;
+}
+
+void Writes::PackInto(Maxwell3D& engine, bool events, Packet& packet) {
     const Flags now = engine.dirty.flags & Forwarded();
     const EngineValues values = ValuesOf(engine);
     packet.draw = DrawOf(engine);
@@ -250,39 +255,55 @@ Packet Writes::Pack(Maxwell3D& engine, bool events) {
         key_words_written = true;
         key_dirty = 0;
         dirty = {};
+        dirty_words_mask = 0;
         binds = {};
         consumed.reset();
         after = now;
         sent = values;
         std::ranges::transform(HleWords, hle_sent.begin(),
                                [&](u32 index) { return reg_array[index]; });
-        return packet;
+        return;
     }
     for (size_t i = 0; i < HleWords.size(); ++i) {
-        if (reg_array[HleWords[i]] != hle_sent[i]) {
-            Note(HleWords[i]);
+        const u32 index = HleWords[i];
+        const u32 val = reg_array[index];
+        if (val != hle_sent[i]) {
+            hle_sent[i] = val;
+            Note(index);
         }
     }
     key_words_written |= key_dirty != 0;
     key_dirty = 0;
-    for (u32 word = 0; word < dirty.size(); ++word) {
-        for (u64 bits = std::exchange(dirty[word], 0); bits != 0; bits &= bits - 1) {
-            const u32 index = word * 64 + static_cast<u32>(std::countr_zero(bits));
-            packet.words.push_back({index, reg_array[index]});
+    if (const u64 wm_all = std::exchange(dirty_words_mask, 0); wm_all != 0) {
+        size_t total_words = 0;
+        for (u64 wm = wm_all; wm != 0; wm &= wm - 1) {
+            total_words += static_cast<size_t>(std::popcount(dirty[std::countr_zero(wm)]));
+        }
+        const size_t base = packet.words.size();
+        packet.words.resize(base + total_words, boost::container::default_init);
+        RegPair* out = packet.words.data() + base;
+        for (u64 wm = wm_all; wm != 0; wm &= wm - 1) {
+            const u32 word = static_cast<u32>(std::countr_zero(wm));
+            for (u64 bits = std::exchange(dirty[word], 0); bits != 0; bits &= bits - 1) {
+                const u32 index = word * 64 + static_cast<u32>(std::countr_zero(bits));
+                *out++ = {index, reg_array[index]};
+            }
         }
     }
-    std::ranges::transform(HleWords, hle_sent.begin(), [&](u32 index) { return reg_array[index]; });
     if ((binds[0] | binds[1]) != 0) {
-        packet.binds.reserve(
-            static_cast<size_t>(std::popcount(binds[0]) + std::popcount(binds[1])));
-    }
-    for (u32 word = 0; word < binds.size(); ++word) {
-        for (u64 bits = binds[word]; bits != 0; bits &= bits - 1) {
-            const u32 bit = word * 64 + static_cast<u32>(std::countr_zero(bits));
-            packet.binds.push_back(BindOf(engine, bit / Slots, bit % Slots));
+        const size_t bind_count =
+            static_cast<size_t>(std::popcount(binds[0]) + std::popcount(binds[1]));
+        const size_t base = packet.binds.size();
+        packet.binds.resize(base + bind_count, boost::container::default_init);
+        BindValue* out = packet.binds.data() + base;
+        for (u32 word = 0; word < binds.size(); ++word) {
+            for (u64 bits = binds[word]; bits != 0; bits &= bits - 1) {
+                const u32 bit = word * 64 + static_cast<u32>(std::countr_zero(bits));
+                *out++ = BindOf(engine, bit / Slots, bit % Slots);
+            }
         }
+        binds = {};
     }
-    binds = {};
     if (values != sent) {
         packet.values = values;
         packet.has_values = true;
@@ -294,7 +315,7 @@ Packet Writes::Pack(Maxwell3D& engine, bool events) {
         g_words += packet.words.size();
         g_binds += packet.binds.size();
         g_raised += packet.raised.count();
-        return packet;
+        return;
     }
     packet.consumed = consumed;
     consumed.reset();
@@ -308,7 +329,6 @@ Packet Writes::Pack(Maxwell3D& engine, bool events) {
     g_binds += packet.binds.size();
     g_raised += packet.raised.count();
     g_consumed += packet.consumed.count();
-    return packet;
 }
 
 bool Writes::KeyWordsWritten(Maxwell3D& engine) const {
@@ -317,7 +337,7 @@ bool Writes::KeyWordsWritten(Maxwell3D& engine) const {
     }
     for (size_t i = 0; i < HleWords.size(); ++i) {
         const u32 index = HleWords[i];
-        if (((KeyMask[index / 64] >> (index % 64)) & 1) != 0 &&
+        if (((key_mask[index / 64] >> (index % 64)) & 1) != 0 &&
             engine.regs.reg_array[index] != hle_sent[i]) {
             return true;
         }

@@ -3,6 +3,10 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <optional>
+#include <span>
+#include <vector>
+
 #include <boost/container/static_vector.hpp>
 
 #include "common/settings.h"
@@ -43,9 +47,59 @@ void DecorateNonUniform(EmitContext& ctx, Id object) {
     ctx.non_uniform_ids.insert(object.value);
 }
 
+[[nodiscard]] bool IsProvablyDynamicallyUniform(const IR::Value& value, int depth = 0) {
+    if (value.IsImmediate()) {
+        return true;
+    }
+    if (depth >= 8) {
+        return false;
+    }
+    const IR::Inst* const inst = value.TryInstRecursive();
+    if (!inst) {
+        return false;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetCbufU32:
+    case IR::Opcode::GetCbufU32x2:
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::ShiftRightArithmetic32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::BitFieldUExtract:
+    case IR::Opcode::BitFieldSExtract:
+    case IR::Opcode::BitFieldInsert:
+    case IR::Opcode::UMin32:
+    case IR::Opcode::UMax32:
+    case IR::Opcode::SMin32:
+    case IR::Opcode::SMax32:
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::CompositeExtractU32x4: {
+        const size_t n = inst->NumArgs();
+        for (size_t i = 0; i < n; ++i) {
+            if (!IsProvablyDynamicallyUniform(inst->Arg(i), depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 [[nodiscard]] bool MarkNonUniform(EmitContext& ctx, Id idx, const IR::Value& index,
                                   NonUniformKind kind) {
-    if (index.IsImmediate() || !IsNonUniformSupported(ctx.profile, kind)) {
+    const bool uniform_index = (kind == NonUniformKind::UniformTexelBuffer ||
+                                kind == NonUniformKind::StorageTexelBuffer)
+                                   ? index.IsImmediate()
+                                   : IsProvablyDynamicallyUniform(index);
+    if (uniform_index || !IsNonUniformSupported(ctx.profile, kind)) {
         return false;
     }
     DecorateNonUniform(ctx, idx);
@@ -358,6 +412,28 @@ Id Emit(MethodPtrType sparse_ptr, MethodPtrType non_sparse_ptr, EmitContext& ctx
     sparse->SetDefinition(ctx.OpImageSparseTexelsResident(ctx.U1, resident_code));
     Decorate(ctx, inst, sample);
     return ctx.OpCompositeExtract(result_type, sample, 1U);
+}
+
+// Sirit's OpImageSparseGather and OpImageSparseDrefGather reserve one word less than they write
+// when given an image operands mask (read in sirit v1.0.5, v1.0.7 and master): their last operand
+// is written past the stream's size, and the next reservation zeroes it, leaving an invalid
+// module. When the stream's capacity is its size, that write is a one-word heap overflow, and a
+// hardened standard library aborts on it. Passed as the first operand with no mask of its own,
+// the mask is counted, and the words written are the same as a correct reservation writes. The
+// bundled sirit builds can't be patched, so this is done here for every build.
+struct GatherOperands {
+    std::optional<spv::ImageOperandsMask> mask;
+    std::vector<Id> operands;
+};
+
+GatherOperands SparseGatherOperands(IR::Inst* inst, const ImageOperands& image_operands) {
+    const std::span<const Id> span{image_operands.Span()};
+    GatherOperands result{image_operands.MaskOptional(), {span.begin(), span.end()}};
+    if (result.mask && inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
+        result.operands.insert(result.operands.begin(), Id{static_cast<u32>(*result.mask)});
+        result.mask = std::nullopt;
+    }
+    return result;
 }
 
 bool IsDynamicPtp(IR::Inst* inst, const IR::Value& offset, const IR::Value& offset2) {
@@ -676,11 +752,12 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id 
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands image_operands(ctx, offset, offset2);
+    const GatherOperands operands{SparseGatherOperands(inst, image_operands)};
     const Id color{Emit(&EmitContext::OpImageSparseGather, &EmitContext::OpImageGather, ctx, inst,
                         result_type, Texture(ctx, info, index), coords,
-                        ctx.Const(info.gather_component), operands.MaskOptional(),
-                        operands.Span())};
+                        ctx.Const(info.gather_component), operands.mask,
+                        std::span<const Id>{operands.operands})};
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
@@ -702,10 +779,11 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands image_operands(ctx, offset, offset2);
+    const GatherOperands operands{SparseGatherOperands(inst, image_operands)};
     const Id color{Emit(&EmitContext::OpImageSparseDrefGather, &EmitContext::OpImageDrefGather,
                         ctx, inst, result_type, Texture(ctx, info, index), coords, dref,
-                        operands.MaskOptional(), operands.Span())};
+                        operands.mask, std::span<const Id>{operands.operands})};
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
@@ -786,7 +864,8 @@ Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, I
 
 Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    if (info.image_format == ImageFormat::Typeless && !ctx.profile.support_typeless_image_loads) {
+    if (info.image_format == ImageFormat::Typeless && !ctx.profile.support_typeless_image_loads &&
+        (info.type == TextureType::Buffer || !ctx.images.at(info.descriptor_index).has_read_format)) {
         LOG_WARNING(Shader_SPIRV, "Typeless image read not supported by host");
         return ctx.ConstantNull(ctx.U32[4]);
     }

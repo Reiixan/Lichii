@@ -5,6 +5,7 @@
 
 #include <QImage>
 #include <QPixmap>
+#include <QThreadPool>
 #include <QVariantAnimation>
 #include <QWidget>
 
@@ -58,16 +59,23 @@ signals:
 
 protected:
     void changeEvent(QEvent* event) override;
+    bool event(QEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
 private:
     void UpdateChrome();
+    void LayoutHero();
+    int BannerLimit() const;
+    void SetBannerHeight(int height);
     void UpdateSelection(const QModelIndex& game, int count);
     void ShowArt(const QImage& image, const QColor& color);
-    QPixmap RenderBackdrop(const QSize& pixels, qreal ratio, const QImage& image,
-                           const QColor& color, const QPixmap& icon = {}) const;
+    struct BackdropScene;
+    QRect HeroArea() const;
+    BackdropScene Scene(QSize pixels, qreal ratio) const;
+    static QImage RenderBackdrop(const BackdropScene& scene);
+    void RequestBackdrop();
 
     QMainWindow* owner;
     GameList* games;
@@ -88,8 +96,15 @@ private:
     QImage art;
     QPixmap fallback_art;
     QColor tint;
-    QPixmap backdrop;
-    QPixmap previous_backdrop;
+    // Rendered off the GUI thread in device pixels; scene counts art, tint and theme changes.
+    QImage backdrop;
+    QImage previous_backdrop;
+    qreal backdrop_ratio = 0;
+    QRect backdrop_hero;
+    u64 scene = 0;
+    u64 backdrop_scene = 0;
+    bool rendering = false;
+    QThreadPool backdrop_pool;
     u64 art_id = 0;
     qint64 art_key = 0;
     QVariantAnimation fade;

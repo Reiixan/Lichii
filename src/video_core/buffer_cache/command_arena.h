@@ -110,7 +110,7 @@ private:
         return Common::AlignUp(sizeof(Header) + sizeof(T), alignof(E));
     }
 
-    boost::container::small_vector<u8, 128> data;
+    boost::container::small_vector<u8, 256> data; ///< A draw's buffer commands, mostly inline
     size_t records{};
 };
 
@@ -128,9 +128,12 @@ public:
     }
 
     /// Ends the batch stamped Now(), for a player that maps it later: what is recorded after it
-    /// gets the next stamp. Returns the batch's stamp.
+    /// gets the next stamp. Returns the batch's stamp. Stamps are taken by one thread at a time
+    /// (the buffer cache's owner), so a relaxed load + release store avoids a locked RMW.
     u64 Close() noexcept {
-        return next.fetch_add(1, std::memory_order_acq_rel);
+        const u64 stamp = next.load(std::memory_order_relaxed);
+        next.store(stamp + 1, std::memory_order_release);
+        return stamp;
     }
 
     /// The batch `stamp` goes in tick. Batches are mapped in order, and ticks never decrease.
@@ -168,9 +171,11 @@ public:
     }
 
 private:
-    std::atomic<u64> next{1};
-    std::atomic<u64> mapped{};
-    std::array<std::atomic<u64>, Window> ticks{};
+    // Separate GPUBack's stamp counter from GPURender's mapped cursor and tick ring to prevent
+    // cross-core cache-line bouncing on every draw.
+    alignas(64) std::atomic<u64> next{1};
+    alignas(64) std::atomic<u64> mapped{};
+    alignas(64) std::array<std::atomic<u64>, Window> ticks{};
 };
 
 } // namespace VideoCommon

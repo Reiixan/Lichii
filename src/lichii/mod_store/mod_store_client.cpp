@@ -33,10 +33,13 @@ using namespace std::chrono_literals;
 constexpr qint64 MaxJsonBytes = 1024 * 1024;
 constexpr qint64 MaxPreviewBytes = 2 * 1024 * 1024;
 constexpr qint64 MaxArchiveBytes = 64 * 1024 * 1024;
+constexpr qint64 MaxExternalArchiveBytes = 2LL * 1024 * 1024 * 1024;
+constexpr qint64 MinTransferBytesPerSecond = 64 * 1024;
 constexpr qint64 MaxUnpackedBytes = 256 * 1024 * 1024;
 constexpr qint64 ChunkBytes = 64 * 1024;
 constexpr qint64 MaxGitHubPatchBytes = 2 * 1024 * 1024;
 constexpr int MaxPreviewSide = 2048;
+constexpr int MaxPreviewSourceSide = 8192;
 constexpr int MaxOffset = 1'000'000;
 constexpr int MaxRequests = 8;
 constexpr int MaxRedirects = 4;
@@ -603,9 +606,12 @@ QImage DecodePreview(QByteArray bytes, bool gamebanana) {
     QImageReader reader(&buffer, format);
     reader.setAutoDetectImageFormat(false);
     const QSize size = reader.size();
-    if (!size.isValid() || size.isEmpty() || size.width() > MaxPreviewSide ||
-        size.height() > MaxPreviewSide) {
+    if (!size.isValid() || size.isEmpty() || size.width() > MaxPreviewSourceSide ||
+        size.height() > MaxPreviewSourceSide) {
         return {};
+    }
+    if (size.width() > MaxPreviewSide || size.height() > MaxPreviewSide) {
+        reader.setScaledSize(size.scaled(MaxPreviewSide, MaxPreviewSide, Qt::KeepAspectRatio));
     }
     QImage image = reader.read();
     return image.width() <= MaxPreviewSide && image.height() <= MaxPreviewSide ? image : QImage{};
@@ -662,7 +668,9 @@ void Request::Begin() {
     transfer->deadline->setSingleShot(true);
     connect(transfer->deadline, &QTimer::timeout, this,
             [this] { Finish(MakeError(ErrorCode::TimedOut)); });
-    transfer->deadline->start(transfer->archive ? 5min : 25s);
+    transfer->deadline->start(
+        transfer->archive ? 5min + std::chrono::seconds(transfer->limit / MinTransferBytesPerSecond)
+                          : 25s);
     Get(transfer->url);
 }
 
@@ -913,7 +921,7 @@ Request* Client::GetHealth(Callback<bool> done) {
 
 Request* Client::GetGames(int offset, int limit, Callback<Page<Game>> done) {
     QUrl url = Endpoint(base_url, u"/api/v1/games"_s);
-    url.setQuery(u"offset=%1&limit=%2"_s.arg(offset).arg(limit));
+    url.setQuery(u"offset=%1&limit=%2&installable=1"_s.arg(offset).arg(limit));
     return Start(url, TransferKind::Json,
                  JsonCallback<Page<Game>>(std::move(done),
                                           [offset, limit](const QJsonObject& row) {
@@ -947,6 +955,7 @@ Request* Client::GetMods(const ModFilter& filter, int offset, int limit, Callbac
         if (!type.isEmpty()) {
             params.addQueryItem(u"type"_s, type.toString());
         }
+        params.addQueryItem(u"installable"_s, u"1"_s);
         url.setQuery(params);
     }
     return Start(url, TransferKind::Json,
@@ -962,7 +971,10 @@ Request* Client::GetMods(const ModFilter& filter, int offset, int limit, Callbac
 
 Request* Client::GetMod(const QString& id, Callback<Mod> done) {
     const bool valid = ModId.match(id).hasMatch();
-    const QUrl url = valid ? Endpoint(base_url, u"/api/v1/mods/"_s + id) : QUrl{};
+    QUrl url = valid ? Endpoint(base_url, u"/api/v1/mods/"_s + id) : QUrl{};
+    if (valid) {
+        url.setQuery(u"installable=1"_s);
+    }
     return Start(url, TransferKind::Json,
                  JsonCallback<Mod>(std::move(done),
                                    [id](const QJsonObject& row) -> std::optional<Mod> {
@@ -1004,10 +1016,17 @@ Request* Client::Download(const Version& version, Callback<DownloadedFile> done,
                         std::move(progress));
 }
 
+bool IsInstallableArchive(const ExternalFile& file) {
+    static const QRegularExpression name{u"\\.(?:zip|rar|7z)\\z"_s,
+                                         QRegularExpression::CaseInsensitiveOption};
+    return name.match(file.name).hasMatch() && file.size_bytes > 0 &&
+           file.size_bytes <= MaxExternalArchiveBytes;
+}
+
 Request* Client::Download(const ExternalFile& file, Callback<DownloadedFile> done,
                           Progress progress) {
-    const QUrl url = !file.ambiguous_layout && file.name.endsWith(u".zip", Qt::CaseInsensitive) &&
-                             file.id > 0 && file.download_url == GameBananaUrl("dl"_L1, file.id)
+    const QUrl url = IsInstallableArchive(file) && file.id > 0 &&
+                             file.download_url == GameBananaUrl("dl"_L1, file.id)
                          ? file.download_url
                          : QUrl{};
     return DownloadFile(url, TransferKind::GameBananaArchive, file.size_bytes, file.sha256,
@@ -1031,7 +1050,8 @@ Request* Client::DownloadFile(const QUrl& url, TransferKind kind, qint64 size, c
         error = MakeError(ErrorCode::MissingSha256);
     } else if (size <= 0) {
         error = MakeError(ErrorCode::InvalidInput);
-    } else if (size > MaxArchiveBytes) {
+    } else if (size > (kind == TransferKind::GameBananaArchive ? MaxExternalArchiveBytes
+                                                               : MaxArchiveBytes)) {
         error = MakeError(ErrorCode::TooLarge);
     }
     return Start(

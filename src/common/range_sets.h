@@ -4,6 +4,8 @@
 
 #include <memory>
 
+#include <boost/container/small_vector.hpp>
+
 #include "common/common_types.h"
 
 namespace Common {
@@ -35,8 +37,17 @@ public:
     void ForEachInRange(AddressType device_addr, size_t size, Func&& func) const;
 
 private:
-    struct RangeSetImpl;
-    std::unique_ptr<RangeSetImpl> m_impl;
+    struct Range {
+        AddressType lower;
+        AddressType upper;
+    };
+    using Storage = boost::container::small_vector<Range, 4>;
+    using Iterator = typename Storage::iterator;
+    using ConstIterator = typename Storage::const_iterator;
+
+    ConstIterator FirstEndingAfter(AddressType address) const;
+
+    Storage m_ranges;
 };
 
 template <typename AddressType>

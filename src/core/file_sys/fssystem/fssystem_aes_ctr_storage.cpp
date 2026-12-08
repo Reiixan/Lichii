@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
+
 #include <boost/container/static_vector.hpp>
 #include "common/alignment.h"
 #include "common/swap.h"
@@ -52,6 +54,10 @@ size_t AesCtrStorage::Read(u8* buffer, size_t size, size_t offset) const {
 
     // Read the data.
     if (m_base_storage->Read(buffer, size, offset) != size) {
+        // Nothing of the read is delivered, and the buffer holds the raw (undecrypted) bytes the
+        // base did read: clear them, so that a caller that ignores the count sees zeros rather
+        // than stored bytes it could parse as data.
+        std::memset(buffer, 0, size);
         return 0;
     }
 

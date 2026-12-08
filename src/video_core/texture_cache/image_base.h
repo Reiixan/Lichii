@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -152,6 +154,10 @@ struct ImageBase {
     size_t address_space = 0;
 
     ImageFlagBits flags = ImageFlagBits::CpuModified;
+    /// The host image came from the image pool (EDEN_NX2_IMAGE_POOL) and still holds its previous
+    /// user's contents: cleared at the image's first definition (its first refresh, or the join's
+    /// clear or copies that write it whole). A refresh whose definition throws keeps it set.
+    bool recycled = false;
 
     GPUVAddr gpu_addr = 0;
     VAddr cpu_addr = 0;
@@ -175,17 +181,20 @@ struct ImageBase {
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     u32 storage_written_levels = 0;
     size_t lru_index = SIZE_MAX;
+    u64 last_lru_tick = ~u64{0};
 
     std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
 
-    std::vector<ImageViewInfo> image_view_infos;
-    std::vector<ImageViewId> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> alternate_image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> alternate_image_view_ids;
 
     boost::container::small_vector<u32, 16> slice_offsets;
     boost::container::small_vector<SubresourceBase, 16> slice_subresources;
 
-    std::vector<AliasedImage> aliased_images;
-    std::vector<ImageId> overlapping_images;
+    boost::container::small_vector<AliasedImage, 2> aliased_images;
+    boost::container::small_vector<ImageId, 2> overlapping_images;
     ImageMapId map_view_id{};
 };
 
@@ -225,11 +234,23 @@ void NoteStorageWrite(ImageBase& image, u32 levels_before, const SubresourceRang
 [[nodiscard]] bool HoldsStorageWrites(const ImageBase& image,
                                       const SubresourceRange& range) noexcept;
 
+/// Bumped whenever an image may start to need PrepareImage before it is sampled: marked CPU
+/// modified, aliased, or a newer alias written (SamplingChangesImage). Views checked to need no
+/// preparation stay so while it is the same.
+inline std::atomic<u64> g_sampling_change_serial{};
+
+inline void NoteSamplingChange() noexcept {
+    g_sampling_change_serial.fetch_add(1, std::memory_order_relaxed);
+}
+
 /// Sets an image's modification tick and raises its aliases' newest_alias_tick to it.
 template <typename Images>
 void SetModificationTick(Images& images, ImageBase& image, u64 tick) {
     image.flags &= ~ImageFlagBits::GuestReplacedContents;
     image.modification_tick = tick;
+    if (!image.aliased_images.empty()) {
+        NoteSamplingChange();
+    }
     for (const AliasedImage& alias : image.aliased_images) {
         u64& newest = images[alias.id].newest_alias_tick;
         newest = (std::max)(newest, tick);

@@ -101,6 +101,11 @@ public:
     /// Release all pending fences.
     virtual void ReleaseFences(bool force = true) = 0;
 
+    /// Submits any uncommitted fence work and wakes the fencing thread without blocking on the GPU.
+    virtual void KickPendingFences() {
+        ReleaseFences(false);
+    }
+
     /// Writes the region's query reports to guest memory, waiting for pending host results.
     virtual void FlushQueryResults(DAddr addr, u64 size) {
         FlushRegion(addr, size, VideoCommon::CacheType::QueryCache);
@@ -298,6 +303,9 @@ public:
 
     /// Notify rasterizer that a frame is about to finish
     virtual void TickFrame() = 0;
+
+    /// Stream-ordered frame boundary on GPUBack (resets back-owned per-frame capture gates).
+    virtual void OnBackFrameBoundary() {}
 
     virtual bool AccelerateConditionalRendering() {
         return false;

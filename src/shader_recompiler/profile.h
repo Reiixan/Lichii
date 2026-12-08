@@ -14,6 +14,9 @@ enum class Stage : u32;
 struct Profile {
     u32 supported_spirv{0x00010000};
     bool unified_descriptor_binding{};
+    /// Graphics stages put large sampled texture arrays in descriptor set 1
+    /// (IsSeparateTextureArray).
+    bool separate_texture_arrays{};
     bool support_descriptor_aliasing{};
     bool support_int8{};
     bool support_uniform_and_storage_buffer_8bit{};
@@ -46,6 +49,7 @@ struct Profile {
     bool support_workgroup_layout_8bit_access{};
     bool support_workgroup_layout_16bit_access{};
     bool support_shader_quad_control{};
+    bool support_maximal_reconvergence{};
     bool support_quad_shuffles{};
     bool support_vote{};
     bool support_shuffle_relative{};
@@ -125,6 +129,12 @@ struct Profile {
     bool support_cooperative_hmma{};
     /// Without the above, HMMA runs on 16x16x16 cooperative matrices through shared memory
     bool support_cooperative_hmma_16x16x16{};
+    /// Without either, HMMA runs on 8x8x8 cooperative matrices through shared memory (Apple GPUs
+    /// through MoltenVK)
+    bool support_cooperative_hmma_8x8x8{};
+    /// The software HMMA reads its operands from shared memory instead of subgroup shuffles,
+    /// where shuffles cost more (Apple GPUs through MoltenVK)
+    bool software_hmma_through_shared_memory{};
     u32 max_subgroup_size{};
 
     u32 gl_max_compute_smem_size{};

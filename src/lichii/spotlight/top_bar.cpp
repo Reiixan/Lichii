@@ -11,6 +11,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -22,20 +23,52 @@
 #endif
 
 #include "lichii/game/search_field.h"
+#include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
 #include "lichii/spotlight/widgets.h"
+#include "qt_common/config/uisettings.h"
 
 namespace Spotlight {
 
+bool ClientFrame() {
+#ifdef Q_OS_MACOS
+    return false;
+#else
+    static const bool client = !UISettings::values.system_title_bar.GetValue();
+    return client;
+#endif
+}
+
+void UseClientFrame(QWidget* window) {
+#ifdef Q_OS_WIN
+    if (ClientFrame()) {
+        window->setWindowFlags(window->windowFlags() | Qt::WindowMinMaxButtonsHint);
+        RoundWindowCorners(window);
+    }
+#else
+    window->setWindowFlag(Qt::FramelessWindowHint, ClientFrame());
+#endif
+}
+
 namespace {
 
+// The states showNormal() and showMaximized() set, without showing the window again: a visible
+// QDialog runs the whole show path again, which puts the native window back at its old normal size
+// in the maximized position and replays the fade-in.
 void ToggleMaximized(QWidget* window) {
-    if (window->isMaximized()) {
-        window->showNormal();
-    } else {
-        window->showMaximized();
+    const auto state = window->windowState() & ~(Qt::WindowMinimized | Qt::WindowFullScreen);
+    window->setWindowState(window->isMaximized() ? state & ~Qt::WindowMaximized
+                                                 : state | Qt::WindowMaximized);
+}
+
+// A modal window has no taskbar button of its own to come back from, so it minimizes the window
+// it blocks, which hides it along with that window and shows both again on restore.
+void Minimize(QWidget* window) {
+    while (window->isModal() && window->parentWidget() != nullptr) {
+        window = window->parentWidget()->window();
     }
+    window->setWindowState(window->windowState() | Qt::WindowMinimized);
 }
 
 } // namespace
@@ -53,7 +86,7 @@ public:
         connect(this, &QAbstractButton::clicked, this, [this] {
             switch (kind) {
             case Kind::Minimize:
-                window()->showMinimized();
+                Minimize(window());
                 break;
             case Kind::Maximize:
                 ToggleMaximized(window());
@@ -235,6 +268,24 @@ void FitMaximizedClient(RECT& bounds) {
     }
 }
 
+// Qt keeps the client size it last saw in WM_SIZE. A size change Qt did not record, such as one
+// a DPI change makes, leaves it painting only that old size; a WM_SIZE makes it read the real one.
+void SyncClientGeometry(QWidget& window) {
+    const auto hwnd = reinterpret_cast<HWND>(window.internalWinId());
+    RECT client{};
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetClientRect(hwnd, &client)) {
+        return;
+    }
+    const qreal ratio = window.devicePixelRatioF();
+    if (qAbs(client.right - qRound(window.width() * ratio)) <= 1 &&
+        qAbs(client.bottom - qRound(window.height() * ratio)) <= 1) {
+        return;
+    }
+    SendMessageW(hwnd, WM_SIZE, IsZoomed(hwnd) ? SIZE_MAXIMIZED : SIZE_RESTORED,
+                 MAKELPARAM(client.right, client.bottom));
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
 qintptr NativeResizeHit(QWidget& window, const MSG& msg) {
     RECT bounds{};
     if (IsZoomed(msg.hwnd) || !GetWindowRect(msg.hwnd, &bounds)) {
@@ -282,9 +333,19 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
         if (IsZoomed(msg.hwnd)) {
             FitMaximizedClient(bounds);
         }
-        *result = 0;
+        // Repaint the whole client after a resize instead of keeping the old pixels in a corner.
+        *result = msg.wParam ? WVR_REDRAW : 0;
         return true;
     }
+    case WM_WINDOWPOSCHANGED:
+        if (const auto flags = reinterpret_cast<const WINDOWPOS*>(msg.lParam)->flags;
+            !(flags & SWP_NOSIZE) || (flags & SWP_SHOWWINDOW)) {
+            ScheduleGeometrySync(window);
+        }
+        return false;
+    case WM_DPICHANGED:
+        ScheduleGeometrySync(window);
+        return false;
     case WM_NCHITTEST: {
         *result = HTCLIENT;
         if (QApplication::activePopupWidget()) {
@@ -336,6 +397,26 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
     return false;
 }
 
+void WindowsWindowFrame::HandleEvent(QWidget& window, QEvent* event) {
+    if (event->type() == QEvent::WinIdChange && window.internalWinId() &&
+        !window.windowFlags().testFlag(Qt::FramelessWindowHint)) {
+        SetWindowPos(reinterpret_cast<HWND>(window.internalWinId()), nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void WindowsWindowFrame::ScheduleGeometrySync(QWidget& window) {
+    if (geometry_sync_pending) {
+        return;
+    }
+    geometry_sync_pending = true;
+    // Late enough that Qt has delivered the geometry of the WM_SIZE it handled itself.
+    QTimer::singleShot(200, &window, [this, &window] {
+        geometry_sync_pending = false;
+        SyncClientGeometry(window);
+    });
+}
+
 void WindowsWindowFrame::SetHoveredMaximize(WindowButton* button) {
     if (hovered_maximize == button) {
         return;
@@ -353,6 +434,25 @@ void WindowsWindowFrame::SetHoveredMaximize(WindowButton* button) {
 FrameEdges::FrameEdges(QWidget* parent) : QWidget(parent) {
     setAttribute(Qt::WA_NoSystemBackground);
     setMouseTracking(true);
+}
+
+void FrameEdges::paintEvent(QPaintEvent*) {
+    const QWidget* frame = window();
+    // On Windows the main window keeps its native frame without the caption.
+    if ((!frame->windowFlags().testFlag(Qt::FramelessWindowHint) && !NativeMainWindowFrame) ||
+        (frame->windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen))) {
+        return;
+    }
+    // DWM draws the border of the rounded windows ApplyDarkToTopLevel asks for.
+    if (SystemRoundsWindows()) {
+        return;
+    }
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(Color::WindowOutline(), 1));
+    painter.setBrush(Qt::NoBrush);
+    const qreal radius = std::max(0.0, frame->property(WindowCornerRadiusProperty).toReal() - 0.5);
+    painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
 }
 
 void FrameEdges::resizeEvent(QResizeEvent*) {
@@ -399,7 +499,7 @@ Qt::Edges FrameEdges::EdgesAt(QPoint point) const {
 WindowDragBar::WindowDragBar(QWidget* parent) : QWidget(parent) {}
 
 void WindowDragBar::AddWindowControls(QHBoxLayout* row) {
-    if constexpr (!ClientFrame) {
+    if (!ClientFrame()) {
         return;
     }
     auto* controls = new QHBoxLayout;
@@ -419,7 +519,7 @@ void WindowDragBar::AddWindowControls(QHBoxLayout* row) {
 }
 
 void WindowDragBar::mousePressEvent(QMouseEvent* event) {
-    if (ClientFrame && event->button() == Qt::LeftButton) {
+    if (ClientFrame() && event->button() == Qt::LeftButton) {
         drag_origin = event->position().toPoint();
         drag_pending = true;
         event->accept();
@@ -449,7 +549,7 @@ void WindowDragBar::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void WindowDragBar::mouseDoubleClickEvent(QMouseEvent* event) {
-    if (ClientFrame && event->button() == Qt::LeftButton) {
+    if (ClientFrame() && event->button() == Qt::LeftButton) {
         drag_pending = false;
         ToggleMaximized(window());
         event->accept();
@@ -471,7 +571,7 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
     layout->setSpacing(0);
     layout->addLayout(row, 1);
     layout->addLayout(compact_row);
-    row->setContentsMargins(22, 0, ClientFrame ? 14 : 20, 0);
+    row->setContentsMargins(22, 0, ClientFrame() ? 14 : 20, 0);
     row->setSpacing(10);
     compact_row->setContentsMargins(row->contentsMargins());
     compact_row->setSpacing(row->spacing());
@@ -614,6 +714,8 @@ void RunningTitleBar::SetFloating(bool value) {
         return;
     }
     floating = value;
+    // Without window controls the floating bar shows nothing, so clicks go to the screen below.
+    setAttribute(Qt::WA_TransparentForMouseEvents, floating && !ClientFrame());
     title->setVisible(!floating);
     menus->setVisible(!floating);
     setFixedHeight(floating ? 52 : Height + extra_height);

@@ -11,6 +11,7 @@
 #include "common/common_types.h"
 #include "video_core/buffer_cache/command_arena.h"
 #include "video_core/gpu_split.h"
+#include "video_core/renderer_vulkan/vertex_bind_tracker.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -53,6 +54,19 @@ public:
     void BindTransformFeedback(u32 first, std::span<const VkBuffer> buffers,
                                std::span<const u64> offsets, std::span<const u64> sizes);
 
+    /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers a draw's vertex input reads. When it plays,
+    /// those not bound in the current command buffer are logged with the draw's pipeline.
+    struct VertexReads {
+        u64 pipeline;
+        u64 vertex;
+        u64 fragment;
+        u32 reads;
+        u32 enabled;
+        u32 disabled;
+    };
+    [[nodiscard]] static bool ChecksVertexReads() noexcept;
+    void CheckVertexReads(const VertexReads& reads);
+
     /// The stamp of what is recorded now (buffer usage, the buffer staging pool).
     [[nodiscard]] u64 Now() const noexcept;
     [[nodiscard]] bool IsFree(u64 stamp) const noexcept;
@@ -88,7 +102,11 @@ public:
         return stamp;
     }
     /// GPURender: plays what the back collected for a draw, stamped `stamp`.
-    void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp);
+    /// When `ensure_vertex_mask` is non-zero, any enabled vertex buffer binding not yet bound in
+    /// the current Vulkan command buffer epoch is rebound from GPURender's shadow cache.
+    void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
+                       u32 ensure_vertex_mask = 0);
+    void RebindVerticesIfNewCommandBuffer(u32 enabled_mask);
     /// Once a frame: frees the stamp of commands that ran without the arena.
     void TickFrame();
 
@@ -149,6 +167,7 @@ private:
         BindVertex,
         BindVertices,
         BindTransformFeedback,
+        CheckVertexReads,
     };
     struct OutsideBody {
         std::source_location location;
@@ -221,8 +240,11 @@ private:
     void Exec(const BindVertexBody& body, std::span<const u8>);
     void Exec(const BindVerticesBody& body, std::span<const VertexBinding> bindings);
     void Exec(const BindFeedbackBody& body, std::span<const VertexBinding> bindings);
+    void Exec(const VertexReads& body, std::span<const u8>);
+    void NoteVerticesBound(u32 first, size_t count);
 
-    void PlayRecords(const VideoCommon::CommandArena& commands);
+    void PlayRecords(const VideoCommon::CommandArena& commands,
+                     std::optional<VertexReads>* deferred_vertex_reads = nullptr);
 
     static inline thread_local BufferArena* pending{};
     static inline thread_local VideoCommon::CommandArena* collecting{};
@@ -246,6 +268,28 @@ private:
     VkIndexType bound_index_type = VK_INDEX_TYPE_UINT32;
     u64 bound_index_epoch = 0;
     bool bound_index_valid = false;
+
+    /// Per-slot vertex buffers bound last, keyed by scheduler recording epoch, so unlent draws
+    /// avoid dirtying all vertex bindings on every draw and skip redundant binds in the same epoch.
+    struct BoundVertexState {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        VkDeviceSize stride = 0;
+        u64 epoch = 0;
+        bool extended = false;
+        bool valid = false;
+    };
+    std::array<BoundVertexState, 32> bound_vertices{};
+    u64 last_vertex_epoch = 0;
+    u32 bound_in_epoch_mask = 0;
+
+    /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers bound in the current command buffer, and
+    /// what the check found.
+    VertexBindTracker vertex_binds;
+    u64 vertex_checks{};
+    u64 vertex_misses{};
+    u64 vertex_unbound{};
 
     u64 plays{};
     u64 played_records{};

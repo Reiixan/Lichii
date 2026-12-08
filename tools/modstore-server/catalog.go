@@ -8,7 +8,8 @@ import (
 )
 
 type catalogView struct {
-	legacy, github *catalogData
+	legacy, github                       *catalogData
+	installableLegacy, installableGitHub *catalogData
 }
 
 type catalogRow struct {
@@ -23,9 +24,14 @@ type catalogData struct {
 	namedByTitle   map[string][]*catalogRow
 }
 
-func (v *catalogView) data(github bool) *catalogData {
-	if github {
+func (v *catalogView) data(github, installable bool) *catalogData {
+	switch {
+	case github && installable:
+		return v.installableGitHub
+	case github:
 		return v.github
+	case installable:
+		return v.installableLegacy
 	}
 	return v.legacy
 }
@@ -59,7 +65,12 @@ func (s *store) catalog(ctx context.Context) (*catalogView, error) {
 	if err != nil {
 		return nil, err
 	}
-	view := &catalogView{legacy: legacy, github: github}
+	blocked, err := loadUninstallable(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	view := &catalogView{legacy: legacy, github: github, installableLegacy: legacy.without(blocked),
+		installableGitHub: github.without(blocked)}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}

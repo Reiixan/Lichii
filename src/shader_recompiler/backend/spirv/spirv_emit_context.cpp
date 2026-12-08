@@ -20,6 +20,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/typeless_read_format.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -80,8 +81,95 @@ spv::ImageFormat GetImageFormat(ImageFormat format) {
     throw InvalidArgument("Invalid image format {}", format);
 }
 
+spv::ImageFormat GetReadFormat(TexturePixelFormat format) {
+    switch (format) {
+    case TexturePixelFormat::A8B8G8R8_UNORM:
+        return spv::ImageFormat::Rgba8;
+    case TexturePixelFormat::A8B8G8R8_SNORM:
+        return spv::ImageFormat::Rgba8Snorm;
+    case TexturePixelFormat::A8B8G8R8_UINT:
+        return spv::ImageFormat::Rgba8ui;
+    case TexturePixelFormat::A8B8G8R8_SINT:
+        return spv::ImageFormat::Rgba8i;
+    case TexturePixelFormat::A2B10G10R10_UNORM:
+        return spv::ImageFormat::Rgb10A2;
+    case TexturePixelFormat::A2B10G10R10_UINT:
+        return spv::ImageFormat::Rgb10a2ui;
+    case TexturePixelFormat::B10G11R11_FLOAT:
+        return spv::ImageFormat::R11fG11fB10f;
+    case TexturePixelFormat::R16G16B16A16_FLOAT:
+        return spv::ImageFormat::Rgba16f;
+    case TexturePixelFormat::R16G16B16A16_UNORM:
+        return spv::ImageFormat::Rgba16;
+    case TexturePixelFormat::R16G16B16A16_SNORM:
+        return spv::ImageFormat::Rgba16Snorm;
+    case TexturePixelFormat::R16G16B16A16_UINT:
+        return spv::ImageFormat::Rgba16ui;
+    case TexturePixelFormat::R16G16B16A16_SINT:
+        return spv::ImageFormat::Rgba16i;
+    case TexturePixelFormat::R32G32B32A32_FLOAT:
+        return spv::ImageFormat::Rgba32f;
+    case TexturePixelFormat::R32G32B32A32_UINT:
+        return spv::ImageFormat::Rgba32ui;
+    case TexturePixelFormat::R32G32B32A32_SINT:
+        return spv::ImageFormat::Rgba32i;
+    case TexturePixelFormat::R32G32_FLOAT:
+        return spv::ImageFormat::Rg32f;
+    case TexturePixelFormat::R32G32_UINT:
+        return spv::ImageFormat::Rg32ui;
+    case TexturePixelFormat::R32G32_SINT:
+        return spv::ImageFormat::Rg32i;
+    case TexturePixelFormat::R16G16_FLOAT:
+        return spv::ImageFormat::Rg16f;
+    case TexturePixelFormat::R16G16_UNORM:
+        return spv::ImageFormat::Rg16;
+    case TexturePixelFormat::R16G16_SNORM:
+        return spv::ImageFormat::Rg16Snorm;
+    case TexturePixelFormat::R16G16_UINT:
+        return spv::ImageFormat::Rg16ui;
+    case TexturePixelFormat::R16G16_SINT:
+        return spv::ImageFormat::Rg16i;
+    case TexturePixelFormat::R8G8_UNORM:
+        return spv::ImageFormat::Rg8;
+    case TexturePixelFormat::R8G8_SNORM:
+        return spv::ImageFormat::Rg8Snorm;
+    case TexturePixelFormat::R8G8_UINT:
+        return spv::ImageFormat::Rg8ui;
+    case TexturePixelFormat::R8G8_SINT:
+        return spv::ImageFormat::Rg8i;
+    case TexturePixelFormat::R32_FLOAT:
+        return spv::ImageFormat::R32f;
+    case TexturePixelFormat::R32_UINT:
+        return spv::ImageFormat::R32ui;
+    case TexturePixelFormat::R32_SINT:
+        return spv::ImageFormat::R32i;
+    case TexturePixelFormat::R16_FLOAT:
+        return spv::ImageFormat::R16f;
+    case TexturePixelFormat::R16_UNORM:
+        return spv::ImageFormat::R16;
+    case TexturePixelFormat::R16_SNORM:
+        return spv::ImageFormat::R16Snorm;
+    case TexturePixelFormat::R16_UINT:
+        return spv::ImageFormat::R16ui;
+    case TexturePixelFormat::R16_SINT:
+        return spv::ImageFormat::R16i;
+    case TexturePixelFormat::R8_UNORM:
+        return spv::ImageFormat::R8;
+    case TexturePixelFormat::R8_SNORM:
+        return spv::ImageFormat::R8Snorm;
+    case TexturePixelFormat::R8_UINT:
+        return spv::ImageFormat::R8ui;
+    case TexturePixelFormat::R8_SINT:
+        return spv::ImageFormat::R8i;
+    default:
+        break;
+    }
+    throw InvalidArgument("Invalid typeless read format {}", format);
+}
+
 Id ImageType(EmitContext& ctx, const ImageDescriptor& desc, Id sampled_type) {
-    const spv::ImageFormat format{GetImageFormat(desc.format)};
+    const spv::ImageFormat format{desc.read_format ? GetReadFormat(*desc.read_format)
+                                                   : GetImageFormat(desc.format)};
     switch (desc.type) {
     case TextureType::Color1D:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, false, false, 2, format);
@@ -500,12 +588,14 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineStorageBuffers(program.info, storage_binding);
     DefineTextureBuffers(program.info, texture_binding);
     DefineImageBuffers(program.info, image_binding);
-    DefineTextures(program.info, texture_binding, bindings.texture_scaling_index);
+    DefineTextures(program.info, texture_binding, bindings.separate_texture,
+                   bindings.texture_scaling_index);
     DefineImages(program.info, image_binding, bindings.image_scaling_index);
     DefineAttributeMemAccess(program.info);
     DefineWriteStorageCasLoopFunction(program.info);
     DefineGlobalMemoryFunctions(program);
     DefineMeshEmulationOutput();
+    DefineComputeMeshPrologue();
     DefineRescalingInput(program.info);
     DefineRenderArea(program.info);
 }
@@ -1588,6 +1678,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
 }
 
 void EmitContext::DefineRescalingInput(const Info& info) {
+    if (UsesMeshPushConstants()) {
+        DefineRescalingInputPushConstant(info.uses_render_area &&
+                                        profile.unified_descriptor_binding);
+        if (info.uses_rescaling_uniform && !profile.unified_descriptor_binding) {
+            DefineRescalingInputUniformConstant();
+        }
+        return;
+    }
     if (!info.uses_rescaling_uniform) {
         return;
     }
@@ -1598,8 +1696,8 @@ void EmitContext::DefineRescalingInput(const Info& info) {
     }
 }
 
-void EmitContext::DefineRescalingInputPushConstant() {
-    boost::container::static_vector<Id, 3> members{};
+void EmitContext::DefineRescalingInputPushConstant(bool mesh_render_area) {
+    boost::container::static_vector<Id, 5> members{};
     u32 member_index{0};
 
     rescaling_textures_type = TypeArray(U32[1], Const(4u));
@@ -1615,6 +1713,14 @@ void EmitContext::DefineRescalingInputPushConstant() {
     if (stage != Stage::Compute) {
         members.push_back(F32[1]);
         rescaling_downfactor_member_index = member_index++;
+    }
+    if (mesh_render_area) {
+        members.push_back(F32[4]);
+        render_are_member_index = member_index++;
+    }
+    if (UsesMeshPushConstants()) {
+        members.push_back(U32[1]);
+        mesh_base_member_index = member_index++;
     }
     const Id push_constant_struct{TypeStruct(std::span(members.data(), members.size()))};
     Decorate(push_constant_struct, spv::Decoration::Block);
@@ -1634,9 +1740,22 @@ void EmitContext::DefineRescalingInputPushConstant() {
                        static_cast<u32>(offsetof(RescalingLayout, down_factor)));
         MemberName(push_constant_struct, rescaling_downfactor_member_index, "down_factor");
     }
+    if (mesh_render_area) {
+        MemberDecorate(push_constant_struct, render_are_member_index, spv::Decoration::Offset,
+                       MESH_EMULATION_RENDER_AREA_OFFSET);
+        MemberName(push_constant_struct, render_are_member_index, "render_area");
+    }
+    if (UsesMeshPushConstants()) {
+        MemberDecorate(push_constant_struct, mesh_base_member_index, spv::Decoration::Offset,
+                       MESH_EMULATION_BASE_OFFSET);
+        MemberName(push_constant_struct, mesh_base_member_index, "mesh_base");
+    }
     const Id pointer_type{TypePointer(spv::StorageClass::PushConstant, push_constant_struct)};
     rescaling_push_constants = AddGlobalVariable(pointer_type, spv::StorageClass::PushConstant);
     Name(rescaling_push_constants, "rescaling_push_constants");
+    if (mesh_render_area) {
+        render_area_push_constant = rescaling_push_constants;
+    }
 
     if (profile.supported_spirv >= 0x00010400) {
         interfaces.push_back(rescaling_push_constants);
@@ -1655,7 +1774,7 @@ void EmitContext::DefineRescalingInputUniformConstant() {
 }
 
 void EmitContext::DefineRenderArea(const Info& info) {
-    if (!info.uses_render_area) {
+    if (!info.uses_render_area || UsesMeshPushConstants()) {
         return;
     }
 
@@ -1943,16 +2062,21 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
     }
 }
 
-void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_index) {
+void EmitContext::DefineTextures(const Info& info, u32& binding, u32& separate_binding,
+                                 u32& scaling_index) {
     textures.reserve(info.texture_descriptors.size());
+    const bool graphics_stage{stage != Stage::Compute && stage != Stage::Task &&
+                              stage != Stage::Mesh};
     for (const TextureDescriptor& desc : info.texture_descriptors) {
         const Id image_type{ImageType(*this, desc)};
         const Id sampled_type{TypeSampledImage(image_type)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, sampled_type)};
         const Id desc_type{DescType(*this, sampled_type, pointer_type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
-        Decorate(id, spv::Decoration::Binding, binding);
-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        const bool separate{profile.separate_texture_arrays && graphics_stage &&
+                            IsSeparateTextureArray(desc)};
+        Decorate(id, spv::Decoration::Binding, separate ? separate_binding++ : binding);
+        Decorate(id, spv::Decoration::DescriptorSet, separate ? 1U : 0U);
         Name(id, NameOf(stage, desc, "tex"));
         textures.push_back({
             .id = id,
@@ -1966,7 +2090,9 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
         if (profile.supported_spirv >= 0x00010400) {
             interfaces.push_back(id);
         }
-        ++binding;
+        if (!separate) {
+            ++binding;
+        }
         ++scaling_index;
     }
     if (info.uses_atomic_image_u32) {
@@ -1979,6 +2105,9 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
     for (const ImageDescriptor& desc : info.image_descriptors) {
         const Id sampled_type{desc.is_integer ? U32[1] : F32[1]};
         const Id image_type{ImageType(*this, desc, sampled_type)};
+        if (desc.read_format && IsExtendedStorageFormat(*desc.read_format)) {
+            AddCapability(spv::Capability::StorageImageExtendedFormats);
+        }
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
         const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
@@ -1993,6 +2122,7 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
             .pointer_type = pointer_type,
             .count = desc.count,
             .is_integer = desc.is_integer,
+            .has_read_format = desc.read_format.has_value(),
         });
         if (profile.supported_spirv >= 0x00010400) {
             interfaces.push_back(id);
@@ -2293,6 +2423,10 @@ void EmitContext::DefineMesh(const IR::Program& program) {
         : primitive_vertices == 2 ? spv::BuiltIn::PrimitiveLineIndicesEXT
                                   : spv::BuiltIn::PrimitiveTriangleIndicesEXT,
         spv::StorageClass::Output);
+    mesh_cull_primitive =
+        DefineVariable(*this, TypeArray(U1, primitive_count), spv::BuiltIn::CullPrimitiveEXT,
+                       spv::StorageClass::Output);
+    Decorate(mesh_cull_primitive, spv::Decoration::PerPrimitiveEXT);
     std::array<Id, IR::NUM_GENERICS> generics[2]{};
     Id& point_size{mesh_point_size};
     Id primitive_layer{}, primitive_viewport{}, primitive_id_output{};
@@ -2414,6 +2548,7 @@ void EmitContext::DefineMeshEmulationOutput() {
         if (profile.supported_spirv >= 0x00010400) {
             interfaces.push_back(mesh_group_index);
         }
+        DefineMeshTaskLookup();
     }
 }
 

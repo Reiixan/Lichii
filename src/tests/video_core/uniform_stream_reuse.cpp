@@ -45,7 +45,7 @@ struct Runtime {
     }
     void RebindStreamUniform(StreamUniformRef ref, u32 size) {
         Check(ref.allocation < allocations.size(), "reused a recycled allocation");
-        Check(allocations[ref.allocation].size() == size, "reused wrong allocation size");
+        Check(allocations[ref.allocation].size() >= size, "reused wrong allocation size");
         bound = ref;
     }
     void NextTick() {
@@ -56,7 +56,7 @@ struct Runtime {
 
 void CheckBound(const Runtime& runtime, const Memory& memory, u64 address, u32 size) {
     const auto& bytes = runtime.allocations.at(runtime.bound.allocation);
-    Check(bytes.size() == size &&
+    Check(bytes.size() >= size &&
               std::memcmp(bytes.data(), memory.bytes.data() + address, size) == 0,
           "bound uniform data differs from guest memory");
 }
@@ -166,4 +166,53 @@ TEST_CASE("Uniform stream reuse: a slot whose bytes change every bind skips the 
     bind();
     bind();
     Check(runtime.allocations.size() == before + 1, "a streak survived a reused bind");
+}
+
+TEST_CASE("Uniform stream reuse: direct uploads preserve keeps and exit the cooldown",
+          "[video_core]") {
+    using Reuse = VideoCommon::UniformStreamReuse<Runtime::StreamUniformRef>;
+    Memory memory;
+    Runtime runtime;
+    VideoCommon::ResetUniformStreamReuse<Runtime>();
+    constexpr u64 address = 128;
+    constexpr u32 size = 256;
+    const auto bind = [&] {
+        Check(VideoCommon::BindSmallUniformReusing(runtime, memory, 2, 3, 3, address, size, false),
+              "valid small uniform rejected");
+        CheckBound(runtime, memory, address, size);
+        Check(VideoCommon::RebindKeptUniform(runtime, 2, 3, address, size),
+              "direct upload did not leave a keep");
+        CheckBound(runtime, memory, address, size);
+    };
+    constexpr size_t uploads = Reuse::MissStreak + Reuse::DirectBinds;
+    for (size_t i = 0; i < uploads; ++i) {
+        memory.bytes[address + size - 1] = static_cast<u8>(i + 1);
+        bind();
+    }
+    Check(runtime.allocations.size() == uploads, "changed bytes reused a previous allocation");
+    bind();
+    Check(runtime.allocations.size() == uploads, "last direct upload did not leave a snapshot");
+}
+
+TEST_CASE("Uniform stream reuse: prefix same_bytes reuse reports only compared prefix size",
+          "[video_core]") {
+    using Reuse = VideoCommon::UniformStreamReuse<Runtime::StreamUniformRef>;
+    Memory memory;
+    Runtime runtime;
+    Reuse reuse;
+    for (size_t i = 0; i < 256; ++i) {
+        memory.bytes[256 + i] = static_cast<u8>(i * 7 + 3);
+    }
+
+    u32 kept_size = 0;
+    REQUIRE(VideoCommon::BindSmallUniformReusing(reuse, runtime, memory, 0, 0, 0, 256, 256, true,
+                                                 &kept_size));
+    REQUIRE(kept_size == 256);
+
+    // Mutate only the tail [256 + 200] and rebind a smaller prefix [256, 256 + 128).
+    // same_bytes matches the prefix, so kept_size must be 128, never the old 256.
+    memory.bytes[256 + 200] ^= u8{0xAA};
+    REQUIRE(VideoCommon::BindSmallUniformReusing(reuse, runtime, memory, 0, 0, 0, 256, 128, true,
+                                                 &kept_size));
+    REQUIRE(kept_size == 128);
 }

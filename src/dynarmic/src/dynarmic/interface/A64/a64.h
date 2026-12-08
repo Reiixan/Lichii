@@ -28,6 +28,10 @@ enum class PrecompileResult {
     Full,       ///< Less code space left than asked to keep free: nothing was emitted
 };
 
+/// An empty code cache for UserConfig::shared_code_cache (x64 backend only).
+/// Returns nullptr when the backend cannot safely share executable memory.
+std::shared_ptr<SharedCodeCache> MakeSharedCodeCache();
+
 class Jit final {
 public:
     explicit Jit(UserConfig conf);

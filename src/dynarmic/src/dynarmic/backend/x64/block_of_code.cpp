@@ -286,17 +286,20 @@ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
         const size_t far_begin = far_code_begin - top_;
         const size_t far_need = (in_far_code ? size_ : size_t(far_code_ptr - top_)) + codesize;
         if (far_committed_end < far_need) {
-            const size_t new_end = std::min<size_t>(maxSize_, (std::max)((std::max)(far_committed_end, far_begin) + COMMIT_STEP, far_need));
+            const size_t prev_end = (std::max)(far_committed_end, far_begin);
+            const size_t raw_end = (std::max)(prev_end + COMMIT_STEP, far_need);
+            const size_t new_end = std::min<size_t>(maxSize_, (raw_end + 4095) & ~size_t(4095));
+            const size_t delta = new_end - prev_end;
             // Wait for the commit as below.
-            for (int attempt = 0; !VirtualAlloc(top_ + far_begin, new_end - far_begin, MEM_COMMIT, PAGE_EXECUTE_READWRITE); ++attempt) {
+            for (int attempt = 0; !VirtualAlloc(top_ + prev_end, delta, MEM_COMMIT, PAGE_EXECUTE_READWRITE); ++attempt) {
                 const DWORD error = GetLastError();
                 if (attempt == 0) {
                     LOG_WARNING(Core, "Can't commit {} MiB of far JIT code space yet (error {}), retrying",
-                                (new_end - far_begin) >> 20, error);
+                                delta >> 20, error);
                 }
                 if (attempt == 100) {
                     UNREACHABLE_MSG("Can't commit {} MiB of far JIT code space, out of memory (error {})",
-                                    (new_end - far_begin) >> 20, error);
+                                    delta >> 20, error);
                 }
                 Sleep(attempt < 10 ? 10 : 100);
             }
@@ -309,7 +312,10 @@ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
     if (committed_size < size_ + codesize) {
         // The code space is only reserved (CodeAllocator), so everything up to the end of the next
         // emission has to be committed; in steps, as each VirtualAlloc call is a kernel call.
-        const size_t new_size = std::min<size_t>(maxSize_, (std::max)(committed_size + COMMIT_STEP, size_ + codesize));
+        const size_t prev_size = committed_size;
+        const size_t raw_size = (std::max)(prev_size + COMMIT_STEP, size_ + codesize);
+        const size_t new_size = std::min<size_t>(maxSize_, (raw_size + 4095) & ~size_t(4095));
+        const size_t delta = new_size - prev_size;
 #    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
         constexpr DWORD protection = PAGE_READWRITE;
 #    else
@@ -318,15 +324,15 @@ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
         // Windows denies commits while the system is at its commit limit, including while it
         // grows the paging file. Emitting into pages that aren't committed crashes, so wait for
         // the commit, up to ~10 s.
-        for (int attempt = 0; !VirtualAlloc(top_, new_size, MEM_COMMIT, protection); ++attempt) {
+        for (int attempt = 0; !VirtualAlloc(top_ + prev_size, delta, MEM_COMMIT, protection); ++attempt) {
             const DWORD error = GetLastError();
             if (attempt == 0) {
                 LOG_WARNING(Core, "Can't commit {} MiB of JIT code space yet (error {}), retrying",
-                            new_size >> 20, error);
+                            delta >> 20, error);
             }
             if (attempt == 100) {
                 UNREACHABLE_MSG("Can't commit {} MiB of JIT code space, out of memory (error {})",
-                                new_size >> 20, error);
+                                delta >> 20, error);
             }
             Sleep(attempt < 10 ? 10 : 100);
         }

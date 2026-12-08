@@ -15,6 +15,7 @@
 #include <QMessageBox>
 #include <QMetaType>
 #include <QPainter>
+#include <QSplitter>
 #include <QStyledItemDelegate>
 #include <QTextDocument>
 #include <QTime>
@@ -22,6 +23,7 @@
 #include <QtConcurrentRun>
 #include "common/logging.h"
 #include "network/announce_multiplayer_session.h"
+#include "qt_common/config/uisettings.h"
 #include "ui_chat_room.h"
 #include "qt_common/game_list/game_list_p.h"
 #include "lichii/multiplayer/chat_room.h"
@@ -144,7 +146,7 @@ public:
     }
 
     QVariant data(int role) const override {
-        if (role != Qt::DisplayRole) {
+        if (role != Qt::DisplayRole && role != Qt::ToolTipRole) {
             return QStandardItem::data(role);
         }
         QString name;
@@ -155,13 +157,15 @@ public:
         } else {
             name = QStringLiteral("%1 (%2)").arg(nickname, username);
         }
+        QString game = data(GameNameRole).toString();
         const QString version = data(GameVersionRole).toString();
-        QString version_string;
         if (!version.isEmpty()) {
-            version_string = QStringLiteral("(%1)").arg(version);
+            game = QStringLiteral("%1 (%2)").arg(game, version);
         }
-        return QStringLiteral("%1\n      %2 %3")
-            .arg(name, data(GameNameRole).toString(), version_string);
+        if (role == Qt::ToolTipRole) {
+            return QStringLiteral("%1\n%2").arg(name, game);
+        }
+        return QStringLiteral("%1\n      %2").arg(name, game);
     }
 };
 
@@ -209,11 +213,9 @@ public:
         const QString name = username.isEmpty() || username == nickname
                                  ? nickname
                                  : QStringLiteral("%1 (%2)").arg(nickname, username);
-        QString game = index.data(PlayerListItem::GameNameRole).toString();
         const QString version = index.data(PlayerListItem::GameVersionRole).toString();
-        if (!version.isEmpty()) {
-            game = QStringLiteral("%1 (%2)").arg(game, version);
-        }
+        const QString version_suffix =
+            version.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(version);
         const int text_left = row.left() + 14 + 32 + 12;
         const int text_width = row.right() - 14 - text_left;
         const QFont name_font = Spotlight::Font(14, 600);
@@ -223,11 +225,17 @@ public:
         painter->drawText(QRect(text_left, row.top() + 10, text_width, 19),
                           Qt::AlignLeft | Qt::AlignVCenter,
                           QFontMetrics(name_font).elidedText(name, Qt::ElideRight, text_width));
+        const QFontMetrics game_metrics(game_font);
+        const QString game =
+            game_metrics.elidedText(index.data(PlayerListItem::GameNameRole).toString(),
+                                    Qt::ElideRight,
+                                    text_width - game_metrics.horizontalAdvance(version_suffix)) +
+            version_suffix;
         painter->setFont(game_font);
         painter->setPen(Spotlight::Color::TextSecondary());
         painter->drawText(QRect(text_left, row.top() + 30, text_width, 16),
                           Qt::AlignLeft | Qt::AlignVCenter,
-                          QFontMetrics(game_font).elidedText(game, Qt::ElideRight, text_width));
+                          game_metrics.elidedText(game, Qt::ElideRight, text_width));
         painter->restore();
     }
 };
@@ -249,11 +257,20 @@ ChatRoom::ChatRoom(QWidget* parent) : QWidget(parent), ui(std::make_unique<Ui::C
     ui->player_view->setRootIsDecorated(false);
     ui->player_view->setItemDelegate(new MemberDelegate(ui->player_view));
     ui->player_view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-    ui->player_view->setFixedWidth(234);
     ui->player_view->setStyleSheet(
         QStringLiteral("QTreeView { background-color: rgba(255, 255, 255, 13); border: 1px solid "
                        "rgba(255, 255, 255, 20); border-radius: 16px; }"));
     ui->player_view->ensurePolished();
+
+    ui->member_pane->setMinimumWidth(180);
+    ui->splitter->setStretchFactor(0, 1);
+    ui->splitter->setStretchFactor(1, 0);
+    if (!ui->splitter->restoreState(UISettings::values.chat_room_splitter_state)) {
+        ui->splitter->setSizes({width() - 234 - ui->splitter->handleWidth(), 234});
+    }
+    connect(ui->splitter, &QSplitter::splitterMoved, this, [this] {
+        UISettings::values.chat_room_splitter_state = ui->splitter->saveState();
+    });
 
     ui->chat_label->setFont(Spotlight::Font(13, 600));
     ui->members_label->setFont(Spotlight::Font(11, 600));

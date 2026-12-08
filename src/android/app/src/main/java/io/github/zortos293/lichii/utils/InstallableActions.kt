@@ -229,7 +229,7 @@ object InstallableActions {
                     InstallResult.Success -> installSuccess += 1
                     InstallResult.Overwrite -> installOverwrite += 1
                     InstallResult.BaseInstallAttempted -> errorBaseGame += 1
-                    InstallResult.Failure -> error += 1
+                    InstallResult.Failure, InstallResult.PartialFailure -> error += 1
                 }
             }
 

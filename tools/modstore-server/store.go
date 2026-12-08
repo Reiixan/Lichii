@@ -220,7 +220,7 @@ func scanMod(row scanner, admin bool, description *string) (mod, error) {
 	return m, nil
 }
 
-func (s *store) detail(ctx context.Context, id string, admin bool, targets string) (modDetail, error) {
+func (s *store) detail(ctx context.Context, id string, admin bool, targets string, installable bool) (modDetail, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return modDetail{}, err
@@ -248,7 +248,13 @@ func (s *store) detail(ctx context.Context, id string, admin bool, targets strin
 			return detail, err
 		}
 		detail.GitHub = &metadata
-		return detail, json.Unmarshal([]byte(builds), &metadata.Builds)
+		if err := json.Unmarshal([]byte(builds), &metadata.Builds); err != nil {
+			return detail, err
+		}
+		if installable && !metadata.keepInstallable() {
+			return detail, sql.ErrNoRows
+		}
+		return detail, nil
 	}
 	if detail.Source == "gamebanana" {
 		var raw string
@@ -256,7 +262,13 @@ func (s *store) detail(ctx context.Context, id string, admin bool, targets strin
 			return detail, err
 		}
 		detail.External = new(gameBananaMetadata)
-		return detail, json.Unmarshal([]byte(raw), detail.External)
+		if err := json.Unmarshal([]byte(raw), detail.External); err != nil {
+			return detail, err
+		}
+		if installable && !detail.External.keepInstallable() {
+			return detail, sql.ErrNoRows
+		}
+		return detail, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, title_id, game_version, build_id, min_lichii_build, sha256,
 	    size_bytes, unpacked_size_bytes, status FROM versions WHERE `+versionWhere+" ORDER BY created_at DESC, id ASC", id)

@@ -8,9 +8,11 @@
 // <http://gamma.cs.unc.edu/FasTC/>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <latch>
 #include <span>
 #include <vector>
 
@@ -2071,15 +2073,17 @@ static std::array<BlockModeInfo, 2048> MakeBlockModeInfos() {
     return infos;
 }
 
-bool IsOpaque(std::span<const uint8_t> data) {
+static bool IsOpaqueRange(std::span<const uint8_t> data,
+                          const std::array<BlockModeInfo, 2048>& mode_infos,
+                          const std::atomic<bool>* stop) {
     // Endpoint modes with an alpha channel: LDR luminance+alpha (4, 5), RGB scale + two alpha
     // (10), LDR RGBA (12, 13) and HDR RGBA (14, 15).
     constexpr u32 AlphaModes = (1U << 4) | (1U << 5) | (1U << 10) | (1U << 12) | (1U << 13) |
                                (1U << 14) | (1U << 15);
-    // Decoding each block's mode bit by bit took ~12% of title 1's long frames, where every
-    // new ASTC texture is scanned (its title screen streams them in by the thousand).
-    static const std::array<BlockModeInfo, 2048> mode_infos = MakeBlockModeInfos();
     for (size_t offset = 0; offset + 16 <= data.size(); offset += 16) {
+        if (stop != nullptr && (offset & 1023) == 0 && stop->load(std::memory_order_relaxed)) {
+            return false;
+        }
         const std::span<const u8> block = data.subspan(offset, 16);
         u32 low;
         std::memcpy(&low, block.data(), sizeof(low));
@@ -2141,6 +2145,109 @@ bool IsOpaque(std::span<const uint8_t> data) {
         }
     }
     return true;
+}
+
+bool IsOpaque(std::span<const std::span<const uint8_t>> spans) {
+    // Decoding each block's mode bit by bit took ~12% of title 1's long frames, where every
+    // new ASTC texture is scanned (its title screen streams them in by the thousand).
+    static const std::array<BlockModeInfo, 2048> mode_infos = MakeBlockModeInfos();
+    constexpr size_t ParallelMinBytes = 128 * 1024;
+    constexpr size_t ChunkBytes = 64 * 1024;
+
+    size_t total_bytes = 0;
+    for (const auto& s : spans) {
+        total_bytes += s.size() & ~size_t{15};
+    }
+    if (total_bytes < 16) {
+        return true;
+    }
+    if (total_bytes < ParallelMinBytes) {
+        for (const auto& s : spans) {
+            if (!IsOpaqueRange(s, mode_infos, nullptr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Quick probe before waking worker threads or faulting every page of a large image:
+    // check the first up to 16 blocks plus 7 evenly-spaced blocks across the mapped spans.
+    // Non-opaque textures (BC3) bail out in microseconds instead of scanning tens of MiB.
+    for (const auto& s : spans) {
+        const size_t aligned = s.size() & ~size_t{15};
+        if (aligned != 0) {
+            if (!IsOpaqueRange(s.first((std::min)(aligned, size_t{256})), mode_infos, nullptr)) {
+                return false;
+            }
+            break;
+        }
+    }
+    const size_t total_blocks = total_bytes / 16;
+    constexpr size_t NumProbes = 8;
+    for (size_t probe = 1; probe < NumProbes; ++probe) {
+        const size_t target_byte = ((probe * total_blocks) / NumProbes) * 16;
+        size_t acc = 0;
+        for (const auto& s : spans) {
+            const size_t aligned = s.size() & ~size_t{15};
+            if (target_byte < acc + aligned) {
+                const size_t off = target_byte - acc;
+                if (!IsOpaqueRange(s.subspan(off, 16), mode_infos, nullptr)) {
+                    return false;
+                }
+                break;
+            }
+            acc += aligned;
+        }
+    }
+
+    std::vector<std::span<const uint8_t>> chunks;
+    chunks.reserve(total_bytes / ChunkBytes + spans.size() + 1);
+    for (const auto& s : spans) {
+        const size_t aligned = s.size() & ~size_t{15};
+        for (size_t off = 0; off < aligned; off += ChunkBytes) {
+            chunks.push_back(s.subspan(off, (std::min)(ChunkBytes, aligned - off)));
+        }
+    }
+    if (chunks.size() <= 1) {
+        return chunks.empty() || IsOpaqueRange(chunks[0], mode_infos, nullptr);
+    }
+
+    std::atomic<size_t> next_chunk{0};
+    std::atomic<bool> found_alpha{false};
+    const auto scan = [&] {
+        for (;;) {
+            if (found_alpha.load(std::memory_order_relaxed)) {
+                return;
+            }
+            const size_t idx = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= chunks.size()) {
+                return;
+            }
+            if (!IsOpaqueRange(chunks[idx], mode_infos, &found_alpha)) {
+                found_alpha.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+    constexpr size_t MaxHelpers = 7;
+    std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+    size_t queued = 0;
+    auto& workers = GetThreadWorkers();
+    while (queued < MaxHelpers && queued + 1 < chunks.size() &&
+           workers.TryQueueWork([&] {
+               scan();
+               helpers.count_down();
+           })) {
+        ++queued;
+    }
+    helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+    scan();
+    helpers.wait();
+    return !found_alpha.load(std::memory_order_relaxed);
+}
+
+bool IsOpaque(std::span<const uint8_t> data) {
+    return IsOpaque(std::span<const std::span<const uint8_t>>{&data, 1});
 }
 
 } // namespace Tegra::Texture::ASTC

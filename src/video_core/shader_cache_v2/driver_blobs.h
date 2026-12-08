@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -176,8 +177,10 @@ private:
     const DriverBlobOptions options;
 
     mutable std::mutex mutex;
+    std::condition_variable reads_done;
     std::unordered_map<EntryKey, Entry, EntryKeyHash> index;
     Common::FS::IOFile reader;
+    u32 active_reads{};
     u64 file_bytes{}; ///< The file's size with the blobs queued for it
     u64 dead_bytes{}; ///< Of those, the bytes compaction would remove
     DriverBlobDiscard discarded{};

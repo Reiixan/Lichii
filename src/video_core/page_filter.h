@@ -29,16 +29,27 @@ public:
         if (last >= NumWords * 64) {
             return;
         }
+        bool added = false;
         for (u64 page = first; page <= last;) {
             const u64 bit = page % 64;
             const u64 count = (std::min<u64>)(64 - bit, last - page + 1);
             const u64 mask = (count == 64 ? ~u64{0} : (u64{1} << count) - 1) << bit;
             auto& word = words[page / 64];
             if ((word.load(std::memory_order_relaxed) & mask) != mask) {
-                word.fetch_or(mask, std::memory_order_relaxed);
+                if ((word.fetch_or(mask, std::memory_order_release) & mask) != mask) {
+                    added = true;
+                }
             }
             page += count;
         }
+        if (added) {
+            generation.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    /// Monotonically incremented whenever Mark sets at least one previously clear page bit.
+    [[nodiscard]] u64 Generation() const {
+        return generation.load(std::memory_order_acquire);
     }
 
     /// Whether the cache may hold objects on [address, address + size).
@@ -50,6 +61,9 @@ public:
         const u64 last = (address + size - 1) >> PageBits;
         if (last >= NumWords * 64) {
             return true;
+        }
+        if (generation.load(std::memory_order_relaxed) == 0) {
+            return false;
         }
         for (u64 page = first; page <= last;) {
             const u64 bit = page % 64;
@@ -67,6 +81,7 @@ private:
     static constexpr u64 PageBits = 12;
     static constexpr u64 NumWords = (u64{1} << (36 - PageBits)) / 64; // 2 MiB of bits
     std::unique_ptr<std::atomic<u64>[]> words;
+    std::atomic<u64> generation{};
 };
 
 } // namespace VideoCommon

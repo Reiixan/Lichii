@@ -263,6 +263,9 @@ struct ImageDescriptor {
     /// Index in Info::handle_programs when the handle is computed at draw time (read from a
     /// storage buffer), ~0 when it is the constant buffer word.
     u32 handle_program{~0U};
+    /// Format a typeless read declares, and its storage view takes, on hosts without formatless
+    /// storage image reads (see TypelessReadFormat)
+    std::optional<TexturePixelFormat> read_format{};
 
     auto operator<=>(const ImageDescriptor&) const = default;
 };
@@ -429,6 +432,27 @@ u32 NumDescriptors(const Descriptors& descriptors) {
     return num;
 }
 
+/// Vulkan graphics programs (Profile::separate_texture_arrays) keep sampled texture arrays of
+/// this size in descriptor set 1, numbered from 0 in program order across the stages, apart from
+/// every other binding in set 0. A large array is usually a title's whole texture table, the same
+/// for many draws (Kirby Air Riders binds four 1,024-element tables to most draws): its set is
+/// written once and bound again instead of being written into every draw's set.
+inline constexpr u32 SEPARATE_TEXTURE_ARRAY_MIN = 64;
+inline constexpr u32 SEPARATE_TEXTURE_ARRAY_MAX = 4096;
+
+[[nodiscard]] inline bool IsSeparateTextureArray(const TextureDescriptor& desc) noexcept {
+    return desc.count >= SEPARATE_TEXTURE_ARRAY_MIN && desc.count <= SEPARATE_TEXTURE_ARRAY_MAX;
+}
+
+/// Texture elements a program keeps in set 1 (zero when it keeps none there).
+[[nodiscard]] inline u32 NumSeparateTextureElements(const Info& info) noexcept {
+    u32 num{};
+    for (const auto& desc : info.texture_descriptors) {
+        num += IsSeparateTextureArray(desc) ? desc.count : 0;
+    }
+    return num;
+}
+
 
 /// Operations of a handle program, a stack machine over 32-bit words. Operands follow the
 /// operation code in the program; values are popped right operand first.
@@ -453,8 +477,9 @@ enum class HandleOp : u32 {
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
                                          ReadStorage&& read_storage, u32 element = 0) {
-    std::array<u32, 64> stack{};
-    std::array<u32, 256> slots{};
+    std::array<u32, 64> stack;
+    std::array<u32, 256> slots;
+    std::array<u64, 4> written_slots{};
     size_t size = 0;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) {
@@ -489,12 +514,17 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         }
         if (op == HandleOp::Tee) {
             const u32 slot = operand();
-            if (slot < slots.size() && size > 0) slots[slot] = stack[size - 1];
+            if (slot < slots.size() && size > 0) {
+                slots[slot] = stack[size - 1];
+                written_slots[slot >> 6] |= u64{1} << (slot & 63U);
+            }
             continue;
         }
         if (op == HandleOp::Load) {
             const u32 slot = operand();
-            push(slot < slots.size() ? slots[slot] : 0U);
+            const bool has =
+                slot < slots.size() && (written_slots[slot >> 6] & (u64{1} << (slot & 63U))) != 0;
+            push(has ? slots[slot] : 0U);
             continue;
         }
         if (op == HandleOp::Index) {

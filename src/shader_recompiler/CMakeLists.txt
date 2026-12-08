@@ -201,6 +201,7 @@ add_library(shader_recompiler STATIC
     runtime_info.h
     shader_info.h
     storage_write_extent.h
+    typeless_read_format.h
     varying_state.h)
 
 if (ENABLE_OPENGL)

@@ -12,9 +12,17 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
+import sys
+import unittest
 
 from test_frame_gen_shaders import VulkanTest
-from vulkan import *
+
+try:
+    from vulkan import *
+except ModuleNotFoundError as exc:
+    if sys.platform == "win32" and (exc.name or "").split(".", 1)[0] == "vulkan":
+        raise unittest.SkipTest(f"missing optional Windows dependency: {exc.name}") from exc
+    raise
 
 
 def build_probe(build, out):

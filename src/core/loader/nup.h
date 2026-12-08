@@ -58,7 +58,7 @@ public:
     ResultStatus ReadNSOModules(Modules& modules) override;
     ResultStatus ReadMainBuildId(Core::System& system, std::array<u8, 0x20>& build_id) override;
 
-    std::optional<std::string> ReadContainerUpdateVersion() const;
+    std::optional<std::string> ReadContainerUpdateVersion() const override;
 
 private:
     std::unique_ptr<FileSys::NupContainer> nup;

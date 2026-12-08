@@ -102,6 +102,10 @@ void RefreshXfbState(VideoCommon::TransformFeedbackState& state, const Maxwell& 
 }
 } // Anonymous namespace
 
+bool FixedPipelineState::Attachment0DualSourceBlend(const Maxwell& regs) noexcept {
+    return ComputeAttachment0DualSourceBlend(regs);
+}
+
 u64 FixedPipelineState::DynamicAttributeTypes(const Maxwell& regs) noexcept {
     static constexpr std::array LUT{
         0u, // Invalid

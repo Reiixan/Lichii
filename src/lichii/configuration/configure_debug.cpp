@@ -11,7 +11,6 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "core/crypto/key_manager.h"
 #include "qt_common/config/uisettings.h"
 #include "ui_configure_debug.h"
 #include "lichii/configuration/configure_debug.h"
@@ -29,7 +28,10 @@ ConfigureDebug::ConfigureDebug(const Core::System& system_, QWidget* parent)
     });
 
     connect(ui->toggle_gdbstub, &QCheckBox::toggled,
-            [&]() { ui->gdbport_spinbox->setEnabled(ui->toggle_gdbstub->isChecked()); });
+            [&]() {
+                ui->gdbport_spinbox->setEnabled(!system.IsPoweredOn() &&
+                                                ui->toggle_gdbstub->isChecked());
+            });
 }
 
 ConfigureDebug::~ConfigureDebug() = default;
@@ -37,7 +39,8 @@ ConfigureDebug::~ConfigureDebug() = default;
 void ConfigureDebug::SetConfiguration() {
     const bool runtime_lock = !system.IsPoweredOn();
     ui->toggle_gdbstub->setChecked(Settings::values.use_gdbstub.GetValue());
-    ui->gdbport_spinbox->setEnabled(Settings::values.use_gdbstub.GetValue());
+    ui->toggle_gdbstub->setEnabled(runtime_lock);
+    ui->gdbport_spinbox->setEnabled(runtime_lock && Settings::values.use_gdbstub.GetValue());
     ui->gdbport_spinbox->setValue(Settings::values.gdbstub_port.GetValue());
     ui->log_filter_edit->setText(QString::fromStdString(Settings::values.log_filter.GetValue()));
     ui->flush_line->setChecked(Settings::values.log_flush_line.GetValue());
@@ -144,11 +147,14 @@ void ConfigureDebug::ApplyConfiguration() {
     Settings::values.gpu_log_level =
         static_cast<Settings::GpuLogLevel>(ui->gpu_log_level->currentIndex());
     Settings::values.gpu_log_shader_dumps = ui->gpu_log_shader_dumps->isChecked();
+    ApplyRuntimeState();
+}
+
+void ConfigureDebug::ApplyRuntimeState() {
     Debugger::ToggleConsole();
     Common::Log::Filter filter;
     filter.ParseFilterString(Settings::values.log_filter.GetValue());
     Common::Log::SetGlobalFilter(filter);
-    Core::Crypto::KeyManager::Instance().ReloadKeys();
 }
 
 void ConfigureDebug::changeEvent(QEvent* event) {

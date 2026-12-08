@@ -25,6 +25,7 @@ class System;
 
 namespace FileSys {
 class NACP;
+class NSP;
 } // namespace FileSys
 
 namespace Kernel {
@@ -75,6 +76,14 @@ bool IsContainerType(FileType type);
  */
 bool IsBootableGameContainer(FileSys::VirtualFile file, FileType type = FileType::Unknown,
                              u64 program_id = 0, std::size_t program_index = 0);
+
+/**
+ * Opens an NSP, NSZ, XCI or XCZ as the NSP that holds its titles: the secure partition of a card
+ * image, else the PFS0 itself (a PFS0-shaped XCZ included).
+ * @return The NSP, or nullptr if the file is another type or doesn't open.
+ */
+std::shared_ptr<FileSys::NSP> OpenContainerAsNsp(FileSys::VirtualFile file, FileType type,
+                                                 u64 program_id = 0, std::size_t program_index = 0);
 
 /**
  * Guess the type of a bootable file from its name
@@ -286,6 +295,8 @@ public:
         return ResultStatus::ErrorNotImplemented;
     }
 
+    virtual std::optional<u64> ReadSwitch2ProgramId(u64 program_id) const;
+
     /**
      * Get the RomFS of the application
      * Since the RomFS can be huge, we return a file reference instead of copying to a buffer
@@ -318,6 +329,11 @@ public:
      */
     virtual bool IsRomFSUpdatable() const {
         return true;
+    }
+
+    /// Whether the program boots its title's enabled installed update's ExeFS.
+    virtual bool BootsInstalledUpdate() const {
+        return false;
     }
 
     /**
@@ -353,6 +369,16 @@ public:
      */
     virtual ResultStatus ReadDisplayVersion(std::string& version);
 
+    enum class BootVersionFormat { DisplayOrRevision, DisplayOnly };
+    [[nodiscard]] std::string ReadBootVersion(
+        Core::System& system, BootVersionFormat format = BootVersionFormat::DisplayOrRevision);
+    virtual ResultStatus ReadBootSourceProgramId(u64& program_id) {
+        return ReadProgramId(program_id);
+    }
+    [[nodiscard]] virtual std::optional<std::string> ReadContainerUpdateVersion() const {
+        return std::nullopt;
+    }
+
     /**
      * Get the RomFS of the manual of the application
      *
@@ -379,6 +405,12 @@ public:
     }
 
 protected:
+    virtual ResultStatus ReadBootFileVersion(std::string& version, BootVersionFormat) {
+        return ReadDisplayVersion(version);
+    }
+    virtual ResultStatus ReadBaseDisplayVersion(std::string& version) {
+        return ReadDisplayVersion(version);
+    }
     FileSys::VirtualFile file;
     bool is_loaded = false;
 };

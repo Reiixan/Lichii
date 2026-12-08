@@ -108,7 +108,7 @@ static std::string GetCNMTName(TitleType type, u64 title_id) {
     return fmt::format("{}_{:016x}.cnmt", TITLE_TYPE_NAMES[index], title_id);
 }
 
-static std::shared_ptr<NSP> OpenContainerAsNsp(const VirtualFile& file, Loader::FileType type) {
+static std::shared_ptr<NSP> OpenExternalContainer(const VirtualFile& file, Loader::FileType type) {
     if (!file) {
         return nullptr;
     }
@@ -245,12 +245,20 @@ bool ForEachContainerEntry(const std::shared_ptr<NSP>& nsp, bool only_content,
             std::string version_string;
 
             if (title_type == TitleType::Update) {
-                if (const auto version_it = versions.find(title_id); version_it != versions.end()) {
+                const auto shared_id = GetUpdateTitleID(GetBaseTitleID(title_id));
+                auto version_it = versions.find(title_id);
+                if (version_it == versions.end()) {
+                    version_it = versions.find(shared_id);
+                }
+                if (version_it != versions.end()) {
                     version = version_it->second;
                 }
 
-                if (const auto version_str_it = version_strings.find(title_id);
-                    version_str_it != version_strings.end()) {
+                auto version_str_it = version_strings.find(title_id);
+                if (version_str_it == version_strings.end()) {
+                    version_str_it = version_strings.find(shared_id);
+                }
+                if (version_str_it != version_strings.end()) {
                     version_string = version_str_it->second;
                 }
             }
@@ -827,28 +835,65 @@ InstallResult RegisteredCache::InstallEntry(const XCI& xci, bool overwrite_if_ex
 
 InstallResult RegisteredCache::InstallEntry(const NSP& nsp, bool overwrite_if_exists,
                                             const VfsCopyFunction& copy) {
-    const auto ncas = nsp.GetNCAsCollapsed();
-    const auto meta_iter = std::find_if(ncas.begin(), ncas.end(), [](const auto& nca) {
-        return nca->GetType() == NCAContentType::Meta;
-    });
+    // A container can carry several titles, as a card image holds its game with an update and
+    // DLC: each has its own metadata NCA. The base game is not installed; the others are.
+    bool has_meta = false;
+    bool base_skipped = false;
+    bool installed = false;
+    bool overwritten = false;
+    for (const auto& nca : nsp.GetNCAsCollapsed()) {
+        if (nca->GetType() != NCAContentType::Meta) {
+            continue;
+        }
+        has_meta = true;
+        const auto result = InstallMeta(nsp, *nca, overwrite_if_exists, copy);
+        switch (result) {
+        case InstallResult::Success:
+            installed = true;
+            break;
+        case InstallResult::OverwriteExisting:
+            installed = true;
+            overwritten = true;
+            break;
+        case InstallResult::ErrorBaseInstall:
+            base_skipped = true;
+            break;
+        default:
+            if (installed) {
+                LOG_ERROR(Loader,
+                          "A title of the container failed to install ({}) after others "
+                          "installed",
+                          static_cast<int>(result));
+                return InstallResult::ErrorPartial;
+            }
+            return result;
+        }
+    }
 
-    if (meta_iter == ncas.end()) {
+    if (!has_meta) {
         LOG_ERROR(Loader, "The file you are attempting to install does not have a metadata NCA and "
                           "is therefore malformed. Check your encryption keys.");
         return InstallResult::ErrorMetaFailed;
     }
+    if (!installed) {
+        return base_skipped ? InstallResult::ErrorBaseInstall : InstallResult::ErrorMetaFailed;
+    }
+    return overwritten ? InstallResult::OverwriteExisting : InstallResult::Success;
+}
 
-    const auto meta_id_raw = (*meta_iter)->GetName().substr(0, 32);
+InstallResult RegisteredCache::InstallMeta(const NSP& nsp, const NCA& meta_nca,
+                                           bool overwrite_if_exists, const VfsCopyFunction& copy) {
+    const auto meta_id_raw = meta_nca.GetName().substr(0, 32);
     const auto meta_id_data = Common::HexStringToArray<16>(meta_id_raw);
 
-    if ((*meta_iter)->GetSubdirectories().empty()) {
+    if (meta_nca.GetSubdirectories().empty()) {
         LOG_ERROR(Loader,
                   "The file you are attempting to install does not contain a section0 within the "
                   "metadata NCA and is therefore malformed. Verify that the file is valid.");
         return InstallResult::ErrorMetaFailed;
     }
 
-    const auto section0 = (*meta_iter)->GetSubdirectories()[0];
+    const auto section0 = meta_nca.GetSubdirectories()[0];
 
     if (section0->GetFiles().empty()) {
         LOG_ERROR(Loader,
@@ -870,7 +915,7 @@ InstallResult RegisteredCache::InstallEntry(const NSP& nsp, bool overwrite_if_ex
     const auto result = RemoveExistingEntry(title_id);
 
     // Install Metadata File
-    const auto meta_result = RawInstallNCA(**meta_iter, copy, overwrite_if_exists, meta_id_data);
+    const auto meta_result = RawInstallNCA(meta_nca, copy, overwrite_if_exists, meta_id_data);
     if (meta_result != InstallResult::Success) {
         return meta_result;
     }
@@ -1281,7 +1326,8 @@ void ManualContentProvider::AddEntryWithVersion(TitleType title_type, ContentRec
 }
 
 bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_content,
-                                                    std::optional<u64> base_program_id) {
+                                                    std::optional<u64> base_program_id,
+                                                    const ScanObserver* observer) {
     if (NupContainer::IsNupFile(file)) {
         // A NUP holds loose trees: its add-ons are served as decrypted add-on NCAs, newest
         // version per title (as in Eglantine-Community/Eglantine#724). Its updates are left to
@@ -1314,27 +1360,44 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
                 LOG_WARNING(Loader, "NUP add-on {:016X} has no RomFS", title_id);
                 continue;
             }
-            AddEntry(TitleType::AOC, ContentRecordType::Data, title_id,
-                     BuildAddOnContentNca(title_id, romfs));
+            auto content = BuildAddOnContentNca(title_id, romfs);
+            AddEntry(TitleType::AOC, ContentRecordType::Data, title_id, content);
+            if (observer && observer->entry) {
+                observer->entry(TitleType::AOC, ContentRecordType::Data, title_id, 0, {},
+                                content);
+            }
             added = true;
         }
         return added;
     }
 
-    const auto nsp = OpenContainerAsNsp(file, Loader::FileType::Unknown);
+    const auto nsp = OpenExternalContainer(file, Loader::FileType::Unknown);
     if (!nsp) {
         return false;
     }
 
+    if (observer && observer->ticket && !nsp->IsExtractedType()) {
+        for (const auto& entry : nsp->GetFiles()) {
+            if (entry && entry->GetExtension() == "tik") {
+                observer->ticket(entry);
+            }
+        }
+    }
+
     return ForEachContainerEntry(
         nsp, only_content, base_program_id,
-        [this](TitleType title_type, ContentRecordType content_type, u64 title_id,
-               const VirtualFile& entry_file, u32 version, const std::string& version_string) {
+        [this, observer](TitleType title_type, ContentRecordType content_type, u64 title_id,
+                         const VirtualFile& entry_file, u32 version,
+                         const std::string& version_string) {
             if (title_type == TitleType::Update) {
                 AddEntryWithVersion(title_type, content_type, title_id, version, version_string,
                                     entry_file);
             } else {
                 AddEntry(title_type, content_type, title_id, entry_file);
+            }
+            if (observer && observer->entry) {
+                observer->entry(title_type, content_type, title_id, version, version_string,
+                                entry_file);
             }
         });
 }
@@ -1346,6 +1409,12 @@ void ManualContentProvider::ClearAllEntries() {
 
 void ManualContentProvider::ReplaceApplicationPaths(GameListApplicationPaths paths) {
     application_paths = std::move(paths);
+}
+
+void ManualContentProvider::AddApplicationPaths(const GameListApplicationPaths& paths) {
+    for (const auto& [program_id, path] : paths) {
+        application_paths.try_emplace(program_id, path);
+    }
 }
 
 std::optional<std::string> ManualContentProvider::GetApplicationPath(u64 program_id) const {
@@ -1505,7 +1574,7 @@ void ExternalContentProvider::ScanDirectory(const VirtualDir& dir) {
 }
 
 void ExternalContentProvider::ProcessNSP(const VirtualFile& file) {
-    const auto nsp = OpenContainerAsNsp(file, Loader::FileType::NSP);
+    const auto nsp = OpenExternalContainer(file, Loader::FileType::NSP);
     if (!nsp) {
         return;
     }
@@ -1515,7 +1584,7 @@ void ExternalContentProvider::ProcessNSP(const VirtualFile& file) {
 }
 
 void ExternalContentProvider::ProcessXCI(const VirtualFile& file) {
-    const auto nsp = OpenContainerAsNsp(file, Loader::FileType::XCI);
+    const auto nsp = OpenExternalContainer(file, Loader::FileType::XCI);
     if (!nsp) {
         return;
     }

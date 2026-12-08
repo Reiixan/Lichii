@@ -6,9 +6,17 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <thread>
+#include <vector>
 
 #include <boost/icl/interval_set.hpp>
 #include "common/assert.h"
@@ -20,6 +28,7 @@
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/devirtualize.h"
+#include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
 #include "dynarmic/common/atomic.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
@@ -33,7 +42,7 @@ using namespace Backend::X64;
 
 static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*LookupBlock)(void* lookup_block_arg), void* arg, const A64::UserConfig& conf) {
     return RunCodeCallbacks{
-        ArgCallback(LookupBlock, reinterpret_cast<u64>(arg)),
+        ArgCallback(LookupBlock, reinterpret_cast<u64>(arg)).ArgFromJitState(offsetof(A64JitState, jit_impl), reinterpret_cast<u64>(arg)),
         ArgCallback(Devirtualize<&A64::UserCallbacks::AddTicks>(cb)),
         ArgCallback(Devirtualize<&A64::UserCallbacks::GetTicksRemaining>(cb)),
         conf.enable_cycle_counting,
@@ -77,66 +86,377 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
     };
 }
 
-struct Jit::Impl final {
-public:
-    Impl(Jit* jit, UserConfig conf)
-        : conf(conf)
-        , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state, RsbPtrMask(conf)}, conf.code_cache_size, GenRCP(conf))
-        , emitter(block_of_code, conf, jit)
-        , polyfill_options(GenPolyfillOptions(block_of_code))
-    {
-        ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
+/// The code, block map and links of one or more Jits (UserConfig::shared_code_cache). Code runs
+/// while other Jits compile: lookups take `mutex` shared, emitting and invalidating take it
+/// exclusively, and links change with one atomic store. A dropped block's code stays until a full
+/// clear, which waits until no Jit runs code. Each Jit keeps its fast dispatch table and RSB and
+/// empties them when `epoch` moves, and marks in its own `running` flag whether it runs code, so
+/// entering and leaving touch no cache line other Jits write.
+struct SharedCodeCache final {
+    /// Builds the cache for the first Jit; later Jits must emulate the same process.
+    void Attach(A64JitState& jit_state, const std::atomic<bool>& running, const UserConfig& jit_conf, CodePtr (*lookup_block)(void*), void* lookup_block_arg) {
+        std::unique_lock lock{mutex};
+        if (!block_of_code) {
+            conf.emplace(jit_conf);
+            conf->shared_code_cache.reset();  // the cache must not own itself
+            block_of_code.emplace(GenRunCodeCallbacks(conf->callbacks, lookup_block, lookup_block_arg, *conf), JitStateInfo{jit_state, RsbPtrMask(*conf)}, conf->code_cache_size, GenRCP(*conf));
+            emitter.emplace(*block_of_code, *conf, nullptr);
+            polyfill_options = GenPolyfillOptions(*block_of_code);
+            if (jit_conf.fastmem_pointer) {
+                emitter->exception_handler.SetFastmemCallback([this](u64 rip, u64 jit_state_ptr) {
+                    // Faults come from JIT code, which never runs while its thread holds `mutex`.
+                    std::unique_lock fault_lock{mutex};
+                    const auto result = emitter->FastmemCallback(rip, jit_state_ptr);
+                    if (emitter->last_fastmem_invalidated) {
+                        DroppedFastmemBlockLocked(*emitter->last_fastmem_invalidated, jit_state_ptr);
+                    }
+                    return result;
+                });
+            }
+            shared_lookup = std::make_unique<SharedLookupSlot[]>(SharedLookupSize);
+        } else {
+            ASSERT(jit_conf.page_table == conf->page_table && jit_conf.fastmem_pointer == conf->fastmem_pointer);
+            ASSERT(!jit_conf.enable_cycle_counting && jit_conf.compact_block_exits && HostCallReturn(jit_conf));
+            ASSERT(jit_conf.inline_cntpct_mode == conf->inline_cntpct_mode &&
+                   jit_conf.inline_cntpct_factor == conf->inline_cntpct_factor &&
+                   bool(jit_conf.inline_cntpct_last) == bool(conf->inline_cntpct_last) &&
+                   jit_conf.inline_cntpct_spin_ticks == conf->inline_cntpct_spin_ticks);
+        }
+        jit_states.push_back(&jit_state);
+        running_flags.push_back(&running);
     }
 
-    ~Impl() = default;
+    void Detach(A64JitState& jit_state, const std::atomic<bool>& running) {
+        std::unique_lock lock{mutex};
+        std::erase(jit_states, &jit_state);
+        std::erase(running_flags, &running);
+    }
+
+    /// Marks a Jit as running code; waits out a requested full clear first. The flag is stored
+    /// before pending_clear is read and TryClear reads the flags after pending_clear is set (all
+    /// sequentially consistent), so either the Jit sees the clear or the clear sees the Jit.
+    void Enter(std::atomic<bool>& running, UserConfig::Counters* counters) {
+        while (true) {
+            running.store(true);
+            if (!pending_clear.load()) {
+                return;
+            }
+            running.store(false);
+            TryClear(counters);
+            if (pending_clear.load()) {
+                std::this_thread::yield();
+            }
+        }
+    }
+
+    void Leave(std::atomic<bool>& running, UserConfig::Counters* counters) {
+        running.store(false);
+        if (pending_clear.load()) {
+            TryClear(counters);
+        }
+    }
+
+    void RequestClearLocked(bool is_full_clear = false) {
+        if (is_full_clear) {
+            pending_full_clear.store(true);
+        }
+        pending_clear.store(true);
+        HaltAllLocked();
+    }
+
+    /// Lock-free shared read cache in front of block_descriptors: lets cores resolve blocks
+    /// already compiled by another core without taking `mutex` (avoiding SRWLOCK contention
+    /// against Emit's unique_lock during cold-load storms).
+    struct SharedLookupSlot {
+        std::atomic<u64> seq{0};  // even = stable, odd = writer in progress
+        std::atomic<u64> location{UINT64_MAX};
+        std::atomic<u64> entrypoint{0};
+    };
+    static constexpr size_t SharedLookupBits = 16;
+    static constexpr size_t SharedLookupSize = size_t{1} << SharedLookupBits;
+    static constexpr size_t SharedLookupMask = SharedLookupSize - 1;
+    static constexpr size_t DroppedRingSize = 64;
+
+    static size_t SharedLookupIndex(u64 location) noexcept {
+        return static_cast<size_t>((location * 0x9E3779B97F4A7C15ULL) >> (64 - SharedLookupBits)) & SharedLookupMask;
+    }
+
+    CodePtr TryLookupLockFree(u64 location) const noexcept {
+        if (has_pending_ranges.load(std::memory_order_acquire) || pending_clear.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        const SharedLookupSlot& slot = shared_lookup[SharedLookupIndex(location)];
+        const u64 s1 = slot.seq.load(std::memory_order_acquire);
+        if ((s1 & 1) != 0) {
+            return nullptr;
+        }
+        const u64 slot_loc = slot.location.load(std::memory_order_relaxed);
+        const u64 slot_ptr = slot.entrypoint.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const u64 s2 = slot.seq.load(std::memory_order_relaxed);
+        if (s1 != s2 || slot_loc != location || slot_ptr == 0) {
+            return nullptr;
+        }
+        return reinterpret_cast<CodePtr>(static_cast<uintptr_t>(slot_ptr));
+    }
+
+    void PublishLookupLocked(u64 location, CodePtr entrypoint) noexcept {
+        SharedLookupSlot& slot = shared_lookup[SharedLookupIndex(location)];
+        const u64 s = slot.seq.load(std::memory_order_relaxed);
+        slot.seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.location.store(location, std::memory_order_relaxed);
+        slot.entrypoint.store(static_cast<u64>(reinterpret_cast<uintptr_t>(entrypoint)), std::memory_order_relaxed);
+        slot.seq.store(s + 2, std::memory_order_release);
+    }
+
+    void EvictLookupLocked(u64 location) noexcept {
+        SharedLookupSlot& slot = shared_lookup[SharedLookupIndex(location)];
+        if (slot.location.load(std::memory_order_relaxed) != location ||
+            slot.entrypoint.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
+        const u64 s = slot.seq.load(std::memory_order_relaxed);
+        slot.seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.entrypoint.store(0, std::memory_order_relaxed);
+        slot.location.store(UINT64_MAX, std::memory_order_relaxed);
+        slot.seq.store(s + 2, std::memory_order_release);
+    }
+
+    void ClearLookupLocked() noexcept {
+        for (size_t i = 0; i < SharedLookupSize; ++i) {
+            SharedLookupSlot& slot = shared_lookup[i];
+            if (slot.entrypoint.load(std::memory_order_relaxed) != 0) {
+                const u64 s = slot.seq.load(std::memory_order_relaxed);
+                slot.seq.store(s + 1, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_release);
+                slot.entrypoint.store(0, std::memory_order_relaxed);
+                slot.location.store(UINT64_MAX, std::memory_order_relaxed);
+                slot.seq.store(s + 2, std::memory_order_release);
+            }
+        }
+    }
+
+    /// A fastmem fault recompiled one block without changing guest instructions: the old block
+    /// remains valid until a full clear, so surgically evict only that single location from the
+    /// shared directory and per-Jit fast dispatch tables instead of halting all cores or wiping
+    /// every 32k-entry fast dispatch table.
+    void DroppedFastmemBlockLocked(IR::LocationDescriptor loc, u64 jit_state_ptr) {
+        const u64 value = loc.Value();
+        EvictLookupLocked(value);
+        if (jit_state_ptr != 0) {
+            auto* const state = reinterpret_cast<A64JitState*>(static_cast<uintptr_t>(jit_state_ptr));
+            if (emitter->fast_dispatch_table_lookup && state->fast_dispatch_table != 0) {
+                auto* const table = reinterpret_cast<A64EmitX64::FastDispatchEntry*>(static_cast<uintptr_t>(state->fast_dispatch_table));
+                auto* const set = emitter->fast_dispatch_table_lookup(value, table);
+                const size_t ways = emitter->fast_dispatch_set_size;
+                for (size_t way = 0; way < ways; ++way) {
+                    if (set[way].location_descriptor == value) {
+                        set[way] = {};
+                    }
+                }
+            }
+            if (!HostCallReturn(*conf)) {
+                for (u64& desc : state->rsb_location_descriptors) {
+                    if (desc == value) {
+                        desc = 0xFFFF'FFFF'FFFF'FFFFull;
+                    }
+                }
+            }
+        }
+        const u64 seq = dropped_seq.load(std::memory_order_relaxed);
+        dropped_locations[seq & (DroppedRingSize - 1)] = value;
+        dropped_seq.store(seq + 1, std::memory_order_release);
+    }
+
+    /// Blocks are gone: Jits must drop their RSB and fast dispatch entries. `entering` is not
+    /// halted: it is about to run and drops its entries before it does.
+    void DroppedBlocksLocked(const A64JitState* entering = nullptr) {
+        epoch.fetch_add(1, std::memory_order_release);
+        HaltAllLocked(entering);
+    }
+
+    /// Drops the blocks of invalidated guest code. Runs when the asking Jit is out of JIT code:
+    /// with one Jit nothing runs the code; with more, links change atomically and the dropped
+    /// code stays until a full clear, so a Jit still in it finishes as before the invalidation.
+    void ApplyRangesLocked(const A64JitState* entering = nullptr, UserConfig::Counters* counters = nullptr) {
+        if (pending_ranges.empty()) {
+            has_pending_ranges.store(false, std::memory_order_release);
+            return;
+        }
+        const auto dropped = emitter->InvalidateCacheRanges(pending_ranges, counters);
+        pending_ranges.clear();
+        for (const auto& loc : dropped) {
+            EvictLookupLocked(loc.Value());
+        }
+        has_pending_ranges.store(false, std::memory_order_release);
+        if (!dropped.empty()) {
+            DroppedBlocksLocked(entering);
+        }
+    }
+
+    void HaltAllLocked(const A64JitState* except = nullptr) {
+        for (A64JitState* const jit_state : jit_states) {
+            if (jit_state == except) {
+                continue;
+            }
+            Atomic::Or(&jit_state->halt_reason, static_cast<u32>(HaltReason::CacheInvalidation));
+        }
+    }
+
+    std::shared_mutex mutex;
+    std::optional<UserConfig> conf;
+    std::optional<BlockOfCode> block_of_code;
+    std::optional<A64EmitX64> emitter;
+    Optimization::PolyfillOptions polyfill_options;
+    std::vector<A64JitState*> jit_states;
+    std::vector<const std::atomic<bool>*> running_flags;
+    std::unique_ptr<SharedLookupSlot[]> shared_lookup;
+    std::array<u64, DroppedRingSize> dropped_locations{};
+    std::atomic<u64> dropped_seq{0};
+    std::atomic<u64> epoch{0};
+    /// Bumped by every range invalidation: a block translated across one is translated again.
+    std::atomic<u64> invalidations{0};
+    std::atomic<bool> has_pending_ranges{false};
+    std::atomic<bool> pending_clear{false};
+    std::atomic<bool> pending_full_clear{false};
+    boost::icl::interval_set<u64> pending_ranges;
+
+private:
+    void TryClear(UserConfig::Counters* counters) {
+        std::unique_lock lock{mutex};
+        if (pending_clear.load() && std::none_of(running_flags.begin(), running_flags.end(), [](const std::atomic<bool>* running) { return running->load(); })) {
+            ClearLocked(counters);
+        }
+    }
+
+public:
+    void ClearLocked(UserConfig::Counters* counters) {
+        const bool was_full = pending_full_clear.exchange(false);
+        if (counters) {
+            ++counters->cache_clears;
+            if (was_full) {
+                ++counters->full_clears;
+            }
+            counters->code_bytes = 0;
+        }
+        block_of_code->ClearCache();
+        emitter->ClearCache();
+        ClearLookupLocked();
+        pending_ranges.clear();
+        has_pending_ranges.store(false, std::memory_order_release);
+        epoch.fetch_add(1, std::memory_order_release);
+        pending_clear.store(false);
+    }
+};
+
+std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
+#ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+    // Writing any block makes the whole code buffer non-executable.
+    return nullptr;
+#else
+    return std::make_shared<SharedCodeCache>();
+#endif
+}
+
+struct Jit::Impl final {
+public:
+    Impl(Jit*, UserConfig conf)
+        : conf(conf)
+        , cache(conf.shared_code_cache ? conf.shared_code_cache : std::make_shared<SharedCodeCache>())
+    {
+        ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
+        cache->Attach(jit_state, running, conf, &GetCurrentBlockThunk, this);
+        fast_dispatch_table_entries = cache->emitter->fast_dispatch_table_size;
+        if (fast_dispatch_table_entries > 0) {
+            const size_t set_count =
+                (fast_dispatch_table_entries + A64EmitX64::fast_dispatch_ways - 1) /
+                A64EmitX64::fast_dispatch_ways;
+            fast_dispatch_table = std::make_unique<A64EmitX64::FastDispatchSet[]>(set_count);
+            ClearFastDispatchTable();
+        }
+        epoch = cache->epoch.load(std::memory_order_acquire);
+        applied_dropped_seq = cache->dropped_seq.load(std::memory_order_acquire);
+        InitJitStatePointers();
+    }
+
+    ~Impl() {
+        cache->Detach(jit_state, running);
+    }
 
     HaltReason Run() {
         ASSERT(!is_executing);
-        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        Enter();
         is_executing = true;
         // TODO: Check code alignment
         const CodePtr current_code_ptr = [this] {
-            // RSB optimization
-            const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & u32(RsbPtrMask(conf));
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
-                jit_state.rsb_ptr = new_rsb_ptr;
-                return CodePtr(jit_state.rsb_codeptrs[new_rsb_ptr]);
+            const u64 location = jit_state.GetUniqueHash();
+            // RSB optimization (unused when host_call_return keeps return addresses on the host stack)
+            if (!HostCallReturn(conf)) {
+                const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & u32(RsbPtrMask(conf));
+                if (location == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
+                    jit_state.rsb_ptr = new_rsb_ptr;
+                    return CodePtr(jit_state.rsb_codeptrs[new_rsb_ptr]);
+                }
             }
-            return CodePtr((uintptr_t(GetCurrentBlock()) + 15) & ~uintptr_t(15));
+            // Entries after an SVC: this Jit's fast dispatch table, filled here as the dispatcher
+            // fills it, so most need no lookup (and no lock) in the code cache.
+            const auto lookup = cache->emitter->fast_dispatch_table_lookup;
+            if (!lookup) {
+                return CodePtr((uintptr_t(GetCurrentBlock()) + 15) & ~uintptr_t(15));
+            }
+            A64EmitX64::FastDispatchEntry* const set = lookup(location, FastDispatchTableData());
+            const size_t ways = cache->emitter->fast_dispatch_set_size;
+            for (size_t way = 0; way < ways; ++way) {
+                if (set[way].location_descriptor == location) {
+                    return CodePtr(set[way].code_ptr);
+                }
+            }
+            const CodePtr code_ptr = GetCurrentBlock();
+            const CodePtr aligned_ptr = CodePtr((uintptr_t(code_ptr) + 15) & ~uintptr_t(15));
+            std::copy_backward(set, set + ways - 1, set + ways);
+            set[0] = {location, aligned_ptr};
+            return aligned_ptr;
         }();
-        const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
-        PerformRequestedCacheInvalidation(hr);
+        const HaltReason hr = cache->block_of_code->RunCode(&jit_state, current_code_ptr);
         is_executing = false;
+        cache->Leave(running, conf.counters);
         return hr;
     }
 
     HaltReason Step() {
         ASSERT(!is_executing);
-        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        Enter();
         is_executing = true;
-        const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
-        PerformRequestedCacheInvalidation(hr);
+        const HaltReason hr = cache->block_of_code->StepCode(&jit_state, GetCurrentSingleStep());
         is_executing = false;
+        cache->Leave(running, conf.counters);
         return hr;
     }
 
     void ClearCache() {
-        std::unique_lock lock{invalidation_mutex};
-        invalidate_entire_cache = true;
-        HaltExecution(HaltReason::CacheInvalidation);
+        std::unique_lock lock{cache->mutex};
+        cache->RequestClearLocked();
     }
 
     void InvalidateCacheRange(u64 start_address, size_t length) {
-        std::unique_lock lock{invalidation_mutex};
-        const auto end_address = static_cast<u64>(start_address + length - 1);
-        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
-        invalid_cache_ranges.add(range);
-        HaltExecution(HaltReason::CacheInvalidation);
+        if (length == 0) {
+            return;
+        }
+        std::unique_lock lock{cache->mutex};
+        const u64 span = static_cast<u64>(length - 1);
+        const u64 end_address = start_address <= ~u64{0} - span ? start_address + span : ~u64{0};
+        cache->pending_ranges.add(boost::icl::discrete_interval<u64>::closed(start_address, end_address));
+        cache->has_pending_ranges.store(true, std::memory_order_release);
+        cache->invalidations.fetch_add(1);
+        cache->HaltAllLocked();
     }
 
     void Reset() {
         ASSERT(!is_executing);
         jit_state = {};
+        InitJitStatePointers();
     }
 
     void HaltExecution(HaltReason hr) {
@@ -237,12 +557,107 @@ public:
     }
 
     std::string Disassemble() const {
-        const size_t size = reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
-        auto const* p = reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
+        std::shared_lock lock{cache->mutex};
+        const size_t size = reinterpret_cast<const char*>(cache->block_of_code->getCurr()) - reinterpret_cast<const char*>(cache->block_of_code->GetCodeBegin());
+        auto const* p = reinterpret_cast<const char*>(cache->block_of_code->GetCodeBegin());
         return Common::DisassembleX64(p, p + size);
     }
 
 private:
+    A64EmitX64::FastDispatchEntry* FastDispatchTableData() {
+        return reinterpret_cast<A64EmitX64::FastDispatchEntry*>(fast_dispatch_table.get());
+    }
+
+    void ClearFastDispatchTable() {
+        if (fast_dispatch_table_entries > 0) {
+            auto* const entries = FastDispatchTableData();
+            std::fill(entries, entries + fast_dispatch_table_entries, A64EmitX64::FastDispatchEntry{});
+        }
+    }
+
+    void EvictFastDispatchEntry(u64 location) {
+        const auto lookup = cache->emitter->fast_dispatch_table_lookup;
+        if (!lookup || fast_dispatch_table_entries == 0) {
+            return;
+        }
+        A64EmitX64::FastDispatchEntry* const set = lookup(location, FastDispatchTableData());
+        const size_t ways = cache->emitter->fast_dispatch_set_size;
+        for (size_t way = 0; way < ways; ++way) {
+            if (set[way].location_descriptor == location) {
+                set[way] = {};
+            }
+        }
+        if (!HostCallReturn(conf)) {
+            for (u64& desc : jit_state.rsb_location_descriptors) {
+                if (desc == location) {
+                    desc = 0xFFFF'FFFF'FFFF'FFFFull;
+                }
+            }
+        }
+    }
+
+    void ApplyDroppedFastmem() {
+        std::array<u64, SharedCodeCache::DroppedRingSize> to_evict{};
+        size_t count = 0;
+        bool overflow = false;
+        u64 cur = 0;
+        {
+            std::shared_lock lock{cache->mutex};
+            cur = cache->dropped_seq.load(std::memory_order_acquire);
+            const u64 delta = cur - applied_dropped_seq;
+            if (delta > SharedCodeCache::DroppedRingSize) {
+                overflow = true;
+            } else {
+                count = static_cast<size_t>(delta);
+                for (size_t i = 0; i < count; ++i) {
+                    to_evict[i] = cache->dropped_locations[(applied_dropped_seq + i) & (SharedCodeCache::DroppedRingSize - 1)];
+                }
+            }
+        }
+        applied_dropped_seq = cur;
+        if (overflow) {
+            jit_state.ResetRSB();
+            ClearFastDispatchTable();
+            return;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            EvictFastDispatchEntry(to_evict[i]);
+        }
+    }
+
+    /// Waits out a full clear and drops the RSB and fast dispatch entries of dropped blocks.
+    void Enter() {
+        // Cleared first: a clear or invalidation requested after this halts the Jit again.
+        ClearHalt(HaltReason::CacheInvalidation);
+        cache->Enter(running, conf.counters);
+        if (cache->invalidations.load() != applied_invalidations) {
+            std::unique_lock lock{cache->mutex};
+            cache->ApplyRangesLocked(&jit_state, conf.counters);
+            applied_invalidations = cache->invalidations.load();
+        }
+        if (const u64 now = cache->epoch.load(std::memory_order_acquire); now != epoch) {
+            epoch = now;
+            applied_dropped_seq = cache->dropped_seq.load(std::memory_order_acquire);
+            jit_state.ResetRSB();
+            ClearFastDispatchTable();
+        } else if (cache->dropped_seq.load(std::memory_order_acquire) != applied_dropped_seq) {
+            ApplyDroppedFastmem();
+        }
+    }
+
+    void InitJitStatePointers() {
+        jit_state.callbacks = std::bit_cast<u64>(conf.callbacks);
+        jit_state.jit_impl = std::bit_cast<u64>(this);
+        jit_state.user_config = std::bit_cast<u64>(&conf);
+        jit_state.tpidr_el0 = std::bit_cast<u64>(conf.tpidr_el0);
+        jit_state.tpidrro_el0 = std::bit_cast<u64>(conf.tpidrro_el0);
+        if (conf.global_monitor) {
+            jit_state.exclusive_address = std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id));
+            jit_state.exclusive_value = std::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id));
+        }
+        jit_state.fast_dispatch_table = std::bit_cast<u64>(FastDispatchTableData());
+    }
+
     static CodePtr GetCurrentBlockThunk(void* thisptr) {
         Jit::Impl* this_ = static_cast<Jit::Impl*>(thisptr);
         return this_->GetCurrentBlock();
@@ -266,20 +681,78 @@ private:
     static constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
 
     CodePtr GetBlock(IR::LocationDescriptor descriptor) {
-        if (auto block = emitter.GetBasicBlock(descriptor))
-            return block->entrypoint;
-
-        if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
-            // Immediately evacuate cache
-            invalidate_entire_cache = true;
-            PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
+        if (const CodePtr ptr = cache->TryLookupLockFree(descriptor.Value())) {
+            return ptr;
         }
-        block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+        {
+            std::shared_lock lock{cache->mutex};
+            if (cache->pending_ranges.empty()) {
+                if (auto block = cache->emitter->GetBasicBlock(descriptor))
+                    return block->entrypoint;
+            }
+        }
 
-        // JIT Compile
-        const CodePtr entrypoint = CompileBlock(descriptor, false);
-        conf.callbacks->BlockCompiled(descriptor.Value());
-        return entrypoint;
+        const auto compile_start =
+            conf.counters ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        while (true) {
+            // Translated without the lock; an invalidation meanwhile may have changed the code.
+            const u64 invalidations = cache->invalidations.load();
+            const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
+            // LocationDescriptor ctor() does important ops (like tflags) do not skip
+            auto const arch_descriptor = A64::LocationDescriptor{descriptor};
+            ir_block.Reset(arch_descriptor);
+            A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+            Optimization::Optimize(ir_block, conf, cache->polyfill_options);
+
+            // Another core may have emitted this exact block while we translated; avoid taking
+            // the exclusive emit lock (and blocking other cores) when it is already published.
+            if (invalidations == cache->invalidations.load()) {
+                if (const CodePtr ptr = cache->TryLookupLockFree(descriptor.Value())) {
+                    return ptr;
+                }
+            }
+
+            std::unique_lock lock{cache->mutex};
+            cache->ApplyRangesLocked(nullptr, conf.counters);
+            if (auto block = cache->emitter->GetBasicBlock(descriptor))
+                return block->entrypoint;
+            if (invalidations != cache->invalidations.load())
+                continue;
+
+            const bool space_low = cache->block_of_code->SpaceRemaining() < MINIMUM_REMAINING_CODESIZE;
+            if (cache->pending_clear.load() || space_low) {
+                if (cache->jit_states.size() > 1) {
+                    // Other Jits may run the code: halt all, and clear once none runs.
+                    cache->RequestClearLocked(space_low);
+                    return cache->block_of_code->GetReturnFromRunCodeAddress();
+                }
+                if (space_low) {
+                    cache->pending_full_clear.store(true);
+                }
+                // Immediately evacuate cache
+                cache->ClearLocked(conf.counters);
+                epoch = cache->epoch.load(std::memory_order_acquire);
+                applied_dropped_seq = cache->dropped_seq.load(std::memory_order_acquire);
+                jit_state.ResetRSB();
+                ClearFastDispatchTable();
+            }
+            cache->block_of_code->EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+
+            const auto bdesc = cache->emitter->Emit(ir_block);
+            cache->PublishLookupLocked(descriptor.Value(), bdesc.entrypoint);
+            if (conf.counters) {
+                ++conf.counters->blocks_compiled;
+                conf.counters->compile_ns += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - compile_start)
+                        .count());
+                conf.counters->code_bytes = static_cast<std::uint64_t>(
+                    cache->block_of_code->getCurr<const u8*>() -
+                    reinterpret_cast<const u8*>(cache->block_of_code->GetCodeBegin()));
+            }
+            conf.callbacks->BlockCompiled(descriptor.Value());
+            return bdesc.entrypoint;
+        }
     }
 
 public:
@@ -289,87 +762,76 @@ public:
         if (A64::LocationDescriptor{descriptor}.SingleStepping()) {
             return PrecompileResult::Unreadable;
         }
-        if (emitter.GetBasicBlock(descriptor)) {
+        if (cache->TryLookupLockFree(location)) {
             return PrecompileResult::Present;
         }
-        // Never the cache eviction GetBlock does when it runs out of space. keep_free is for the
-        // whole cache: with far code, the far (cold) region keeps a quarter of it (the region is
-        // a quarter of the cache). Checked against the smaller of the two regions, keep_free
-        // (128 MiB) was never left in a 128 MiB far region and nothing was warmed up.
-        const size_t far_keep_free = block_of_code.HasFarCode() ? keep_free / 4 : keep_free;
-        if (block_of_code.NearSpaceRemaining() < MINIMUM_REMAINING_CODESIZE + keep_free ||
-            block_of_code.FarSpaceRemaining() < MINIMUM_REMAINING_CODESIZE + far_keep_free) {
-            return PrecompileResult::Full;
+        while (true) {
+            // Translated without the lock, like a lookup miss; an invalidation meanwhile retries.
+            const u64 invalidations = cache->invalidations.load();
+            bool readable = true;
+            const auto get_code = [this, &readable](u64 vaddr) {
+                const std::optional<u32> instruction = conf.callbacks->MemoryReadCode(vaddr);
+                readable = readable && instruction.has_value();
+                return instruction;
+            };
+            auto const arch_descriptor = A64::LocationDescriptor{descriptor};
+            ir_block.Reset(arch_descriptor);
+            A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+            if (!readable) {
+                return PrecompileResult::Unreadable;
+            }
+            Optimization::Optimize(ir_block, conf, cache->polyfill_options);
+
+            std::unique_lock lock{cache->mutex};
+            cache->ApplyRangesLocked(nullptr, conf.counters);
+            if (cache->emitter->GetBasicBlock(descriptor)) {
+                return PrecompileResult::Present;
+            }
+            if (invalidations != cache->invalidations.load()) {
+                continue;
+            }
+            // Never the cache eviction GetBlock does when it runs out of space (nor one another
+            // core asked for). keep_free is for the whole cache: with far code, the far (cold)
+            // region keeps a quarter of it (the region is a quarter of the cache).
+            BlockOfCode& code = *cache->block_of_code;
+            const size_t far_keep_free = code.HasFarCode() ? keep_free / 4 : keep_free;
+            if (cache->pending_clear.load() ||
+                code.NearSpaceRemaining() < MINIMUM_REMAINING_CODESIZE + keep_free ||
+                code.FarSpaceRemaining() < MINIMUM_REMAINING_CODESIZE + far_keep_free) {
+                return PrecompileResult::Full;
+            }
+            code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+            const auto bdesc = cache->emitter->Emit(ir_block);
+            cache->PublishLookupLocked(location, bdesc.entrypoint);
+            return PrecompileResult::Compiled;
         }
-        block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
-        return CompileBlock(descriptor, true) ? PrecompileResult::Compiled : PrecompileResult::Unreadable;
     }
 
-    /// Near and far (cold) code together.
+    /// Near and far (cold) code together, of the (possibly shared) code cache.
     size_t CodeCacheUsed() const {
-        return size_t(reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin())) +
-               block_of_code.FarCodeUsed();
+        std::shared_lock lock{cache->mutex};
+        const BlockOfCode& code = *cache->block_of_code;
+        return size_t(reinterpret_cast<const char*>(code.getCurr()) - reinterpret_cast<const char*>(code.GetCodeBegin())) +
+               code.FarCodeUsed();
     }
+
 private:
-
-    /// Translates, optimizes and emits the block. With skip_unreadable, returns nullptr and emits
-    /// nothing when an instruction of the block could not be read.
-    CodePtr CompileBlock(IR::LocationDescriptor descriptor, bool skip_unreadable) {
-        bool readable = true;
-        const auto get_code = [this, &readable](u64 vaddr) {
-            const std::optional<u32> instruction = conf.callbacks->MemoryReadCode(vaddr);
-            readable = readable && instruction.has_value();
-            return instruction;
-        };
-        // LocationDescriptor ctor() does important ops (like tflags) do not skip
-        auto const arch_descriptor = A64::LocationDescriptor{descriptor};
-        ir_block.Reset(arch_descriptor);
-        A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
-        if (skip_unreadable && !readable) {
-            return nullptr;
-        }
-        Optimization::Optimize(ir_block, conf, polyfill_options);
-        if (conf.counters) {
-            ++conf.counters->blocks_compiled;
-        }
-        return emitter.Emit(ir_block).entrypoint;
-    }
-
-    void PerformRequestedCacheInvalidation(HaltReason hr) {
-        if (Has(hr, HaltReason::CacheInvalidation)) {
-            std::unique_lock lock{invalidation_mutex};
-
-            ClearHalt(HaltReason::CacheInvalidation);
-
-            if (!invalidate_entire_cache && invalid_cache_ranges.empty()) {
-                return;
-            }
-
-            jit_state.ResetRSB();
-            if (invalidate_entire_cache) {
-                if (conf.counters) {
-                    ++conf.counters->cache_clears;
-                }
-                block_of_code.ClearCache();
-                emitter.ClearCache();
-            } else {
-                emitter.InvalidateCacheRanges(invalid_cache_ranges);
-            }
-            invalid_cache_ranges.clear();
-            invalidate_entire_cache = false;
-        }
-    }
 
     IR::Block ir_block = {LocationDescriptor(0, FP::FPCR(0), false)};
     const UserConfig conf;
     A64JitState jit_state;
-    BlockOfCode block_of_code;
-    A64EmitX64 emitter;
-    Optimization::PolyfillOptions polyfill_options;
+    std::shared_ptr<SharedCodeCache> cache;
+    std::unique_ptr<A64EmitX64::FastDispatchSet[]> fast_dispatch_table;
+    size_t fast_dispatch_table_entries = 0;
+    /// The cache's epoch this Jit's RSB and fast dispatch table are valid for.
+    u64 epoch = 0;
+    /// Fastmem single-block evictions this Jit has applied to its fast dispatch table.
+    u64 applied_dropped_seq = 0;
+    /// The cache's invalidations this Jit has seen applied.
+    u64 applied_invalidations = 0;
     bool is_executing = false;
-    bool invalidate_entire_cache = false;
-    boost::icl::interval_set<u64> invalid_cache_ranges;
-    std::mutex invalidation_mutex;
+    /// Whether this Jit runs code of the cache (SharedCodeCache::Enter).
+    std::atomic<bool> running{false};
 };
 
 Jit::Jit(UserConfig conf)

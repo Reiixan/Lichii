@@ -111,6 +111,28 @@ void ExecuteUnswizzlePlan(Tegra::MemoryManager& gpu_memory, const UnswizzlePlan&
 /// workers and this thread at once (Windows only, ranges of 1 MiB or more).
 void PrefaultGuestMemory(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, size_t size);
 
+/// Checks in parallel whether every byte in [gpu_addr, gpu_addr + size) is zero. Samples a few
+/// offsets first so non-zero images return false in microseconds; returns true only when every
+/// byte of every mapped span is verified zero (and any unmapped gap is unbacked zero).
+[[nodiscard]] bool IsGuestImageAllZero(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                                       size_t size);
+
+/// Reads a large guest range in parallel across the texture workers when >= 1 MiB.
+void ReadBlockParallel(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, void* dst,
+                       size_t size);
+
+/// Compacts and reads only the active z=0 GOB columns of a single-slice 3D image with
+/// block.depth > 0, avoiding reading unused interleaved slices from guest memory.
+[[nodiscard]] bool TryReadSingleSlice3D(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                                        const ImageInfo& info, size_t guest_size_bytes,
+                                        Common::ScratchBuffer<u8>& compact_swizzle);
+
+/// Scans ASTC guest memory for alpha in place across mapped contiguous segments when aligned,
+/// avoiding allocating and copying a full scan buffer for large non-contiguous textures.
+[[nodiscard]] bool AstcGpuDataLooksOpaque(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                                          size_t scan_bytes,
+                                          Common::ScratchBuffer<u8>& fallback_buffer);
+
 [[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
     std::span<const u8> input, std::span<u8> output,
@@ -148,10 +170,13 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
 
 [[nodiscard]] Extent3D MipBlockSize(const ImageInfo& info, u32 level);
 
-/// Sets `written[level * layers + layer]` for each level and layer of `dst` that `copies` from
-/// `src` write whole, unscaled and from the origin. Sets none when the images differ in 2D format,
-/// the format is compressed, or either image is rescaled or lacks part of its host memory (sparse,
-/// unbacked, trimmed levels).
+/// Number of level/layer (2D) or level/depth-slice (3D) entries MarkSubresourcesWrittenWhole tracks.
+[[nodiscard]] size_t WholeImageSliceCount(const ImageInfo& info) noexcept;
+
+/// Sets `written` for each level/layer (2D) or level/depth-slice (3D) of `dst` that `copies` from
+/// `src` write whole, unscaled and from the origin. Sets none when the images differ in format or
+/// type, the format is compressed, or either image is rescaled or lacks part of its host memory
+/// (sparse, unbacked, trimmed levels).
 void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
                                   std::span<const ImageCopy> copies, std::span<u8> written);
 

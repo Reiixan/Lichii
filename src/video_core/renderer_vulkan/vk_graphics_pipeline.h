@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/command_arena.h"
@@ -79,6 +81,7 @@ class RenderPassCache;
 class RescalingPushConstant;
 class RenderAreaPushConstant;
 class Scheduler;
+struct SeparateArraySet;
 
 /// EDEN_NX2_DRAW_REUSE_PROBE=1: how many draws repeat the previous frame's slowly changing state,
 /// and what preparing them costs (RasterizerVulkan::NoteDrawReuse).
@@ -101,6 +104,7 @@ struct MeshEmulationSetup {
     u32 primitive_vertices{3};  ///< vertices per primitive: 1 points, 2 lines, 3 triangles
     /// Generic location carrying the mesh program's PrimitiveId to the pixel program, ~0 if none
     u32 primitive_id_location{~0U};
+    bool primitive_id_base{};
     // With a task program (stage 0, the mesh program at mesh_stage): its payload buffer and the
     // distribution pass's offsets and arguments (Shader::RuntimeInfo), and that pass's shader.
     bool has_task{};
@@ -152,6 +156,8 @@ public:
     static std::pair<u64, u64> TakeTextureMemoCounts() noexcept;
 
     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
+    /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
+    void CheckVertexReads() const;
     u64 DynamicAttributeTypes() const noexcept { return key.state.attribute_types; }
     const std::array<u64, 6>& ShaderHashes() const noexcept {
         return key.unique_hashes;
@@ -232,30 +238,20 @@ public:
         return mesh_emulation ? &*mesh_emulation : nullptr;
     }
 
-    /// The emulation's output buffer and workgroup count for the next Configure.
-    void SetMeshEmulationOutput(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
-                                u32 groups) noexcept {
-        mesh_output_buffer = buffer;
-        mesh_output_offset = offset;
-        mesh_output_size = size;
-        mesh_groups = groups;
+    struct MeshEmulationChunk {
+        VkDescriptorBufferInfo output{};
+        std::array<VkDescriptorBufferInfo, 4> task_buffers{};
+        u32 first_group{};
+        u32 groups{};
+    };
+
+    using MeshEmulationChunks = boost::container::small_vector<MeshEmulationChunk, 1>;
+
+    void SetMeshEmulationChunks(MeshEmulationChunks chunks) {
+        mesh_chunks = std::move(chunks);
     }
 
-    struct MeshEmulationBuffer {
-        VkBuffer buffer{};
-        VkDeviceSize offset{};
-        VkDeviceSize size{};
-    };
-    /// With a task program: the task payload, offset and argument buffers, the arena counter,
-    /// and the words of the output arena (the draw's group count is the task's).
-    void SetMeshEmulationTaskBuffers(const MeshEmulationBuffer& payload,
-                                     const MeshEmulationBuffer& offsets,
-                                     const MeshEmulationBuffer& args,
-                                     const MeshEmulationBuffer& counter,
-                                     u32 capacity_words) noexcept {
-        mesh_task_buffers = {payload, offsets, args, counter};
-        mesh_capacity = capacity_words;
-    }
+    void RecordMeshEmulationDraw();
 
     [[nodiscard]] bool MeshEmulationHasTask() const noexcept {
         return mesh_emulation && mesh_emulation->has_task;
@@ -282,23 +278,34 @@ public:
         std::optional<f32> down_factor{};
         bool is_rescaling{};
         std::optional<bool> bind_pipeline{};
+        std::shared_ptr<SeparateArraySet> separate_set; ///< Set 1: the large texture arrays
     };
 
     void RecordPreparedBinding(const PreparedBinding& binding);
+
+private:
+    /// Sets current_separate_set to set 1 holding `refs` (none without set 1). False when no set
+    /// could be made: the draw is skipped.
+    bool BindSeparateSet(const SeparateArrayRefs& refs);
+
+public:
 
     /// EDEN_NX2_RENDER_UNLEND: the back's half of an unlent draw, by value.
     struct BackHalf {
         /// Not value-initialized: the small vectors' inline storage stays untouched.
         BackHalf() {}
 
-        /// Texture and image handles as read from memory, in descriptor order.
-        boost::container::small_vector<u32, 32> handles;
-        /// Buffer descriptor entries, stage by stage.
-        boost::container::small_vector<DescriptorUpdateEntry, 32> entries;
+        // Hot scalar header fields grouped up front so they share the initial cache lines.
+        u64 stamp{};
+        /// When non-zero, enabled vertex buffer slots to rebind on a new command buffer epoch.
+        u32 ensure_vertex_mask{};
         std::array<u16, NUM_STAGES> stage_entries{};
+        /// Texture and image handles as read from memory, in descriptor order.
+        boost::container::small_vector<u32, 24> handles;
+        /// Buffer descriptor entries, stage by stage.
+        boost::container::small_vector<DescriptorUpdateEntry, 24> entries;
         /// The buffer commands, played on GPURender as the draw's stamp.
         VideoCommon::CommandArena commands;
-        u64 stamp{};
     };
     /// Per stage, the constant buffers the back reads handles and storage buffer descriptors
     /// from (all of them where a handle is computed at draw time).
@@ -319,13 +326,36 @@ public:
         return configure_func(this, is_indexed, deferred);
     }
 
+    [[nodiscard]] static u64 QuickKeyHash(const GraphicsPipelineCacheKey& k) noexcept {
+        u64 s0{};
+        u64 cf{};
+        std::memcpy(&s0, &k.state, sizeof(s0));
+        std::memcpy(&cf, k.state.color_formats.data(), sizeof(cf));
+        u64 h = k.unique_hashes[1] ^ (k.unique_hashes[5] * 0x9e3779b97f4a7c15ULL);
+        h ^= (k.unique_hashes[0] ^ k.unique_hashes[2] ^ k.unique_hashes[3] ^ k.unique_hashes[4]) *
+             0xbf58476d1ce4e5b9ULL;
+        h ^= (s0 ^ (cf * 0x517cc1b727220a95ULL) ^ k.state.raw2) * 0x94d049bb133111ebULL;
+        return h;
+    }
+
     [[nodiscard]] GraphicsPipeline* Next(const GraphicsPipelineCacheKey& current_key) noexcept {
         if (key == current_key) {
             return this;
         }
-        const auto it{std::find(transition_keys.begin(), transition_keys.end(), current_key)};
-        return it != transition_keys.end() ? transitions[std::distance(transition_keys.begin(), it)]
-                                           : nullptr;
+        const u64 h = QuickKeyHash(current_key);
+        const size_t n = transition_hashes.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (transition_hashes[i] == h && transition_keys[i] == current_key) {
+                GraphicsPipeline* const found = transitions[i];
+                if (i != 0) {
+                    std::swap(transition_hashes[0], transition_hashes[i]);
+                    std::swap(transition_keys[0], transition_keys[i]);
+                    std::swap(transitions[0], transitions[i]);
+                }
+                return found;
+            }
+        }
+        return nullptr;
     }
 
     /// The frame the pipeline cache last handed this pipeline out (evicts long unused ones).
@@ -359,6 +389,7 @@ public:
 
     /// Forgets the transitions, which may point to pipelines the cache evicted.
     void ClearTransitions() noexcept {
+        transition_hashes.clear();
         transition_keys.clear();
         transitions.clear();
     }
@@ -373,7 +404,14 @@ public:
     }
 
     [[nodiscard]] bool IsBuilt() const noexcept {
-        return build->IsBuilt();
+        if (built_cached) {
+            return true;
+        }
+        if (build->IsBuilt()) {
+            built_cached = true;
+            return true;
+        }
+        return false;
     }
 
     /// Builds it on this thread, for a pipeline made with PipelineBuildQueue::owner_builds
@@ -471,12 +509,25 @@ private:
 
     void KeepImageDescriptors(size_t stage, size_t first_entry);
 
-    void CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
-                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry);
+    bool CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
+                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry,
+                                bool views_retired,
+                                std::span<const std::vector<VideoCommon::ImageViewInOut>* const>
+                                    fragment_arrays = {});
 
+    /// `mesh_reads_target`: the draw samples one of its own render targets, so its emulated mesh
+    /// dispatch must stay in its place (only asked where HoistsMeshDispatches).
     bool ConfigureDraw(const RescalingPushConstant& rescaling,
                        const RenderAreaPushConstant& render_area,
-                       std::optional<PreparedBinding>* deferred);
+                       std::optional<PreparedBinding>* deferred, bool mesh_reads_target);
+
+    /// Whether this pipeline's emulated mesh dispatches may run before the render pass they feed
+    /// (Scheduler::OpenHoistSlot). On MoltenVK, whose GPUs are tile based and pay for every
+    /// reopened pass (Apple M6: 35.2 to 36.0 fps in Ocarina of Time); a desktop GPU reopens a pass
+    /// for free and gains nothing (RADV), so the dispatches stay in place there.
+    [[nodiscard]] bool HoistsMeshDispatches() const noexcept {
+        return mesh_emulation.has_value() && device.IsMoltenVK();
+    }
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
 
@@ -501,6 +552,7 @@ private:
     bool unlend_texel_buffers{};
     bool unlend_images{};
 
+    std::vector<u64> transition_hashes;
     std::vector<GraphicsPipelineCacheKey> transition_keys;
     std::vector<GraphicsPipeline*> transitions;
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
@@ -516,12 +568,25 @@ private:
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     u32 num_descriptor_entries{};
+    /// Set 1 (Shader::IsSeparateTextureArray): its layout and bindings, which stages keep their
+    /// large texture arrays there, and the set the draw being configured binds (and the one the
+    /// delta draws keep).
+    VkDescriptorSetLayout separate_set_layout{};
+    DescriptorPool* separate_pool{};
+    std::vector<DescriptorLayoutBuilder::SeparateArray> separate_arrays;
+    std::array<bool, NUM_STAGES> stage_separates{};
+    std::shared_ptr<SeparateArraySet> current_separate_set;
+    std::weak_ptr<SeparateArraySet> delta_separate_set;
     size_t num_image_elements{};
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};
     bool fragment_has_color0_output{};
     bool on_far_plane{};
     u32 color_output_mask{};
+    /// Generic attributes the vertex stage loads, and with static vertex input the vertex
+    /// buffers they read.
+    u32 vertex_generic_loads{};
+    u32 static_vertex_reads{};
     bool writes_storage{};
     /// Every texture is sampled with a handle read from a constant buffer: ConfigureImpl can
     /// resolve them from texture_memo.
@@ -567,6 +632,38 @@ private:
     u64 kept_scale_epoch{};
     bool kept_images_valid{};
 
+    /// 8-bucket x 2-way (16-slot) cache of resolved image/sampler descriptors for ConfigureRender.
+    struct RenderImageCacheEntry {
+        u64 hash{};
+        boost::container::small_vector<u32, 32> handles;
+        bool via_header_index{};
+        u64 frame_tick{};
+        u64 removal_serial{};
+        u64 scale_epoch{};
+        u64 sampling_serial{};
+        const void* image_table{};
+        u64 image_changes{};
+        const void* sampler_table{};
+        u64 sampler_changes{};
+        const void* gpu_memory{};
+        TextureCache::ImageSnapshot image_snapshot;
+        TextureCache::SamplerSnapshot sampler_snapshot;
+        boost::container::small_vector<VideoCommon::ImageViewInOut, 32> views;
+        boost::container::small_vector<DescriptorUpdateEntry, 32> entries;
+        std::array<std::pair<u16, u16>, NUM_STAGES> stage_ranges{};
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> rescaling{};
+        u32 use_tick{};
+        bool valid{};
+    };
+    struct RenderImageCache {
+        static constexpr size_t Buckets = 8;
+        static constexpr size_t Ways = 2;
+        std::array<std::array<RenderImageCacheEntry, Ways>, Buckets> buckets{};
+        u32 tick{};
+        u16 misses{};
+    };
+    std::unique_ptr<RenderImageCache> render_image_cache;
+
     VkDescriptorSetLayout descriptor_set_layout{}; ///< Owned by the PipelineLayoutCache
     DescriptorAllocator descriptor_allocator;
     VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
@@ -588,21 +685,31 @@ private:
     std::optional<MeshEmulationSetup> mesh_emulation;
     vk::ShaderModule mesh_vertex_module;
     vk::Pipeline mesh_compute_pipeline;
-    VkDescriptorSet mesh_descriptor_set{}; ///< shared by the dispatch and the draw it feeds
-    VkBuffer mesh_output_buffer{};
-    VkDeviceSize mesh_output_offset{};
-    VkDeviceSize mesh_output_size{};
-    u32 mesh_groups{};
-    // With a task program: its compute pipeline, the distribution pass between it and the mesh
-    // dispatch, and the per-draw buffers (payload, offsets, arguments, arena counter).
+    MeshEmulationChunks mesh_chunks;
+    struct MeshEmulationDraw {
+        VkDescriptorSet descriptor_set;
+        VkDescriptorBufferInfo args;
+        u32 vertices;
+        u32 primitive_base;
+    };
+    using MeshEmulationDraws = boost::container::small_vector<MeshEmulationDraw, 1>;
+    /// The draws a dispatch commits for its draw command where dispatches are not hoisted
+    /// (ConfigureDraw).
+    MeshEmulationDraws mesh_draws;
+    /// Where they are hoisted, the cell ConfigureDraw made for this draw's dispatch, which
+    /// RecordMeshEmulationDraw takes (recording thread only).
+    std::shared_ptr<MeshEmulationDraws> pending_mesh_draws;
     vk::Pipeline task_compute_pipeline;
     vk::ShaderModule distribution_module;
     vk::DescriptorSetLayout distribution_set_layout;
     vk::PipelineLayout distribution_layout;
     vk::Pipeline distribution_pipeline;
     DescriptorAllocator distribution_allocator;
-    std::array<MeshEmulationBuffer, 4> mesh_task_buffers{};
-    u32 mesh_capacity{};
+    /// Precomputed HandleIsStoragePointer per texture descriptor element (built once in ctor).
+    boost::container::small_vector<u8, 32> texture_is_storage_ptr;
+    std::array<u32, NUM_STAGES> stage_texture_ptr_base{};
+    bool any_texture_is_storage_ptr{false};
+    mutable bool built_cached{false};
 
     std::optional<PipelineBuild> build;
 };

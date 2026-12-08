@@ -122,6 +122,7 @@ class IOFile final {
 public:
     IOFile();
 
+    /// The path is UTF-8 encoded, as with Open(std::string_view).
     explicit IOFile(const std::string& path, FileAccessMode mode,
                     FileType type = FileType::BinaryFile,
                     FileShareFlag flag = FileShareFlag::ShareReadOnly);
@@ -186,18 +187,15 @@ public:
               FileType type = FileType::BinaryFile,
               FileShareFlag flag = FileShareFlag::ShareReadOnly);
 
-// #ifdef _WIN32
-//     template <typename Path>
-//     void Open(const Path& path, FileAccessMode mode, FileType type = FileType::BinaryFile,
-//               FileShareFlag flag = FileShareFlag::ShareReadOnly) {
-//         using ValueType = typename Path::value_type;
-//         if constexpr (IsChar<ValueType>) {
-//             Open(ToU8String(path), mode, type, flag);
-//         } else {
-//             Open(std::filesystem::path{path}, mode, type, flag);
-//         }
-//     }
-// #endif
+    /**
+     * Opens a file at a UTF-8 encoded path. On Windows the path is converted from UTF-8, not from
+     * the ANSI code page.
+     */
+    void Open(const std::string& path, FileAccessMode mode, FileType type = FileType::BinaryFile,
+              FileShareFlag flag = FileShareFlag::ShareReadOnly);
+
+    void Open(std::string_view path, FileAccessMode mode, FileType type = FileType::BinaryFile,
+              FileShareFlag flag = FileShareFlag::ShareReadOnly);
 
     /// Closes the file if it is opened. Returns false only when closing failed, which can be the
     /// first report of a failed write.
@@ -290,6 +288,14 @@ public:
         HostMemory::EnsureAccessible(data.data(), data.size_bytes());
         return std::fread(data.data(), sizeof(T), data.size(), file);
     }
+
+    /**
+     * Positional binary read at `offset` without modifying CRT stream buffering or taking a
+     * caller-side lock. Intended for concurrent reads on immutable/read-only binary files.
+     * On Windows, calling ReadAt on a non-Read IOFile uses the synchronous CRT handle and must not
+     * be interleaved with stateful FILE* operations.
+     */
+    [[nodiscard]] size_t ReadAt(u64 offset, std::span<u8> data) const;
 
     /**
      * Writes a span of T data to a file sequentially.
@@ -459,6 +465,10 @@ private:
     FileType file_type{};
 
     std::FILE* file = nullptr;
+#ifdef _WIN32
+    // Secondary overlapped handle for concurrent lock-free ReadAt on read-only binary files.
+    void* overlapped_handle = nullptr;
+#endif
 };
 
 } // namespace Common::FS

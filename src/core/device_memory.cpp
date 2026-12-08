@@ -44,9 +44,9 @@ u64 DeviceMemory::PrepareNativeExecution(bool has_39bit_address_space) {
     const bool requested = Settings::values.cpu_backend.GetValue() == Settings::CpuBackend::Nce;
 #ifndef __ANDROID__
     if (requested && (!Settings::values.use_multi_core.GetValue() ||
-                      Settings::values.cpu_clock.GetValue() != Settings::CpuClock::Normal ||
-                      Settings::values.sync_core_speed.GetValue() ||
-                      Settings::values.use_gdbstub.GetValue())) {
+                      Settings::GuestCpuClock() != Settings::CpuClock::Normal ||
+                      Settings::SyncCoreSpeedEnabled() ||
+                      Settings::IsGdbStubEnabled())) {
         Settings::SetNceEnabled(false);
         LOG_WARNING(Core, "NCE requires multicore, the normal CPU clock, independent speed "
                           "control, and no debugger; falling back to Dynarmic");
@@ -88,6 +88,14 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
         if (stop.stop_requested()) {
             return;
         }
+        // Only trim the working set when physical RAM headroom is below 6 GiB: VirtualUnlock
+        // acquires the Windows working-set lock and issues cross-CPU TLB shootdowns that cause
+        // visible frame-pacing stutters when the host already has abundant free RAM.
+        constexpr u64 TrimSkipAvailPhys = u64{6} << 30;
+        if (Common::GetAvailablePhysicalMemory() >= TrimSkipAvailPhys) {
+            interval = 30s;
+            continue;
+        }
         // Busy: over 32 MiB mapped, unmapped or protected in the last half second. At most 10
         // waits (5 s), then the pass runs anyway.
         for (int wait = 0; wait < 10; ++wait) {
@@ -127,7 +135,7 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
         const auto start = std::chrono::steady_clock::now();
         std::pair<size_t, size_t> result;
         try {
-            result = buffer.TrimZeroPages();
+            result = buffer.TrimZeroPages(stop);
         } catch (const std::bad_alloc&) {
             // A pass needs 32 MiB and more of scratch. When Windows runs out of commit, the
             // exception leaving this thread ended the emulator (#1346); the pass is only a saving.

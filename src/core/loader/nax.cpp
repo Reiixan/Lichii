@@ -79,6 +79,10 @@ ResultStatus AppLoader_NAX::ReadProgramId(u64& out_program_id) {
     return nca_loader->ReadProgramId(out_program_id);
 }
 
+bool AppLoader_NAX::BootsInstalledUpdate() const {
+    return nca_loader->BootsInstalledUpdate();
+}
+
 ResultStatus AppLoader_NAX::ReadBanner(std::vector<u8>& buffer) {
     return nca_loader->ReadBanner(buffer);
 }

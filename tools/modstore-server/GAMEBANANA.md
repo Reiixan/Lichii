@@ -101,16 +101,22 @@ files remain unverified unless exact compatibility is established.
 Review the staged JSON before uploading it. If you confirm that an archive
 contains independent components the client cannot select, add
 `"ambiguous_layout": true` to that file object in `games[].mods[].files[]`.
-The file stays link-only even if it has a SHA-256. Do not infer the marker from
-a name, a missing hash, or a failed download. The importer does not set it.
+Current desktops list the mods inside and let the player choose; the marker
+tells them to expect that choice. Do not infer the marker from a name, a
+missing hash, or a failed download. The importer does not set it.
 
-Leave the field out of routine re-imports. The server preserves a marker for
-the same file ID in the same mod. To clear a block after re-review, publish
-`"ambiguous_layout": false` on that file. The marker does not affect other
-files in the listing.
+Mark a file `"unsupported_layout": true` when review shows that it holds no
+`exefs`, `romfs` or `cheats` folders for the title, such as source code, PC-only
+releases or modding templates. The installable view drops it, and a listing with
+no other file disappears from current desktops.
 
-Deploy a server binary that supports `ambiguous_layout` before uploading a
-manifest with the field. Publish known blocks before releasing clients that
+Leave these fields out of routine re-imports. The server preserves a marker for
+the same file ID in the same mod, and the metadata refresh keeps them for files
+that are still current. To clear a marker after re-review, publish `false` for
+it on that file. A marker does not affect other files in the listing.
+
+Deploy a server binary that supports these markers before uploading a
+manifest with them. Publish known blocks before releasing clients that
 allow installs without a catalog hash. Only the server operator runs this
 command, from the mod-store Compose directory on the deployment host:
 

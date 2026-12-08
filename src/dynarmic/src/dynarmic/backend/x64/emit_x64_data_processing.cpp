@@ -1544,6 +1544,17 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
     }
+    if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) &&
+        code.HasHostFeature(HostFeature::SSE41)) {
+        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vinsertps(result, result, result, 0x0E);
+        } else {
+            code.insertps(result, result, 0x0E);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     code.mov(result.cvt32(), result.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
     ctx.reg_alloc.DefineValue(code, inst, result);
@@ -1556,6 +1567,10 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
         code.movq(result, source);
         ctx.reg_alloc.DefineValue(code, inst, result);
+    } else if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) &&
+               args[0].GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong &&
+               code.HasHostFeature(HostFeature::SSE41)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
     } else {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         code.movq(result, result);

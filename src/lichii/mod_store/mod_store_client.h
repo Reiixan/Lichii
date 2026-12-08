@@ -152,6 +152,8 @@ struct DownloadedFile {
     QByteArray sha256;
 };
 
+[[nodiscard]] bool IsInstallableArchive(const ExternalFile& file);
+
 class Client;
 
 class Request final : public QObject {

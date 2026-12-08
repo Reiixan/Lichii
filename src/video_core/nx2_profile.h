@@ -133,15 +133,20 @@ inline constexpr auto stutter_categories = [] {
     return categories;
 }();
 
+[[nodiscard]] inline bool ReadProfileEnv() noexcept {
+    const char* const value = std::getenv("EDEN_NX2_GPU_PROFILE");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
 // A plain flag: Enabled() runs several times per method write (no guard to check).
-inline bool g_enabled = std::getenv("EDEN_NX2_GPU_PROFILE") != nullptr;
+inline bool g_enabled = ReadProfileEnv();
 /// Whether zones measure: for the profile or for EDEN_NX2_STUTTER_TRACE.
 inline bool g_zones_enabled = g_enabled || StutterTrace::ReadEnv();
 
 /// Called by VideoCore::CreateGPU: static initialization runs before the frontend loads
 /// nx2_switches.txt, so a switch set only there takes effect from that point on.
 inline void ReadSwitch() {
-    g_enabled = std::getenv("EDEN_NX2_GPU_PROFILE") != nullptr;
+    g_enabled = ReadProfileEnv();
     StutterTrace::ReadSwitch();
     g_zones_enabled = g_enabled || StutterTrace::Enabled();
     Common::g_count_spin_contention = g_enabled;
@@ -171,7 +176,7 @@ inline u64 Ticks() {
 struct ThreadData {
     std::array<u64, static_cast<size_t>(Zone::Count)> exclusive_ns{};
     std::array<u64, static_cast<size_t>(Zone::Count)> count{};
-    std::array<u64, 11> counters{}; ///< See Counter
+    std::array<u64, 12> counters{}; ///< See Counter
     std::array<u64, static_cast<size_t>(DrainSite::Count)> drain_ns{};
     std::array<u64, static_cast<size_t>(DrainSite::Count)> drain_count{};
     /// GPU waits by the zone they happened in (Other: outside every zone)
@@ -188,10 +193,28 @@ inline thread_local ThreadData t_data;
 
 class Scope {
 public:
-    explicit Scope(Zone zone_) : zone{zone_}, enabled{g_zones_enabled} {
-        if (!enabled) {
-            return;
+    explicit Scope(Zone zone_) noexcept : zone{zone_}, enabled{g_zones_enabled} {
+        if (enabled) {
+            Enter();
         }
+    }
+
+    ~Scope() noexcept {
+        if (enabled) {
+            Leave();
+        }
+    }
+
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void Enter() noexcept {
         parent_child_ns = t_data.child_ns;
         t_data.child_ns = 0;
         parent = t_data.current;
@@ -204,10 +227,12 @@ public:
         }
     }
 
-    ~Scope() {
-        if (!enabled) {
-            return;
-        }
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void Leave() noexcept {
         const u64 end = Ticks();
         const u64 elapsed = end - start;
         auto& data = t_data;
@@ -229,10 +254,6 @@ public:
         }
     }
 
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
-
-private:
     Zone zone;
     Zone parent{Zone::Other};
     bool enabled;
@@ -255,6 +276,7 @@ enum class Counter : u32 {
     ListCopies,     ///< Command list pages copied back after the work that wrote them
     ListCopiesReused, ///< Of ListCopies: into the page's copy from earlier in the open tick
     StagingCreates, ///< Vulkan staging buffers created
+    ListCopiesSuperseded, ///< Earlier copies to the same staging displaced before recording
 };
 
 /// Method calls on this thread by method (3D registers on the back, macros on the front), and
@@ -380,6 +402,10 @@ inline void Report(const char* thread_name = "GPU thread", bool report_all_conte
                         static_cast<double>(data.counters[8]) * 1e9 / window,
                         static_cast<double>(data.counters[9]) * 1e9 / window,
                         static_cast<double>(data.counters[10]) * 1e9 / window);
+    if (data.counters[11] != 0) {
+        line += fmt::format(" | list copies superseded in the recording chunk {:.0f}",
+                            static_cast<double>(data.counters[11]) * 1e9 / window);
+    }
     std::string drains;
     for (size_t i = 0; i < data.drain_count.size(); ++i) {
         if (data.drain_count[i] != 0) {

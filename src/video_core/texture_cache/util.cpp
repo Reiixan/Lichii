@@ -615,6 +615,33 @@ bool AstcDataLooksOpaque(std::span<const u8> data) noexcept {
     return Tegra::Texture::ASTC::IsOpaque(data);
 }
 
+bool AstcGpuDataLooksOpaque(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                            size_t scan_bytes, Common::ScratchBuffer<u8>& fallback_buffer) {
+    if (scan_bytes < 16) {
+        return true;
+    }
+    if (const u8* const direct = gpu_memory.GetSpan(gpu_addr, scan_bytes)) {
+        return Tegra::Texture::ASTC::IsOpaque(std::span<const u8>{direct, scan_bytes});
+    }
+    if ((gpu_addr & 15) == 0 && (scan_bytes & 15) == 0) {
+        // Walk physical backing runs directly without copying: unmapped GMMU gaps and
+        // unbacked-zero device pages read as all-zero ASTC blocks (mode 0 = error = opaque),
+        // and internal page splits are 4 KiB-aligned so every 16-byte ASTC block stays intact.
+        std::vector<std::span<const u8>> spans;
+        if (gpu_memory.CollectReadableHostSpans(gpu_addr, scan_bytes, spans)) {
+            const bool all_aligned = std::ranges::all_of(
+                spans, [](std::span<const u8> s) { return (s.size() & 15) == 0; });
+            if (all_aligned) {
+                return Tegra::Texture::ASTC::IsOpaque(spans);
+            }
+        }
+    }
+    fallback_buffer.resize_destructive(scan_bytes);
+    ReadBlockParallel(gpu_memory, gpu_addr, fallback_buffer.data(), scan_bytes);
+    return Tegra::Texture::ASTC::IsOpaque(
+        std::span<const u8>{fallback_buffer.data(), fallback_buffer.size()});
+}
+
 u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
     if (info.type == ImageType::Buffer) {
         return info.size.width * BytesPerBlock(info.format);
@@ -874,25 +901,75 @@ void PrefaultGuestMemory(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, si
     if (!PrefaultPays || size < MinBytes) {
         return;
     }
-    std::vector<const u8*> pages;
+    constexpr size_t Batch = 64;
+    constexpr size_t MaxHelpers = 7;
     if (const u8* const span = gpu_memory.GetSpan(gpu_addr, size)) {
-        const auto begin = Common::AlignDown(reinterpret_cast<uintptr_t>(span), PageSize);
-        const auto end = reinterpret_cast<uintptr_t>(span) + size;
-        pages.reserve(Common::DivCeil(end - begin, PageSize));
-        for (uintptr_t page = begin; page < end; page += PageSize) {
-            pages.push_back(reinterpret_cast<const u8*>(page));
+        const uintptr_t begin = Common::AlignDown(reinterpret_cast<uintptr_t>(span), PageSize);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(span) + size;
+        const size_t num_pages = Common::DivCeil(end - begin, PageSize);
+        std::atomic<size_t> cursor{0};
+        const auto touch = [&] {
+            for (;;) {
+                const size_t first = cursor.fetch_add(Batch, std::memory_order_relaxed);
+                if (first >= num_pages) {
+                    return;
+                }
+                const size_t last = (std::min)(first + Batch, num_pages);
+                for (size_t i = first; i < last; ++i) {
+                    static_cast<void>(*reinterpret_cast<const volatile u8*>(begin + i * PageSize));
+                }
+            }
+        };
+        std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+        size_t queued = 0;
+        auto& workers = Tegra::Texture::GetThreadWorkers();
+        while (queued < MaxHelpers && (queued + 1) * Batch * 2 <= num_pages &&
+               workers.TryQueueWork([&] {
+                   touch();
+                   helpers.count_down();
+               })) {
+            ++queued;
         }
-    } else {
-        pages.reserve(Common::DivCeil(size, PageSize) + 1);
-        for (GPUVAddr page = gpu_addr; page < gpu_addr + size;
+        helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+        touch();
+        helpers.wait();
+        return;
+    }
+    // Walk contiguous mapped runs from the memory manager instead of querying every 4 KiB page.
+    struct HostSpan {
+        const u8* ptr;
+        size_t length;
+    };
+    const auto segments = gpu_memory.GetSubmappedRange(gpu_addr, size);
+    std::vector<HostSpan> spans;
+    spans.reserve(segments.size());
+    for (const auto& [seg_gpu, seg_size] : segments) {
+        if (const u8* const ptr = gpu_memory.GetSpan(seg_gpu, seg_size)) {
+            spans.push_back({ptr, seg_size});
+            continue;
+        }
+        for (GPUVAddr page = seg_gpu; page < seg_gpu + seg_size;
              page = Common::AlignDown(page, PageSize) + PageSize) {
-            if (const u8* const pointer = gpu_memory.GetPointer(page)) {
-                pages.push_back(pointer);
+            if (const u8* const ptr = gpu_memory.GetPointer(page)) {
+                const size_t rem =
+                    (std::min)(PageSize - static_cast<size_t>(page & (PageSize - 1)),
+                               static_cast<size_t>(seg_gpu + seg_size - page));
+                spans.push_back({ptr, rem});
             }
         }
     }
-    constexpr size_t Batch = 64;
-    constexpr size_t MaxHelpers = 7;
+    if (spans.empty()) {
+        return;
+    }
+    std::vector<const u8*> pages;
+    pages.reserve(Common::DivCeil(size, PageSize) + 1);
+    for (const HostSpan& s : spans) {
+        const uintptr_t begin = Common::AlignDown(reinterpret_cast<uintptr_t>(s.ptr), PageSize);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(s.ptr) + s.length;
+        for (uintptr_t addr = begin; addr < end; addr += PageSize) {
+            pages.push_back(reinterpret_cast<const u8*>(addr));
+        }
+    }
     std::atomic<size_t> cursor{0};
     const auto touch = [&] {
         for (;;) {
@@ -920,6 +997,369 @@ void PrefaultGuestMemory(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, si
     touch();
     helpers.wait();
 }
+
+namespace {
+
+[[nodiscard]] bool IsSpanAllZero(const u8* ptr, size_t length,
+                                 const std::atomic<bool>& abort_flag) noexcept {
+    constexpr size_t CheckStride = 4096;
+    size_t offset = 0;
+    while (offset < length) {
+        if (abort_flag.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        const size_t chunk_end = (std::min)(offset + CheckStride, length);
+        const u8* p = ptr + offset;
+        const u8* const end = ptr + chunk_end;
+        while (p < end && (reinterpret_cast<uintptr_t>(p) & 7U) != 0) {
+            if (*p++ != 0) {
+                return false;
+            }
+        }
+        u64 acc = 0;
+        const u8* const end64 = p + (static_cast<size_t>(end - p) & ~size_t{63});
+        for (; p < end64; p += 64) {
+            u64 w0, w1, w2, w3, w4, w5, w6, w7;
+            std::memcpy(&w0, p + 0, 8);
+            std::memcpy(&w1, p + 8, 8);
+            std::memcpy(&w2, p + 16, 8);
+            std::memcpy(&w3, p + 24, 8);
+            std::memcpy(&w4, p + 32, 8);
+            std::memcpy(&w5, p + 40, 8);
+            std::memcpy(&w6, p + 48, 8);
+            std::memcpy(&w7, p + 56, 8);
+            acc |= (w0 | w1) | (w2 | w3) | (w4 | w5) | (w6 | w7);
+            if (acc != 0) {
+                return false;
+            }
+        }
+        while (p + 8 <= end) {
+            u64 w;
+            std::memcpy(&w, p, 8);
+            if (w != 0) {
+                return false;
+            }
+            p += 8;
+        }
+        while (p < end) {
+            if (*p++ != 0) {
+                return false;
+            }
+        }
+        offset = chunk_end;
+    }
+    return true;
+}
+
+} // Anonymous namespace
+
+bool IsGuestImageAllZero(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, size_t size) {
+    using namespace Common::Literals;
+    if (size == 0) {
+        return true;
+    }
+    if (gpu_memory.IsRangeUnbackedZero(gpu_addr, size)) {
+        return true;
+    }
+    std::vector<std::span<const u8>> spans;
+    if (!gpu_memory.CollectReadableHostSpans(gpu_addr, size, spans)) {
+        return false;
+    }
+    if (spans.empty()) {
+        return true;
+    }
+
+    // Fast 8-point probe across the mapped spans so real non-zero textures bail out immediately.
+    size_t total_mapped = 0;
+    for (const auto& s : spans) {
+        total_mapped += s.size();
+    }
+    constexpr size_t NumProbes = 8;
+    for (size_t probe = 0; probe < NumProbes; ++probe) {
+        const size_t target = (probe * total_mapped) / NumProbes;
+        size_t acc = 0;
+        for (const auto& s : spans) {
+            if (target < acc + s.size()) {
+                const size_t off = target - acc;
+                if (off + sizeof(u64) <= s.size()) {
+                    u64 w;
+                    std::memcpy(&w, s.data() + off, sizeof(u64));
+                    if (w != 0) {
+                        return false;
+                    }
+                } else if (s[off] != 0) {
+                    return false;
+                }
+                break;
+            }
+            acc += s.size();
+        }
+    }
+
+    constexpr size_t ChunkBytes = 256_KiB;
+    constexpr size_t MaxHelpers = 7;
+    std::vector<std::span<const u8>> chunks;
+    chunks.reserve(Common::DivCeil(total_mapped, ChunkBytes) + spans.size());
+    for (const auto& s : spans) {
+        for (size_t off = 0; off < s.size(); off += ChunkBytes) {
+            chunks.push_back(s.subspan(off, (std::min)(ChunkBytes, s.size() - off)));
+        }
+    }
+    std::atomic<size_t> next_chunk{0};
+    std::atomic<bool> found_nonzero{false};
+    const auto scan = [&] {
+        for (;;) {
+            if (found_nonzero.load(std::memory_order_relaxed)) {
+                return;
+            }
+            const size_t idx = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= chunks.size()) {
+                return;
+            }
+            if (!IsSpanAllZero(chunks[idx].data(), chunks[idx].size(), found_nonzero)) {
+                found_nonzero.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+    std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+    size_t queued = 0;
+    auto& workers = Tegra::Texture::GetThreadWorkers();
+    while (queued < MaxHelpers && queued + 1 < chunks.size() &&
+           workers.TryQueueWork([&] {
+               scan();
+               helpers.count_down();
+           })) {
+        ++queued;
+    }
+    helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+    scan();
+    helpers.wait();
+    return !found_nonzero.load(std::memory_order_relaxed);
+}
+
+void ReadBlockParallel(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, void* dst,
+                       size_t size) {
+    using namespace Common::Literals;
+    constexpr size_t MinBytes = 1_MiB;
+    constexpr size_t ChunkBytes = 256_KiB;
+    constexpr size_t MaxHelpers = 7;
+    if (size < MinBytes) {
+        gpu_memory.ReadBlockUnsafe(gpu_addr, dst, size);
+        return;
+    }
+    const size_t num_chunks = Common::DivCeil(size, ChunkBytes);
+    if (num_chunks < 2) {
+        gpu_memory.ReadBlockUnsafe(gpu_addr, dst, size);
+        return;
+    }
+    auto* const out = static_cast<u8*>(dst);
+    std::atomic<size_t> next_chunk{0};
+    const auto run = [&] {
+        for (;;) {
+            const size_t chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (chunk >= num_chunks) {
+                return;
+            }
+            const size_t offset = chunk * ChunkBytes;
+            const size_t len = (std::min)(ChunkBytes, size - offset);
+            gpu_memory.ReadBlockUnsafe(gpu_addr + offset, out + offset, len);
+        }
+    };
+    std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+    size_t queued = 0;
+    auto& workers = Tegra::Texture::GetThreadWorkers();
+    while (queued < MaxHelpers && queued + 1 < num_chunks &&
+           workers.TryQueueWork([&] {
+               run();
+               helpers.count_down();
+           })) {
+        ++queued;
+    }
+    helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+    run();
+    helpers.wait();
+}
+
+bool TryReadSingleSlice3D(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                          const ImageInfo& info, size_t guest_size_bytes,
+                          Common::ScratchBuffer<u8>& compact_swizzle) {
+    if (info.type != ImageType::e3D || info.size.depth != 1 || info.resources.levels != 1 ||
+        info.resources.layers != 1 || info.block.depth == 0 || info.num_samples != 1) {
+        return false;
+    }
+    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const Extent3D num_tiles = AdjustTileSize(info.size, tile_size);
+    const Extent3D block = AdjustMipBlockSize(num_tiles, level_info.block, 0, level_info.num_levels);
+    if (block.depth == 0) {
+        return false;
+    }
+    const Extent2D gob = GobSize(bpp_log2, info.block.height, info.tile_width_spacing);
+    const u32 orig_alignment = StrideAlignment(num_tiles, info.block, gob, bpp_log2);
+    Extent3D compact_block = info.block;
+    compact_block.depth = 0;
+    if (StrideAlignment(num_tiles, compact_block, gob, bpp_log2) != orig_alignment) {
+        return false;
+    }
+    const u32 stride = Common::AlignUpLog2(num_tiles.width, orig_alignment) << bpp_log2;
+    const u32 gobs_in_x = Common::DivCeilLog2(stride, GOB_SIZE_X_SHIFT);
+    const u32 num_bands = Common::DivCeilLog2(num_tiles.height, block.height + GOB_SIZE_Y_SHIFT);
+    const size_t gob_col_bytes = size_t{GOB_SIZE} << block.height;
+    const size_t gob_col_stride = gob_col_bytes << block.depth;
+    const size_t num_cols = size_t{num_bands} * gobs_in_x;
+    if (num_cols == 0 || num_cols * gob_col_stride > guest_size_bytes) {
+        return false;
+    }
+    const size_t compact_bytes = num_cols * gob_col_bytes;
+    compact_swizzle.resize_destructive(compact_bytes);
+    u8* const dst = compact_swizzle.data();
+    // Parallelize across GOB columns when reading >= 512 KiB of active slice bytes.
+    if (compact_bytes >= (size_t{512} << 10) && num_cols >= 16) {
+        constexpr size_t MaxHelpers = 7;
+        const size_t cols_per_task = (std::max)(size_t{1}, num_cols / 16);
+        const size_t num_tasks = Common::DivCeil(num_cols, cols_per_task);
+        std::atomic<size_t> next_task{0};
+        const auto run = [&] {
+            for (;;) {
+                const size_t task = next_task.fetch_add(1, std::memory_order_relaxed);
+                if (task >= num_tasks) {
+                    return;
+                }
+                const size_t c0 = task * cols_per_task;
+                const size_t c1 = (std::min)(c0 + cols_per_task, num_cols);
+                for (size_t c = c0; c < c1; ++c) {
+                    gpu_memory.ReadBlockUnsafe(gpu_addr + c * gob_col_stride,
+                                               dst + c * gob_col_bytes, gob_col_bytes);
+                }
+            }
+        };
+        std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+        size_t queued = 0;
+        auto& workers = Tegra::Texture::GetThreadWorkers();
+        while (queued < MaxHelpers && queued + 1 < num_tasks &&
+               workers.TryQueueWork([&] {
+                   run();
+                   helpers.count_down();
+               })) {
+            ++queued;
+        }
+        helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+        run();
+        helpers.wait();
+    } else {
+        for (size_t c = 0; c < num_cols; ++c) {
+            gpu_memory.ReadBlockUnsafe(gpu_addr + c * gob_col_stride, dst + c * gob_col_bytes,
+                                       gob_col_bytes);
+        }
+    }
+    return true;
+}
+
+namespace {
+
+void ParallelUnswizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
+                              u32 width, u32 height, u32 depth, u32 block_height, u32 block_depth,
+                              u32 stride_alignment, bool native_tiling) {
+    using namespace Common::Literals;
+    const size_t pitch = size_t{width} * bytes_per_pixel;
+    const size_t slice_host_bytes = pitch * height;
+    const size_t total_host_bytes = slice_host_bytes * depth;
+    const u32 stride = Common::AlignUpLog2(width, stride_alignment) * bytes_per_pixel;
+    const u32 gobs_in_x = Common::DivCeilLog2(stride, GOB_SIZE_X_SHIFT);
+    const size_t block_size = size_t{gobs_in_x} << (GOB_SIZE_SHIFT + block_height + block_depth);
+
+    if (depth == 1 && block_depth == 0 && total_host_bytes >= 2_MiB) {
+        const u32 band_rows = GOB_SIZE_Y << block_height;
+        const u32 num_bands = Common::DivCeil(height, band_rows);
+        const size_t total_guest_bytes = size_t{num_bands} * block_size;
+        if (num_bands >= 2 && input.size() >= total_guest_bytes &&
+            output.size() >= total_host_bytes) {
+            constexpr size_t MaxHelpers = 7;
+            const u32 bands_per_task = (std::max)(1U, num_bands / 16U);
+            const u32 num_tasks = Common::DivCeil(num_bands, bands_per_task);
+            std::atomic<u32> next_task{0};
+            const auto run = [&] {
+                for (;;) {
+                    const u32 task = next_task.fetch_add(1, std::memory_order_relaxed);
+                    if (task >= num_tasks) {
+                        return;
+                    }
+                    const u32 b0 = task * bands_per_task;
+                    const u32 b1 = (std::min)(b0 + bands_per_task, num_bands);
+                    const u32 first_row = b0 * band_rows;
+                    const u32 rows = (std::min)(height - first_row, (b1 - b0) * band_rows);
+                    UnswizzleTexture(
+                        output.subspan(size_t{first_row} * pitch, size_t{rows} * pitch),
+                        input.subspan(size_t{b0} * block_size, size_t{b1 - b0} * block_size),
+                        bytes_per_pixel, width, rows, 1, block_height, 0, stride_alignment,
+                        native_tiling);
+                }
+            };
+            std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+            size_t queued = 0;
+            auto& workers = Tegra::Texture::GetThreadWorkers();
+            while (queued < MaxHelpers && queued + 1 < num_tasks &&
+                   workers.TryQueueWork([&] {
+                       run();
+                       helpers.count_down();
+                   })) {
+                ++queued;
+            }
+            helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+            run();
+            helpers.wait();
+            return;
+        }
+    } else if (depth > 1 && total_host_bytes >= 4_MiB) {
+        const u32 group_slices = 1U << block_depth;
+        const u32 num_groups = Common::DivCeil(depth, group_slices);
+        const size_t slice_guest_bytes =
+            size_t{Common::DivCeilLog2(height, block_height + GOB_SIZE_Y_SHIFT)} * block_size;
+        const size_t total_guest_bytes = size_t{num_groups} * slice_guest_bytes;
+        if (num_groups >= 2 && input.size() >= total_guest_bytes &&
+            output.size() >= total_host_bytes) {
+            constexpr size_t MaxHelpers = 7;
+            std::atomic<u32> next_group{0};
+            const auto run = [&] {
+                for (;;) {
+                    const u32 g = next_group.fetch_add(1, std::memory_order_relaxed);
+                    if (g >= num_groups) {
+                        return;
+                    }
+                    const u32 first_slice = g * group_slices;
+                    const u32 slices = (std::min)(depth - first_slice, group_slices);
+                    UnswizzleTexture(
+                        output.subspan(size_t{first_slice} * slice_host_bytes,
+                                       size_t{slices} * slice_host_bytes),
+                        input.subspan(size_t{g} * slice_guest_bytes, slice_guest_bytes),
+                        bytes_per_pixel, width, height, slices, block_height, block_depth,
+                        stride_alignment, native_tiling);
+                }
+            };
+            std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+            size_t queued = 0;
+            auto& workers = Tegra::Texture::GetThreadWorkers();
+            while (queued < MaxHelpers && queued + 1 < num_groups &&
+                   workers.TryQueueWork([&] {
+                       run();
+                       helpers.count_down();
+                   })) {
+                ++queued;
+            }
+            helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+            run();
+            helpers.wait();
+            return;
+        }
+    }
+
+    UnswizzleTexture(output, input, bytes_per_pixel, width, height, depth, block_height,
+                     block_depth, stride_alignment, native_tiling);
+}
+
+} // Anonymous namespace
 
 boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
@@ -985,6 +1425,57 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(
             AdjustMipBlockSize(num_tiles, level_info.block, level, level_info.num_levels);
         const u32 stride_alignment = StrideAlignment(num_tiles, info.block, gob, bpp_log2);
         size_t guest_layer_offset = 0;
+        const size_t total_level_host_bytes =
+            size_t{host_bytes_per_layer} * static_cast<size_t>(info.resources.layers);
+        const bool can_parallel_layers =
+            info.resources.layers >= 4 && total_level_host_bytes >= (size_t{2} << 20) &&
+            guest_offset + static_cast<size_t>(info.resources.layers - 1) * layer_stride +
+                    level_sizes[level] <=
+                input.size() &&
+            host_offset + total_level_host_bytes <= output.size();
+        if (can_parallel_layers) {
+            constexpr size_t MaxHelpers = 7;
+            const u32 num_layers_u32 = static_cast<u32>(info.resources.layers);
+            const u32 layers_per_task = (std::max)(1U, num_layers_u32 / 16U);
+            const u32 num_tasks = Common::DivCeil(num_layers_u32, layers_per_task);
+            std::atomic<u32> next_task{0};
+            const auto run_layers = [&] {
+                for (;;) {
+                    const u32 task = next_task.fetch_add(1, std::memory_order_relaxed);
+                    if (task >= num_tasks) {
+                        return;
+                    }
+                    const u32 l0 = task * layers_per_task;
+                    const u32 l1 = (std::min)(l0 + layers_per_task, num_layers_u32);
+                    for (u32 layer = l0; layer < l1; ++layer) {
+                        const std::span<u8> dst = output.subspan(
+                            host_offset + size_t{layer} * host_bytes_per_layer,
+                            host_bytes_per_layer);
+                        const std::span<const u8> src = input.subspan(
+                            guest_offset + size_t{layer} * layer_stride, level_sizes[level]);
+                        UnswizzleTexture(dst, src, 1U << bpp_log2, num_tiles.width,
+                                         num_tiles.height, num_tiles.depth, block.height,
+                                         block.depth, stride_alignment, info.native_tiling);
+                    }
+                }
+            };
+            std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+            size_t queued = 0;
+            auto& workers = Tegra::Texture::GetThreadWorkers();
+            while (queued < MaxHelpers && queued + 1 < num_tasks &&
+                   workers.TryQueueWork([&] {
+                       run_layers();
+                       helpers.count_down();
+                   })) {
+                ++queued;
+            }
+            helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+            run_layers();
+            helpers.wait();
+            host_offset += static_cast<u32>(total_level_host_bytes);
+            guest_offset += level_sizes[level];
+            continue;
+        }
 
         for (s32 layer = 0; layer < info.resources.layers; ++layer) {
             const std::span<u8> dst = output.subspan(host_offset);
@@ -995,9 +1486,9 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(
                     dst.first(host_bytes_per_layer), src.first(level_sizes[level]), 1U << bpp_log2,
                     num_tiles.width, num_tiles.height, num_tiles.depth, block.height, block.depth,
                     stride_alignment, info.native_tiling, Nx2Perf::Verify())) {
-                UnswizzleTexture(dst, src, 1U << bpp_log2, num_tiles.width, num_tiles.height,
-                                 num_tiles.depth, block.height, block.depth, stride_alignment,
-                                 info.native_tiling);
+                ParallelUnswizzleTexture(dst, src, 1U << bpp_log2, num_tiles.width,
+                                         num_tiles.height, num_tiles.depth, block.height,
+                                         block.depth, stride_alignment, info.native_tiling);
             }
             guest_layer_offset += layer_stride;
             host_offset += host_bytes_per_layer;
@@ -1337,14 +1828,74 @@ UnswizzlePlan PlanUnswizzleImageRows(
 
 void ExecuteUnswizzlePlan(Tegra::MemoryManager& gpu_memory, const UnswizzlePlan& plan,
                          std::span<u8> output) {
-    std::vector<u8> run;
+    using namespace Common::Literals;
+    if (plan.runs.empty()) {
+        return;
+    }
+    const u32 bpp = 1U << plan.bpp_log2;
+    if (plan.runs.size() >= 2 && plan.total_host_bytes >= 2_MiB) {
+        std::vector<const u8*> spans(plan.runs.size(), nullptr);
+        for (size_t i = 0; i < plan.runs.size(); ++i) {
+            const auto& r = plan.runs[i];
+            spans[i] = gpu_memory.GetSpan(r.src_addr, r.guest_bytes);
+        }
+        constexpr size_t MaxHelpers = 7;
+        std::atomic<size_t> next_idx{0};
+        const auto run_all = [&] {
+            thread_local Common::ScratchBuffer<u8> local_scratch;
+            for (;;) {
+                const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= plan.runs.size()) {
+                    return;
+                }
+                const auto& r = plan.runs[idx];
+                if (const u8* const ptr = spans[idx]) {
+                    Tegra::Texture::UnswizzleTexture(
+                        output.subspan(r.host_offset, r.host_bytes),
+                        std::span<const u8>{ptr, r.guest_bytes}, bpp, r.run_tiles, r.tile_rows, 1,
+                        r.block.height, r.block.depth, r.run_alignment, plan.native_tiling);
+                } else {
+                    local_scratch.resize_destructive(r.guest_bytes);
+                    gpu_memory.ReadBlockUnsafe(r.src_addr, local_scratch.data(), r.guest_bytes);
+                    Tegra::Texture::UnswizzleTexture(
+                        output.subspan(r.host_offset, r.host_bytes),
+                        std::span<const u8>{local_scratch.data(), r.guest_bytes}, bpp, r.run_tiles,
+                        r.tile_rows, 1, r.block.height, r.block.depth, r.run_alignment,
+                        plan.native_tiling);
+                }
+            }
+        };
+        std::latch helpers{static_cast<std::ptrdiff_t>(MaxHelpers)};
+        size_t queued = 0;
+        auto& workers = Tegra::Texture::GetThreadWorkers();
+        while (queued < MaxHelpers && queued + 1 < plan.runs.size() &&
+               workers.TryQueueWork([&] {
+                   run_all();
+                   helpers.count_down();
+               })) {
+            ++queued;
+        }
+        helpers.count_down(static_cast<std::ptrdiff_t>(MaxHelpers - queued));
+        run_all();
+        helpers.wait();
+        return;
+    }
+
+    Common::ScratchBuffer<u8> scratch;
     for (const auto& r : plan.runs) {
-        run.resize(r.guest_bytes);
-        gpu_memory.ReadBlockUnsafe(r.src_addr, run.data(), r.guest_bytes);
-        Tegra::Texture::UnswizzleTexture(output.subspan(r.host_offset, r.host_bytes),
-                                         run, 1U << plan.bpp_log2, r.run_tiles, r.tile_rows, 1,
-                                         r.block.height, r.block.depth, r.run_alignment,
-                                         plan.native_tiling);
+        if (const u8* ptr = gpu_memory.GetSpan(r.src_addr, r.guest_bytes)) {
+            ParallelUnswizzleTexture(output.subspan(r.host_offset, r.host_bytes),
+                                     std::span<const u8>{ptr, r.guest_bytes}, bpp, r.run_tiles,
+                                     r.tile_rows, 1, r.block.height, r.block.depth,
+                                     r.run_alignment, plan.native_tiling);
+            continue;
+        }
+        scratch.resize_destructive(r.guest_bytes);
+        gpu_memory.ReadBlockUnsafe(r.src_addr, scratch.data(), r.guest_bytes);
+        ParallelUnswizzleTexture(output.subspan(r.host_offset, r.host_bytes),
+                                 std::span<const u8>{scratch.data(), r.guest_bytes}, bpp,
+                                 r.run_tiles, r.tile_rows, 1, r.block.height, r.block.depth,
+                                 r.run_alignment, plan.native_tiling);
     }
 }
 
@@ -1514,19 +2065,63 @@ Extent3D MipBlockSize(const ImageInfo& info, u32 level) {
     return AdjustMipBlockSize(num_tiles, level_info.block, level, level_info.num_levels);
 }
 
+size_t WholeImageSliceCount(const ImageInfo& info) noexcept {
+    if (info.type == ImageType::e2D) {
+        return static_cast<size_t>(info.resources.levels * info.resources.layers);
+    }
+    if (info.type == ImageType::e3D && info.resources.layers == 1) {
+        size_t slices = 0;
+        for (s32 level = 0; level < info.resources.levels; ++level) {
+            slices += MipSize(info.size, static_cast<u32>(level)).depth;
+        }
+        return slices;
+    }
+    return 0;
+}
+
 void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
                                   std::span<const ImageCopy> copies, std::span<u8> written) {
     constexpr ImageFlagBits excluded = ImageFlagBits::Rescaled | ImageFlagBits::TrimmedLevels |
                                        ImageFlagBits::Unbacked | ImageFlagBits::UnwrittenSparse |
                                        ImageFlagBits::SparseLayers | ImageFlagBits::SparseTiles;
-    if (dst.info.type != ImageType::e2D || src.info.type != ImageType::e2D ||
-        src.info.format != dst.info.format || src.info.astc_opaque != dst.info.astc_opaque ||
+    const bool both_2d = dst.info.type == ImageType::e2D && src.info.type == ImageType::e2D;
+    const bool both_3d = dst.info.type == ImageType::e3D && src.info.type == ImageType::e3D &&
+                         dst.info.resources.layers == 1;
+    if ((!both_2d && !both_3d) || src.info.format != dst.info.format ||
+        src.info.astc_opaque != dst.info.astc_opaque ||
         True((src.flags | dst.flags) & excluded)) {
         return;
     }
     // Alias copies count a compressed extent in blocks, but the backends copy it as texels, so
     // such a copy writes only part of the image.
     if (DefaultBlockWidth(dst.info.format) != 1 || DefaultBlockHeight(dst.info.format) != 1) {
+        return;
+    }
+    if (both_3d) {
+        for (const ImageCopy& copy : copies) {
+            const s32 level = copy.dst_subresource.base_level;
+            if (level < 0 || level >= dst.info.resources.levels) {
+                continue;
+            }
+            const Extent3D size = MipSize(dst.info.size, static_cast<u32>(level));
+            if (copy.dst_offset.x != 0 || copy.dst_offset.y != 0 || copy.extent.width < size.width ||
+                copy.extent.height < size.height) {
+                continue;
+            }
+            size_t level_base = 0;
+            for (s32 prev = 0; prev < level; ++prev) {
+                level_base += MipSize(dst.info.size, static_cast<u32>(prev)).depth;
+            }
+            const s32 first = (std::max)(copy.dst_offset.z, 0);
+            const s32 last = (std::min)(copy.dst_offset.z + static_cast<s32>(copy.extent.depth),
+                                        static_cast<s32>(size.depth));
+            for (s32 z = first; z < last; ++z) {
+                const size_t idx = level_base + static_cast<size_t>(z);
+                if (idx < written.size()) {
+                    written[idx] = 1;
+                }
+            }
+        }
         return;
     }
     const s32 layers = dst.info.resources.layers;
@@ -1551,8 +2146,11 @@ void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
 
 bool CopiesWriteWholeImage(const ImageBase& dst, const ImageBase& src,
                            std::span<const ImageCopy> copies) {
-    std::vector<u8> written(
-        static_cast<size_t>(dst.info.resources.levels * dst.info.resources.layers));
+    const size_t count = WholeImageSliceCount(dst.info);
+    if (count == 0) {
+        return false;
+    }
+    std::vector<u8> written(count);
     MarkSubresourcesWrittenWhole(dst, src, copies, written);
     return std::ranges::all_of(written, [](u8 whole) { return whole != 0; });
 }

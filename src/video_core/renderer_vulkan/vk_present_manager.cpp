@@ -270,7 +270,9 @@ Frame* PresentManager::GetRenderFrame() {
     free_queue.pop_front();
 
     // Wait for the presentation to be finished so all frame resources are free
-    frame->present_done.Wait();
+    if (frame->present_done.Wait() == VK_ERROR_DEVICE_LOST) {
+        device.ReportLoss();
+    }
     blocked_time.fetch_add((std::chrono::steady_clock::now() - waiting).count(),
                            std::memory_order_relaxed);
     frame->present_done.Reset();
@@ -454,6 +456,9 @@ void PresentManager::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
+    if (Settings::values.pin_gpu_threads.GetValue()) {
+        Common::PinCurrentThread(Common::PinnedRole::GuestCore);
+    }
     while (!token.stop_requested()) {
         std::unique_lock lock{queue_mutex};
         // Wait for presentation frames
@@ -593,7 +598,7 @@ void PresentManager::DiscardFrame(Frame* frame) {
                 // Both are made before either is replaced: a creation that throws leaves the frame
                 // as it was, so a retry can still submit it.
                 auto& dld = device.GetLogical();
-                vk::Semaphore render_ready = dld.CreateSemaphore({
+                vk::Semaphore fresh_render_ready = dld.CreateSemaphore({
                     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
                     .pNext = nullptr,
                     .flags = 0,
@@ -603,7 +608,7 @@ void PresentManager::DiscardFrame(Frame* frame) {
                     .pNext = nullptr,
                     .flags = VK_FENCE_CREATE_SIGNALED_BIT,
                 });
-                frame->render_ready = std::move(render_ready);
+                frame->render_ready = std::move(fresh_render_ready);
                 frame->present_done = std::move(present_done);
                 return;
             }

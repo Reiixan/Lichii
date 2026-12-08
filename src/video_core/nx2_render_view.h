@@ -98,9 +98,13 @@ struct EngineValues {
 
 /// One draw's update of the view, by value.
 struct Packet {
+    /// Not value-initialized: the small vectors' inline storage stays untouched.
+    Packet() {}
+
     std::vector<u32> seed; ///< the whole register file, when the view starts over
-    boost::container::small_vector<RegPair, 16> words;
-    std::vector<BindValue> binds;
+    // Inline sizes that hold a typical draw's update: the back packs one per draw.
+    boost::container::small_vector<RegPair, 32> words;
+    boost::container::small_vector<BindValue, 8> binds;
     Flags consumed; ///< forwarded flags the previous draw cleared
     Flags raised;
     Flags cleared;
@@ -150,24 +154,57 @@ inline constexpr std::array<u64, NumRegs / 64> KeyMask = [] {
     return mask;
 }();
 
+using KeyMaskArray = std::array<u64, NumRegs / 64>;
+
 /// The back's side for one 3D engine (Maxwell3D::render_view_writes).
 class Writes {
 public:
     explicit Writes(Maxwell3D& engine);
     ~Writes();
 
+    void SetKeyMask(const KeyMaskArray& mask) noexcept {
+        key_mask = mask;
+        key_words_written = true;
+    }
+
     void Note(u32 index) noexcept {
         if (index < NumRegs) {
-            const u64 bit = u64{1} << (index % 64);
-            dirty[index / 64] |= WatchMask[index / 64] & bit;
-            key_dirty |= KeyMask[index / 64] & bit;
+            const u32 word = index >> 6;
+            const u64 bit = u64{1} << (index & 63);
+            const u64 masked = WatchMask[word] & bit;
+            if (masked != 0) {
+                dirty[word] |= masked;
+                dirty_words_mask |= u64{1} << word;
+                key_dirty |= key_mask[word] & bit;
+            }
         }
+    }
+    /// Tight per-register note used by Maxwell3D::StoreStateRegisters across a validated block:
+    /// accumulates `dirty_words` and `key_dirty` in local registers and commits them once.
+    template <typename Range>
+    void NoteUncheckedBatch(const Range& writes) noexcept {
+        u64 words_mask = dirty_words_mask;
+        u64 key = key_dirty;
+        for (const u64 write : writes) {
+            const u32 index = static_cast<u32>(write);
+            const u32 word = index >> 6;
+            const u64 bit = u64{1} << (index & 63);
+            const u64 masked = WatchMask[word] & bit;
+            if (masked != 0) {
+                dirty[word] |= masked;
+                words_mask |= u64{1} << word;
+                key |= key_mask[word] & bit;
+            }
+        }
+        dirty_words_mask = words_mask;
+        key_dirty = key;
     }
     void NoteBind(size_t stage, u32 slot) noexcept;
 
     /// At a draw: what the view needs to match the engine now. With `events` (unlend) the flags
     /// set on the engine are raised on the view, the caller clearing what GPURender consumes.
     [[nodiscard]] Packet Pack(Maxwell3D& engine, bool events = false);
+    void PackInto(Maxwell3D& engine, bool events, Packet& packet);
     /// After the draw: the forwarded flags it cleared go in the next packet.
     void DrawDone(const Maxwell3D& engine);
 
@@ -186,7 +223,10 @@ public:
 
 private:
     std::unique_ptr<Maxwell3D> view;
+    static_assert(NumRegs / 64 <= 64);
     std::array<u64, NumRegs / 64> dirty{};
+    KeyMaskArray key_mask{KeyMask};
+    u64 dirty_words_mask{}; ///< Non-zero words in `dirty` (bit w => dirty[w] != 0)
     u64 key_dirty{}; ///< KeyMask words noted since the last Pack (any bits)
     std::array<u64, 2> binds{};
     Flags after;

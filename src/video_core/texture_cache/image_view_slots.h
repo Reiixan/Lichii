@@ -19,6 +19,7 @@ public:
     ImageViewSlots() = default;
     explicit ImageViewSlots(const GenerationAllocator& allocator) : generations(allocator) {}
 
+    using Base::contains;
     using Base::operator[];
 
     template <typename... Args>
@@ -38,6 +39,12 @@ public:
     void erase(ImageViewId id) noexcept {
         ++generations[id.Value()];
         Base::erase(id);
+    }
+
+    void BumpGeneration(ImageViewId id) noexcept {
+        if (id.Value() < generations.size()) {
+            ++generations[id.Value()];
+        }
     }
 
     [[nodiscard]] u32 Generation(ImageViewId id) const noexcept {

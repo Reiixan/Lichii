@@ -5,6 +5,7 @@
 
 #include <QApplication>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QGridLayout>
 #include <QKeyEvent>
 #include <QMainWindow>
@@ -16,12 +17,14 @@
 #include <QStackedLayout>
 #include <QVBoxLayout>
 #include <QWindow>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QtMath>
 
 #include "lichii/game/artwork_image.h"
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/search_field.h"
+#include "lichii/spotlight/dither.h"
 #include "lichii/spotlight/hero.h"
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/launcher.h"
@@ -33,32 +36,21 @@
 #include "qt_common/config/uisettings.h"
 
 namespace Spotlight {
-namespace {
 
-QPixmap DitherBackdrop(const QImage& image) {
-    // Spread 16-bit channel rounding across a small tile instead of making bands.
-    constexpr int bayer[4][4] = {
-        {0, 8, 2, 10},
-        {12, 4, 14, 6},
-        {3, 11, 1, 9},
-        {15, 7, 13, 5},
-    };
-    QImage result(image.size(), QImage::Format_RGB32);
-    result.setDevicePixelRatio(image.devicePixelRatio());
-    for (int y = 0; y < result.height(); ++y) {
-        const auto* source = reinterpret_cast<const QRgba64*>(image.constScanLine(y));
-        auto* target = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < result.width(); ++x) {
-            const int bias = bayer[y % 4][x % 4] * 16 + 8;
-            const QRgba64 pixel = source[x];
-            target[x] = qRgb((pixel.red() + bias) / 257, (pixel.green() + bias) / 257,
-                             (pixel.blue() + bias) / 257);
-        }
-    }
-    return QPixmap::fromImage(std::move(result));
-}
-
-} // namespace
+// Everything a backdrop shows, captured on the GUI thread so it can be painted on another.
+struct Launcher::BackdropScene {
+    QSize pixels;
+    qreal ratio;
+    QImage art;
+    QColor tint;
+    QImage icon;
+    QRectF icon_target;
+    QRect hero;
+    bool light;
+    QColor window;
+    QColor window_bottom;
+    QColor scrim;
+};
 
 Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* placeholder,
                    RunningTitleBar* running_title_, const PlayTime::PlayTimeManager& playtime_,
@@ -69,6 +61,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
       library_stack(new QStackedLayout), pin_menu(new QAction(tr("Show menu bar\tAlt"), this)) {
     setObjectName(QStringLiteral("spotlightLauncher"));
     setAttribute(Qt::WA_OpaquePaintEvent);
+    backdrop_pool.setMaxThreadCount(1);
     InstallMenuStyle(*qApp);
     QPixmapCache::setCacheLimit(std::max(QPixmapCache::cacheLimit(), 64 * 1024));
     auto* add = new Menu(this);
@@ -97,7 +90,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     more->AddSharedMenu(actions.tools, Icon(u"wrench", Color::MenuInk, 16));
     more->AddSharedMenu(actions.multiplayer, Icon(u"users", Color::MenuInk, 16));
     more->AddSharedMenu(actions.help, Icon(u"question", Color::MenuInk, 16));
-    if constexpr (ClientFrame) {
+    if constexpr (HiddenMenuBar) {
         more->addSeparator();
         pin_menu->setCheckable(true);
         pin_menu->setChecked(UISettings::values.show_menu_bar.GetValue());
@@ -111,7 +104,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
             temporary_menu = false;
             UpdateChrome();
         });
-        if constexpr (!NativeMainWindowFrame) {
+        if (ClientFrame()) {
             edges = new FrameEdges(owner);
         }
         qApp->installEventFilter(this);
@@ -145,6 +138,8 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     connect(hero, &Hero::PlayRequested, games, &GameList::PlaySelected);
     connect(hero, &Hero::MenuRequested, games, &GameList::ShowSelectedGameMenu);
     connect(hero, &Hero::AddDirectoryRequested, games, &GameList::AddDirectory);
+    connect(hero, &Hero::HeightDragged, this, &Launcher::SetBannerHeight);
+    connect(hero, &Hero::HeightReset, this, [this] { SetBannerHeight(0); });
     connect(library, &LibraryHeader::SortChanged, games, &GameList::SetLibrarySort);
     connect(games, &GameList::LibraryChanged, this, &Launcher::UpdateSelection);
     connect(games, &GameList::LibrarySortChanged, library, &LibraryHeader::SetSortLabel);
@@ -166,7 +161,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
 }
 
 Launcher::~Launcher() {
-    if constexpr (ClientFrame) {
+    if constexpr (HiddenMenuBar) {
         qApp->removeEventFilter(this);
     }
 }
@@ -197,11 +192,11 @@ void Launcher::SetInlineFullscreen(bool fullscreen) {
 }
 
 void Launcher::UpdateChrome() {
-    if constexpr (ClientFrame) {
+    if constexpr (HiddenMenuBar) {
         running_title->setVisible(inline_emulation && !inline_fullscreen);
         owner->menuBar()->setVisible(!inline_fullscreen &&
                                      (pin_menu->isChecked() || temporary_menu));
-        if constexpr (!NativeMainWindowFrame) {
+        if (edges) {
             edges->setGeometry(owner->rect());
             edges->setVisible(!inline_fullscreen && !owner->isFullScreen() &&
                               !owner->isMaximized());
@@ -286,7 +281,8 @@ void Launcher::UpdateSelection(const QModelIndex& game, int count) {
     }
     const u64 id = game.data(GameListItemPath::ProgramIdRole).toULongLong();
     if (game.isValid()) {
-        hero->SetGame(title, Lichii::PlatformOf(game), playtime.GetPlayTime(id), id);
+        hero->SetGame(title, Lichii::PlatformOf(game), playtime.GetPlayTime(id), id,
+                      game.data(GameListItemPath::VersionRole).toString());
     } else {
         hero->SetEmpty(library_available, count == 0 && !games->IsPopulating());
     }
@@ -306,46 +302,110 @@ void Launcher::UpdateSelection(const QModelIndex& game, int count) {
 void Launcher::ShowArt(const QImage& image, const QColor& color) {
     art = image;
     tint = color;
-    previous_backdrop = backdrop;
-    backdrop = {};
-    fade.stop();
-    fade.start();
+    ++scene;
+    // A hidden launcher renders when it paints again, with the hero laid out.
+    if (!backdrop.isNull() && isVisible()) {
+        RequestBackdrop();
+    }
 }
 
-QPixmap Launcher::RenderBackdrop(const QSize& pixels, qreal ratio, const QImage& image,
-                                 const QColor& color, const QPixmap& icon) const {
-    QImage composite(pixels, QImage::Format_RGBX64);
+QRect Launcher::HeroArea() const {
+    return hero->isVisibleTo(this) ? hero->geometry() : QRect{};
+}
+
+Launcher::BackdropScene Launcher::Scene(QSize pixels, qreal ratio) const {
+    BackdropScene out{
+        .pixels = pixels,
+        .ratio = ratio,
+        .art = art,
+        .tint = tint,
+        .hero = HeroArea(),
+        .light = IsLight(),
+        .window = Color::Window(),
+        .window_bottom = Color::WindowBottom(),
+        .scrim = Color::Scrim(),
+    };
+    const qreal width = pixels.width() / ratio;
+    if (!out.hero.isNull() && art.isNull() && !fallback_art.isNull() && width >= 720) {
+        const qreal side = std::min(out.hero.height() * 0.76, width * 0.27);
+        out.icon = fallback_art.toImage();
+        out.icon_target =
+            QRectF(width * 0.94 - side, out.hero.y() + (out.hero.height() - side) / 2, side, side);
+    }
+    return out;
+}
+
+void Launcher::RequestBackdrop() {
+    if (rendering) {
+        // The render in flight asks for the newest scene and size when it lands.
+        return;
+    }
+    rendering = true;
+    const qreal ratio = devicePixelRatioF();
+    const QSize pixels(qCeil(width() * ratio), qCeil(height() * ratio));
+    BackdropScene next = Scene(pixels, ratio);
+    auto* watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this,
+            [this, watcher, rendered = scene, ratio, area = next.hero] {
+                watcher->deleteLater();
+                rendering = false;
+                QImage image = watcher->result();
+                if (image.isNull()) {
+                    return;
+                }
+                if (rendered < backdrop_scene) {
+                    update();
+                    return;
+                }
+                if (rendered != backdrop_scene) {
+                    previous_backdrop = backdrop;
+                    fade.stop();
+                    fade.start();
+                }
+                backdrop = std::move(image);
+                backdrop_scene = rendered;
+                backdrop_ratio = ratio;
+                backdrop_hero = area;
+                update();
+            });
+    watcher->setFuture(QtConcurrent::run(
+        &backdrop_pool, [scene = std::move(next)] { return RenderBackdrop(scene); }));
+}
+
+QImage Launcher::RenderBackdrop(const BackdropScene& scene) {
+    QImage composite(scene.pixels, QImage::Format_RGBX64);
     if (composite.isNull()) {
         return {};
     }
-    composite.setDevicePixelRatio(ratio);
-    composite.fill(Color::Window());
+    composite.setDevicePixelRatio(scene.ratio);
+    composite.fill(scene.window);
     QPainter painter(&composite);
     const QRectF surface(QPointF{}, composite.deviceIndependentSize());
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    const qreal hero_bottom = hero->isVisible() ? hero->geometry().bottom() + 1 : 0;
     const qreal left = surface.width() * 0.14;
-    const qreal art_height = std::min(surface.height(), hero_bottom + surface.height() * 0.32);
+    const qreal art_height =
+        std::min(surface.height(),
+                 (scene.hero.isNull() ? 0.0 : scene.hero.bottom() + 1.0) + surface.height() * 0.32);
     const QRectF bounds(left, 0, surface.width() - left, art_height);
-    if (!image.isNull()) {
-        painter.setOpacity(IsLight() ? 0.45 : 0.9);
-        HeroArt::Paint(painter, bounds, image);
+    if (!scene.art.isNull()) {
+        painter.setOpacity(scene.light ? 0.45 : 0.9);
+        HeroArt::Paint(painter, bounds, scene.art, scene.window);
         painter.setOpacity(1.0);
-    } else if (color.isValid()) {
-        painter.setOpacity(IsLight() ? 0.23 : 1.0);
-        painter.fillRect(bounds, color);
+    } else if (scene.tint.isValid()) {
+        painter.setOpacity(scene.light ? 0.23 : 1.0);
+        painter.fillRect(bounds, scene.tint);
         painter.setOpacity(1.0);
     }
     const QRectF edge(bounds.topLeft(), QSizeF(surface.width() * 0.25, bounds.height()));
     QLinearGradient edge_fade(edge.topLeft(), edge.topRight());
-    auto clear = Color::Window();
+    auto clear = scene.window;
     clear.setAlpha(0);
-    edge_fade.setColorAt(0, Color::Window());
+    edge_fade.setColorAt(0, scene.window);
     edge_fade.setColorAt(1, clear);
     painter.fillRect(edge, edge_fade);
 
-    const auto scrim = [](int opacity) {
-        QColor shade = Color::Scrim();
+    const auto scrim = [&scene](int opacity) {
+        QColor shade = scene.scrim;
         shade.setAlpha(opacity);
         return shade;
     };
@@ -358,57 +418,97 @@ QPixmap Launcher::RenderBackdrop(const QSize& pixels, qreal ratio, const QImage&
                        {0.14, scrim(0)},
                        {0.49, scrim(0)},
                        {0.70, scrim(0xed)},
-                       {1.0, Color::WindowBottom()}});
+                       {1.0, scene.window_bottom}});
     painter.fillRect(surface, vertical);
-    if (hero->isVisible() && image.isNull() && !icon.isNull() && surface.width() >= 720) {
-        const qreal side = std::min(hero->height() * 0.76, surface.width() * 0.27);
-        const QRectF target(surface.width() * 0.94 - side,
-                            hero->y() + (hero->height() - side) / 2, side, side);
-        painter.setOpacity(IsLight() ? 0.76 : 0.88);
-        ArtworkImage::PaintIcon(painter, target, icon, Radius::Tile);
+    if (!scene.icon.isNull()) {
+        painter.setOpacity(scene.light ? 0.76 : 0.88);
+        ArtworkImage::PaintIcon(painter, scene.icon_target, scene.icon, Radius::Tile);
     }
     painter.end();
-    return DitherBackdrop(composite);
+    return Dither(composite);
 }
 
 void Launcher::changeEvent(QEvent* event) {
     if (event->type() == QEvent::StyleChange) {
         fade.stop();
+        backdrop_scene = ++scene;
         backdrop = {};
         previous_backdrop = {};
+        setAttribute(Qt::WA_OpaquePaintEvent);
         update();
     }
     QWidget::changeEvent(event);
 }
 
+bool Launcher::event(QEvent* event) {
+    const bool result = QWidget::event(event);
+    if (event->type() == QEvent::Polish) {
+        // The style sheet's transparent background clears this, but the backdrop covers every
+        // pixel, so nothing behind the launcher needs painting.
+        setAttribute(Qt::WA_OpaquePaintEvent);
+    }
+    return result;
+}
+
 void Launcher::resizeEvent(QResizeEvent* event) {
-    const auto size = event->size();
-    hero->setVisible(size.height() >= 560);
-    hero->setMaximumHeight(
-        std::clamp(std::min(size.width() / 4, size.height() * 43 / 100), 235, 620));
+    LayoutHero();
     QWidget::resizeEvent(event);
+}
+
+// A dragged banner keeps its height up to two fifths of the launcher, so the library keeps room.
+int Launcher::BannerLimit() const {
+    return std::clamp(height() * 2 / 5, Hero::MinimumHeight, Hero::MaximumHeight);
+}
+
+void Launcher::SetBannerHeight(int height) {
+    UISettings::values.banner_height =
+        height == 0 ? u16{0}
+                    : static_cast<u16>(std::clamp(height, Hero::MinimumHeight, BannerLimit()));
+    LayoutHero();
+}
+
+void Launcher::LayoutHero() {
+    hero->setVisible(height() >= 560);
+    const int chosen = UISettings::values.banner_height.GetValue();
+    if (chosen != 0) {
+        hero->setFixedHeight(std::clamp(chosen, Hero::MinimumHeight, BannerLimit()));
+        return;
+    }
+    const int height_budget = 186 + (height() - 800) * 45 / 100;
+    hero->setMinimumHeight(0);
+    hero->setMaximumHeight(std::clamp(std::min(width() / 4, height_budget), 180, 260));
 }
 
 void Launcher::paintEvent(QPaintEvent*) {
     const qreal ratio = devicePixelRatioF();
     const QSize pixels(qCeil(width() * ratio), qCeil(height() * ratio));
-    const auto stale = [&](const QPixmap& pixmap) {
-        return pixmap.size() != pixels || pixmap.devicePixelRatio() != ratio;
-    };
-    if (stale(backdrop)) {
-        backdrop = RenderBackdrop(pixels, ratio, art, tint, fallback_art);
+    if (backdrop.isNull()) {
+        backdrop = RenderBackdrop(Scene(pixels, ratio));
+        backdrop_scene = scene;
+        backdrop_ratio = ratio;
+        backdrop_hero = HeroArea();
+    } else if (backdrop_scene != scene || backdrop.size() != pixels || backdrop_ratio != ratio ||
+               backdrop_hero != HeroArea()) {
+        // Until the new one lands, a resize stretches the old backdrop.
+        RequestBackdrop();
     }
     QPainter painter(this);
-    if (fade.state() == QAbstractAnimation::Running) {
-        if (stale(previous_backdrop)) {
-            previous_backdrop = RenderBackdrop(pixels, ratio, {}, {});
+    // Paint in device pixels, so a fractional scale copies the backdrop instead of resampling it.
+    painter.setTransform(QTransform::fromScale(1 / ratio, 1 / ratio));
+    const auto draw = [&](const QImage& image) {
+        if (image.size() == pixels) {
+            painter.drawImage(0, 0, image);
+        } else {
+            painter.drawImage(QRect(QPoint{}, pixels), image);
         }
-        painter.drawPixmap(0, 0, previous_backdrop);
+    };
+    if (fade.state() == QAbstractAnimation::Running && !previous_backdrop.isNull()) {
+        draw(previous_backdrop);
         painter.setOpacity(fade.currentValue().toReal());
     } else {
         previous_backdrop = {};
     }
-    painter.drawPixmap(0, 0, backdrop);
+    draw(backdrop);
 }
 
 } // namespace Spotlight

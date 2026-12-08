@@ -109,6 +109,22 @@ std::string DecodeVersion(u32 version) {
     return fmt::format("{}.{}.{}", version >> 16, (version >> 8) & 0xFF, version & 0xFF);
 }
 
+std::string PackageDisplayVersion(const NupContainer::PackageInfo& package) {
+    if (!package.display_version.empty()) {
+        return package.display_version;
+    }
+    constexpr auto offset = offsetof(FileSys::RawNACP, version_string);
+    constexpr auto size = sizeof(FileSys::RawNACP::version_string);
+    if (package.nacp.size() >= offset + size) {
+        auto version = Common::StringFromFixedZeroTerminatedBuffer(
+            reinterpret_cast<const char*>(package.nacp.data() + offset), size);
+        if (!version.empty()) {
+            return version;
+        }
+    }
+    return DecodeVersion(package.version);
+}
+
 } // namespace
 
 AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
@@ -187,11 +203,9 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
         if (update.title_id == program.title_id && !update.nacp.empty()) {
             raw_control = &update.nacp;
         }
-        display_version = update.display_version.empty() ? DecodeVersion(update.version)
-                                                         : update.display_version;
+        display_version = PackageDisplayVersion(update);
     } else {
-        display_version = program.display_version.empty() ? DecodeVersion(program.version)
-                                                          : program.display_version;
+        display_version = PackageDisplayVersion(program);
     }
     nacp_file = BuildNacp(meta, display_version, *raw_control);
     display_publisher = std::move(meta.publisher);

@@ -59,6 +59,14 @@ constexpr u32 Stlxr(u32 size, u32 rs, u32 rn, u32 rt) {
 constexpr u32 Ldaddal(u32 size, u32 rs, u32 rn, u32 rt) {
     return 0x38E00000 | (size << 30) | (rs << 16) | (rn << 5) | rt;
 }
+/// SWPAL: swaps Rs with the memory at Rn and loads the old value into Rt.
+constexpr u32 Swpal(u32 size, u32 rs, u32 rn, u32 rt) {
+    return 0x38E08000 | (size << 30) | (rs << 16) | (rn << 5) | rt;
+}
+/// CASAL: compares memory at Rn with Rs, stores Rt on match, loads the old value into Rs.
+constexpr u32 Casal(u32 size, u32 rs, u32 rn, u32 rt) {
+    return 0x08E0FC00 | (size << 30) | (rs << 16) | (rn << 5) | rt;
+}
 
 /// Host memory the guest addresses [0, ArenaSize) map onto.
 class Arena {
@@ -128,6 +136,21 @@ public:
     }
     void MemoryWrite128(u64, Dynarmic::A64::Vector) override {
         FAIL("Unexpected 128-bit write");
+    }
+    bool MemoryWriteExclusive8(u64 address, u8 value, u8 expected) override {
+        ++callbacks;
+        return reinterpret_cast<std::atomic<u8>*>(memory + address)
+            ->compare_exchange_strong(expected, value);
+    }
+    bool MemoryWriteExclusive16(u64 address, u16 value, u16 expected) override {
+        ++callbacks;
+        return reinterpret_cast<std::atomic<u16>*>(memory + address)
+            ->compare_exchange_strong(expected, value);
+    }
+    bool MemoryWriteExclusive32(u64 address, u32 value, u32 expected) override {
+        ++callbacks;
+        return reinterpret_cast<std::atomic<u32>*>(memory + address)
+            ->compare_exchange_strong(expected, value);
     }
     bool MemoryWriteExclusive64(u64 address, u64 value, u64 expected) override {
         ++callbacks;
@@ -291,6 +314,95 @@ TEST_CASE("Each processor keeps its own reservation", "[jit_ordered_loads]") {
     REQUIRE(store(0, Writable) == ~0ULL);
     REQUIRE(store(2, Writable + 8) == 21);
     REQUIRE(store(2, Writable + 8) == ~0ULL);
+}
+
+TEST_CASE("ARMv8.1 LSE LDADD, SWP and CAS cover all widths and fallback paths",
+          "[jit_ordered_loads]") {
+    for (const bool ignore_monitor : {true, false}) {
+        Arena arena;
+        // 8-bit, 16-bit, 32-bit, 64-bit slots spaced 8 bytes apart.
+        Store(arena, Writable + 0, 0xFFEEDDCCBBAA00F0ULL);
+        Store(arena, Writable + 8, 0xFFEEDDCCBBAAFF10ULL);
+        Store(arena, Writable + 16, 0x11223344FFFFFFF0ULL);
+        Store(arena, Writable + 24, 0x0102030405060708ULL);
+
+        Environment env;
+        env.memory = arena.base;
+        env.code = {
+            // 8-bit: LDADDAL (+0x20 -> wraps to 0x10), SWPAL (0x55), CASAL match (0x55->0x77), CASAL miss (0x11->0x99)
+            Ldaddal(0, 1, 0, 10),
+            Swpal(0, 2, 0, 11),
+            Casal(0, 3, 0, 4),
+            Casal(0, 5, 0, 6),
+            // 16-bit at [X7]
+            Ldaddal(1, 1, 7, 12),
+            Swpal(1, 2, 7, 13),
+            Casal(1, 14, 7, 15),
+            // 32-bit at [X8]
+            Ldaddal(2, 1, 8, 16),
+            Swpal(2, 2, 8, 17),
+            Casal(2, 18, 8, 19),
+            // 64-bit at [X9]: LDADDAL to XZR (side effect kept!), SWPAL, CASAL match, CASAL miss
+            Ldaddal(3, 1, 9, 31),
+            Swpal(3, 2, 9, 20),
+            Casal(3, 21, 9, 22),
+            Casal(3, 23, 9, 24),
+            Svc,
+        };
+        Dynarmic::ExclusiveMonitor monitor{1};
+        auto cfg = Config(env, monitor, 0);
+        if (!ignore_monitor) {
+            cfg.optimizations &= ~Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+        }
+        Dynarmic::A64::Jit jit{cfg};
+        jit.SetRegister(0, Writable + 0);
+        jit.SetRegister(7, Writable + 8);
+        jit.SetRegister(8, Writable + 16);
+        jit.SetRegister(9, Writable + 24);
+        jit.SetRegister(1, 0x20);
+        jit.SetRegister(2, 0x123456789ABCDE55ULL);
+        jit.SetRegister(3, 0x55);
+        jit.SetRegister(4, 0x77);
+        jit.SetRegister(5, 0x11);
+        jit.SetRegister(6, 0x99);
+        jit.SetRegister(14, 0xDE55);
+        jit.SetRegister(15, 0x4321);
+        jit.SetRegister(18, 0x9ABCDE55U);
+        jit.SetRegister(19, 0xCAFEBABEU);
+        jit.SetRegister(21, 0x123456789ABCDE55ULL);
+        jit.SetRegister(22, 0xDEADBEEFCAFEBABEULL);
+        jit.SetRegister(23, 0x1111111111111111ULL);
+        jit.SetRegister(24, 0x2222222222222222ULL);
+        Run(env, jit);
+
+        // 8-bit checks (upper bytes untouched, loaded values zero-extended)
+        REQUIRE(jit.GetRegister(10) == 0xF0);
+        REQUIRE(jit.GetRegister(11) == 0x10);
+        REQUIRE(jit.GetRegister(3) == 0x55);
+        REQUIRE(jit.GetRegister(5) == 0x77);
+        REQUIRE(Load(arena, Writable + 0) == 0xFFEEDDCCBBAA0077ULL);
+
+        // 16-bit checks
+        REQUIRE(jit.GetRegister(12) == 0xFF10);
+        REQUIRE(jit.GetRegister(13) == 0xFF30);
+        REQUIRE(jit.GetRegister(14) == 0xDE55);
+        REQUIRE(Load(arena, Writable + 8) == 0xFFEEDDCCBBAA4321ULL);
+
+        // 32-bit checks
+        REQUIRE(jit.GetRegister(16) == 0xFFFFFFF0U);
+        REQUIRE(jit.GetRegister(17) == 0x00000010U);
+        REQUIRE(jit.GetRegister(18) == 0x9ABCDE55U);
+        REQUIRE(Load(arena, Writable + 16) == 0x11223344CAFEBABEULL);
+
+        // 64-bit checks (including XZR add)
+        REQUIRE(jit.GetRegister(20) == 0x0102030405060728ULL);
+        REQUIRE(jit.GetRegister(21) == 0x123456789ABCDE55ULL);
+        REQUIRE(jit.GetRegister(23) == 0xDEADBEEFCAFEBABEULL);
+        REQUIRE(Load(arena, Writable + 24) == 0xDEADBEEFCAFEBABEULL);
+        if (ignore_monitor) {
+            REQUIRE(env.callbacks == 0);
+        }
+    }
 }
 
 TEST_CASE("Ordered load microbenchmark", "[.jit_ordered_load_benchmark]") {

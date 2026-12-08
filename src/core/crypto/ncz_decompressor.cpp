@@ -364,6 +364,12 @@ bool SupportedSolidFrame(const FileSys::VirtualFile& source, u64 offset, u64 nca
             header.frameContentSize == nca_size - HeaderSize);
 }
 
+thread_local SolidDecodeLimit* decode_limit{};
+
+bool DecodeCancelled() {
+    return decode_limit != nullptr && decode_limit->Cancelled();
+}
+
 class SolidNczFile;
 // Live solid readers, so one refused for budget can take the decoders of idle ones (ZOR-286).
 std::mutex solid_readers_mutex;
@@ -416,7 +422,7 @@ public:
         const u64 needed = off + len;
         const bool retrying = needed > frontier && retry_delay.count() != 0;
         if (needed > frontier) {
-            if (std::chrono::steady_clock::now() < retry_at)
+            if (std::chrono::steady_clock::now() < retry_at || OverLimit(needed))
                 return 0;
             if (frontier == 0 && !ReopenCache())
                 return 0;
@@ -436,6 +442,23 @@ public:
     bool Rename(std::string_view) override { return false; }
 
 private:
+    // A released decoder starts the frame again, so it decodes everything before the read.
+    bool OverLimit(u64 needed) const {
+        if (decode_limit == nullptr)
+            return false;
+        if (DecodeCancelled())
+            return true;
+        const u64 decoded = stream != nullptr ? frontier : std::min<u64>(frontier, HeaderSize);
+        if (decode_limit->Allows(needed - decoded))
+            return false;
+        if (!limit_logged) {
+            limit_logged = true;
+            LOG_INFO(Crypto, "Solid NCZ {}: skipped a read at {:#x} that needs {} MiB of decoding",
+                     name, needed, (needed - decoded) >> 20);
+        }
+        return true;
+    }
+
     void ReleaseDecoder() const {
         ZSTD_freeDStream(stream);
         stream = nullptr;
@@ -588,6 +611,10 @@ private:
     bool Resume() const {
         read_pos = payload_start;
         for (u64 skipped = HeaderSize; skipped < frontier;) {
+            if (DecodeCancelled()) {
+                ReleaseDecoder();
+                return false;
+            }
             if (!Refill())
                 return false;
             const auto want = static_cast<std::size_t>(std::min<u64>(Chunk, frontier - skipped));
@@ -620,6 +647,8 @@ private:
                 return false;
         }
         while (frontier < needed) {
+            if (DecodeCancelled())
+                return false;
             while (section_index < sections.size() &&
                    static_cast<u64>(sections[section_index].offset) +
                            static_cast<u64>(sections[section_index].size) <=
@@ -690,6 +719,7 @@ private:
     mutable bool frame_ended{};
     mutable bool failed{};
     mutable bool budget_retry{};
+    mutable bool limit_logged{};
     mutable std::chrono::steady_clock::time_point retry_at{};
     mutable std::chrono::milliseconds retry_delay{};
     mutable int header_faults{};
@@ -738,6 +768,26 @@ FileSys::VirtualFile OpenNcz(const FileSys::VirtualFile& f, std::string_view nam
 }
 
 } // Anonymous namespace
+
+SolidDecodeLimit::SolidDecodeLimit(const std::atomic_bool& cancel_, u64 bytes_)
+    : cancel{cancel_}, bytes{bytes_}, previous{decode_limit} {
+    decode_limit = this;
+}
+
+SolidDecodeLimit::~SolidDecodeLimit() {
+    decode_limit = previous;
+}
+
+SolidDecodeLimit* SolidDecodeLimit::Current() {
+    return decode_limit;
+}
+
+bool SolidDecodeLimit::Allows(u64 needed) {
+    if (needed <= bytes)
+        return true;
+    ++refused;
+    return false;
+}
 
 bool IsBlockCompressedNCZ(const FileSys::VirtualFile& f) {
     if (!f) return false;

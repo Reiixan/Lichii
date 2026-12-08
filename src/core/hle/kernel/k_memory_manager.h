@@ -99,9 +99,6 @@ public:
     }
 
     void Close(KPhysicalAddress address, size_t num_pages) {
-        // Pages that may be freed here may hold data: the next allocation clears them.
-        this->MarkDirty(address, num_pages);
-
         // Repeatedly close references until we've done so for all pages.
         while (num_pages) {
             auto& manager = this->GetManager(address);
@@ -109,7 +106,11 @@ public:
 
             {
                 KScopedLightLock lk(m_pool_locks[static_cast<size_t>(manager.GetPool())]);
-                manager.Close(address, cur_pages);
+                manager.Close(address, cur_pages,
+                              [this](KPhysicalAddress free_addr, size_t free_pages) {
+                                  // Only pages returning to the free pool need clearing on reuse.
+                                  this->MarkDirty(free_addr, free_pages);
+                              });
             }
 
             num_pages -= cur_pages;
@@ -290,7 +291,8 @@ private:
             }
         }
 
-        void Close(KPhysicalAddress address, size_t num_pages) {
+        template <typename OnFree>
+        void Close(KPhysicalAddress address, size_t num_pages, OnFree&& on_free) {
             size_t index = this->GetPageOffset(address);
             const size_t end = index + num_pages;
 
@@ -310,7 +312,10 @@ private:
                     }
                 } else {
                     if (free_count > 0) {
-                        this->Free(m_heap.GetAddress() + free_start * PageSize, free_count);
+                        const KPhysicalAddress free_addr =
+                            m_heap.GetAddress() + free_start * PageSize;
+                        on_free(free_addr, free_count);
+                        this->Free(free_addr, free_count);
                         free_count = 0;
                     }
                 }
@@ -319,7 +324,9 @@ private:
             }
 
             if (free_count > 0) {
-                this->Free(m_heap.GetAddress() + free_start * PageSize, free_count);
+                const KPhysicalAddress free_addr = m_heap.GetAddress() + free_start * PageSize;
+                on_free(free_addr, free_count);
+                this->Free(free_addr, free_count);
             }
         }
 

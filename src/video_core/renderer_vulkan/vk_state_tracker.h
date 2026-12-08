@@ -190,6 +190,10 @@ public:
         stencil_reset = false;
     }
 
+    [[nodiscard]] bool StencilReset() const noexcept {
+        return stencil_reset;
+    }
+
     bool TouchLineWidth() const {
         return Exchange(Dirty::LineWidth, false);
     }

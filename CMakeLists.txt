@@ -696,6 +696,21 @@ if (ENABLE_QT)
 
     # QuaZip
     AddJsonPackage(quazip)
+
+    # libarchive with a bundled liblzma reads the RAR and 7z mods the Mod Store installs
+    AddJsonPackage(xz)
+    if (NOT TARGET LibLZMA::LibLZMA)
+        add_library(LibLZMA::LibLZMA INTERFACE IMPORTED)
+        set_target_properties(LibLZMA::LibLZMA PROPERTIES INTERFACE_LINK_LIBRARIES liblzma)
+    endif()
+    set(LIBLZMA_INCLUDE_DIR "${xz_SOURCE_DIR}/src/liblzma/api" CACHE PATH "" FORCE)
+    set(LIBLZMA_LIBRARY liblzma CACHE STRING "" FORCE)
+    set(LIBLZMA_HAS_AUTO_DECODER ON CACHE INTERNAL "")
+    set(LIBLZMA_HAS_EASY_ENCODER ON CACHE INTERNAL "")
+    set(LIBLZMA_HAS_LZMA_PRESET ON CACHE INTERNAL "")
+    AddJsonPackage(libarchive)
+    target_compile_definitions(archive_static INTERFACE LIBARCHIVE_STATIC)
+    add_library(LibArchive::LibArchive ALIAS archive_static)
 endif()
 
 if (NOT LICHII_STATIC_ROOM AND NOT (LICHII_USE_BUNDLED_FFMPEG OR LICHII_USE_EXTERNAL_FFMPEG))

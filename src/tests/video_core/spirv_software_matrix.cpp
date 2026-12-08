@@ -17,6 +17,8 @@
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/maxwell/decode.h"
+#include "video_core/renderer_vulkan/pipeline_shader_emission.h"
+#include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 
 namespace {
 using namespace Shader;
@@ -485,6 +487,25 @@ void RequireHmmaMatrixTypes(const std::vector<u32>& code, u32 columns = 8) {
     REQUIRE(columns_by_use == std::array<u32, 3>{16, columns, columns}); // A, B, accumulator
 }
 
+// fp16 A, B and C/D tiles and the fp32 accumulator, all 8x8.
+void RequireTileMatrixTypes(const std::vector<u32>& code) {
+    const auto constants = Constants(code);
+    std::map<u32, u32> float_widths;
+    for (const auto& words : Instructions(code, 22)) { // OpTypeFloat
+        float_widths.emplace(words[0], words[1]);
+    }
+    std::multiset<std::pair<u32, u32>> uses_and_widths;
+    for (const auto& words : Instructions(code, OP_TYPE_COOPERATIVE_MATRIX)) {
+        REQUIRE(words.size() == 6);
+        REQUIRE(constants.at(words[2]) == 3); // Subgroup scope
+        REQUIRE(constants.at(words[3]) == 8);
+        REQUIRE(constants.at(words[4]) == 8);
+        uses_and_widths.emplace(constants.at(words[5]), float_widths.at(words[1]));
+    }
+    REQUIRE(uses_and_widths ==
+            std::multiset<std::pair<u32, u32>>{{0, 16}, {1, 16}, {2, 16}, {2, 32}});
+}
+
 // SPV_KHR_cooperative_matrix requires the Vulkan memory model, which spirv-val does not check.
 void RequireVulkanMemoryModel(const std::vector<u32>& code) {
     REQUIRE(HasCapability(code, CAPABILITY_VULKAN_MEMORY_MODEL));
@@ -576,6 +597,50 @@ WorkgroupMemoryOperands RequireWorkgroupMemoryOperands(const std::vector<u32>& c
 
 } // namespace
 
+TEST_CASE("A deferred compute pipeline asks for full subgroups for its cooperative HMMA",
+          "[video_core][tensor][ampere]") {
+    // The pipeline copies the program's info when it is made, and its build flag starts as that
+    // info's; its job emits the SPIR-V later and sets the flag, leaving the info as it was.
+    TensorProgram fixture{3, 16};
+    fixture.profile.support_cooperative_hmma = true;
+    const Shader::Info pipeline_info = fixture.program.info;
+    bool uses_cooperative_matrix = pipeline_info.uses_cooperative_matrix;
+    REQUIRE((Vulkan::ComputeStageCreateFlags(uses_cooperative_matrix) &
+             VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) == 0);
+    const auto code = Vulkan::EmitDeferredComputeShader(fixture.profile, fixture.program, 0x1234,
+                                                        uses_cooperative_matrix);
+    REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
+    CHECK((Vulkan::ComputeStageCreateFlags(uses_cooperative_matrix) &
+           VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) != 0);
+}
+
+TEST_CASE("A deferred compute pipeline that uses the reference SPIR-V takes the reference's "
+          "requirements",
+          "[video_core][tensor][ampere]") {
+    // Nx2Perf::Verify emits a reference before the pipeline copies the info. On the 16x16x16
+    // path that reserves cooperative scratch in the program's shared memory, so the job's own
+    // emission reserves again from the raised size. Past the limit, it falls back to the
+    // software helper, its SPIR-V differs, and the reference's cooperative SPIR-V is used: the
+    // pipeline must keep the full subgroups that SPIR-V needs.
+    TensorProgram fixture{3, 16};
+    fixture.profile.support_cooperative_hmma_16x16x16 = true;
+    fixture.profile.max_compute_shared_memory_size = 2 * 384 * 4;
+    const std::vector<u32> reference =
+        Vulkan::EmitComputeShader(fixture.profile, fixture.program, 0x1234);
+    REQUIRE(HasCapability(reference, CAPABILITY_COOPERATIVE_MATRIX));
+    const Shader::Info reference_info = fixture.program.info;
+    REQUIRE(reference_info.uses_cooperative_matrix);
+    bool uses_cooperative_matrix = fixture.program.info.uses_cooperative_matrix;
+    const auto code =
+        Vulkan::EmitDeferredComputeShader(fixture.profile, fixture.program, 0x1234,
+                                          uses_cooperative_matrix, reference, &reference_info);
+    // The job's emission fell back, and the reference replaced it.
+    REQUIRE_FALSE(fixture.program.info.uses_cooperative_matrix);
+    REQUIRE(code == reference);
+    CHECK((Vulkan::ComputeStageCreateFlags(uses_cooperative_matrix) &
+           VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) != 0);
+}
+
 TEST_CASE("Cooperative HMMA replaces the K16 software helper", "[video_core][tensor][ampere]") {
     TensorProgram fixture{3, 16};
     fixture.profile.support_cooperative_hmma = true;
@@ -594,6 +659,22 @@ TEST_CASE("Cooperative HMMA replaces the K16 software helper", "[video_core][ten
             REQUIRE(words[0] != type[0]);
         }
     }
+}
+
+TEST_CASE("Cooperative HMMA replaces the K8 software helper", "[video_core][tensor][ampere]") {
+    TensorProgram fixture{2, 8};
+    fixture.profile.support_cooperative_hmma = true;
+    fixture.profile.has_broken_spirv_subgroup_shuffle = true;
+    const auto code = fixture.Emit("cooperative-k8");
+    REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
+    REQUIRE(HasCapability(code, CAPABILITY_FLOAT16));
+    RequireVulkanMemoryModel(code);
+    REQUIRE(fixture.program.info.uses_cooperative_matrix);
+    RequireHmmaMatrixTypes(code);
+    REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 2);
+    REQUIRE(Instructions(code, 246).empty()); // OpLoopMerge
+    REQUIRE(Instructions(code, 57).empty());  // OpFunctionCall
+    REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
 }
 
 TEST_CASE("Cooperative HMMA keeps barriers valid under the Vulkan memory model",
@@ -648,6 +729,18 @@ TEST_CASE("Cooperative HMMA keeps workgroup memory coherent under the Vulkan mem
         REQUIRE(operands.stores == 11); // The guest's store and the lane's A, B and C words.
         REQUIRE(operands.cooperative_loads == 3);
         REQUIRE(operands.cooperative_stores == 1);
+        REQUIRE(operands.barriers == 5);
+    }
+    SECTION("8x8x8") {
+        const auto code = emit("8x8x8", [](Profile& profile) {
+            profile.support_cooperative_hmma_8x8x8 = true;
+        });
+        RequireVulkanMemoryModel(code);
+        const auto operands = RequireWorkgroupMemoryOperands(code, true);
+        REQUIRE(operands.loads == 3);  // The guest's load and the lane's two D words.
+        REQUIRE(operands.stores == 9); // The guest's store and the lane's A, B and C words.
+        REQUIRE(operands.cooperative_loads == 8);
+        REQUIRE(operands.cooperative_stores == 2);
         REQUIRE(operands.barriers == 5);
     }
     SECTION("software HMMA on GLSL450") {
@@ -706,11 +799,6 @@ TEST_CASE("Cooperative HMMA falls back to the software helper", "[video_core][te
     };
     SECTION("unsupported by the device") {
         TensorProgram fixture{1, 16};
-        require_software(fixture);
-    }
-    SECTION("the K8 form") {
-        TensorProgram fixture{1, 8};
-        fixture.profile.support_cooperative_hmma = true;
         require_software(fixture);
     }
     SECTION("a workgroup that leaves a warp unfilled") {
@@ -805,6 +893,96 @@ TEST_CASE("16x16x16 cooperative HMMA falls back to the software helper",
     REQUIRE_FALSE(fixture.program.info.uses_cooperative_matrix);
 }
 
+TEST_CASE("8x8x8 cooperative HMMA runs both depths on tiles through shared memory",
+          "[video_core][tensor][ampere]") {
+    for (const auto& [depth, version] : {std::pair{16U, 0x00010500U}, std::pair{16U, 0x00010600U},
+                                        std::pair{8U, 0x00010600U}}) {
+        TensorProgram fixture{3, depth};
+        fixture.profile.supported_spirv = version;
+        fixture.profile.support_cooperative_hmma_8x8x8 = true;
+        const auto code = fixture.Emit("cooperative-8x8x8-k" + std::to_string(depth) + "-" +
+                                       std::to_string(version));
+        REQUIRE(code[1] == version);
+        REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
+        REQUIRE(HasCapability(code, CAPABILITY_FLOAT16));
+        RequireVulkanMemoryModel(code);
+        RequireTileMatrixTypes(code);
+        REQUIRE(fixture.program.info.uses_cooperative_matrix);
+        // Per HMMA: four A tiles, two of B and two of C; two products per half of D; C and the
+        // result converted, and the K=8 group rounded between the products.
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 3 * 8);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 3 * 4);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 3 * 2);
+        REQUIRE(Instructions(code, 115).size() == 3 * 8); // OpFConvert
+        REQUIRE(Instructions(code, 57).empty());  // OpFunctionCall
+        REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
+        REQUIRE(fixture.program.shared_memory_size == 2 * 256 * 4);
+    }
+}
+
+TEST_CASE("8x8x8 cooperative HMMA falls back to the software helper",
+          "[video_core][tensor][ampere]") {
+    TensorProgram fixture{1, 16};
+    fixture.profile.support_cooperative_hmma_8x8x8 = true;
+    SECTION("a workgroup that leaves a warp unfilled") {
+        fixture.program.workgroup_size = {48, 1, 1};
+    }
+    SECTION("coherent memory, which the Vulkan memory model has no decoration for") {
+        fixture.program.info.requires_coherent_global_memory = true;
+    }
+    SECTION("scratch past the shared memory limit") {
+        fixture.profile.max_compute_shared_memory_size = 2 * 256 * 4 - 4;
+    }
+    IR::Block head{fixture.pool};
+    IR::Block tail{fixture.pool};
+    SECTION("an HMMA inside an If") {
+        IR::IREmitter ir{head};
+        const IR::U1 cond = ir.IEqual(ir.LaneId(), ir.Imm32(0));
+        fixture.program.blocks = {&head, &fixture.block, &tail};
+        fixture.program.post_order_blocks = {&tail, &fixture.block, &head};
+        fixture.program.syntax_list = {
+            {{.block = &head}, IR::AbstractSyntaxNode::Type::Block},
+            {{.if_node = {cond, &fixture.block, &tail}}, IR::AbstractSyntaxNode::Type::If},
+            {{.block = &fixture.block}, IR::AbstractSyntaxNode::Type::Block},
+            {{.end_if = {&tail}}, IR::AbstractSyntaxNode::Type::EndIf},
+            {{.block = &tail}, IR::AbstractSyntaxNode::Type::Block},
+            {{}, IR::AbstractSyntaxNode::Type::Return}};
+    }
+    const auto code = fixture.Emit();
+    REQUIRE_FALSE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
+    REQUIRE(Instructions(code, 57).size() == 1); // OpFunctionCall
+    REQUIRE(fixture.program.shared_memory_size == 0);
+    REQUIRE_FALSE(fixture.program.info.uses_cooperative_matrix);
+}
+
+TEST_CASE("8x8x8 cooperative HMMA self-test shader runs the tile lowering",
+          "[video_core][tensor][ampere]") {
+    for (const u32 version : {0x00010300U, 0x00010600U}) {
+        const auto code = Backend::SPIRV::EmitCooperativeHmmaTileTest(version);
+        REQUIRE(code[1] == version);
+        REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
+        RequireVulkanMemoryModel(code);
+        RequireTileMatrixTypes(code);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 8);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 4);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 2);
+        const auto modes = Instructions(code, 16); // OpExecutionMode
+        REQUIRE(modes.size() == 1);
+        REQUIRE(modes[0][1] == 17); // LocalSize
+        REQUIRE(modes[0][2] == 32);
+        if (const char* directory = std::getenv("EDEN_TENSOR_TEST_OUTPUT")) {
+            std::filesystem::create_directories(directory);
+            std::ofstream file{std::filesystem::path{directory} /
+                                   ("cooperative-tile-self-test-" + std::to_string(version) +
+                                    ".spv"),
+                               std::ios::binary};
+            file.write(reinterpret_cast<const char*>(code.data()),
+                       static_cast<std::streamsize>(code.size() * sizeof(u32)));
+            REQUIRE(file.good());
+        }
+    }
+}
+
 TEST_CASE("Captured Bananza matrix shaders lower without an environment override",
           "[video_core][tensor][ampere]") {
     TensorMode mode{nullptr};
@@ -854,4 +1032,99 @@ TEST_CASE("Native matrix lowering rejects matrix multiplies when asked", "[video
     const auto rejected = Ampere::LowerToMaxwell(code, {.tensor = true, .reject_matrix = true});
     REQUIRE_FALSE(static_cast<bool>(rejected));
     REQUIRE(rejected.error.find("matrix multiply") != std::string_view::npos);
+}
+
+TEST_CASE("Software HMMA stages its operands in shared memory where shuffles cost more",
+          "[video_core][tensor][ampere]") {
+    for (const u32 depth : {8U, 16U}) {
+        CAPTURE(depth);
+        TensorProgram fixture{1, depth};
+        fixture.profile.software_hmma_through_shared_memory = true;
+        const auto code = fixture.Emit(depth == 8 ? "staged-k8" : "staged-k16");
+        REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
+        REQUIRE_FALSE(HasCapability(code, 65));   // GroupNonUniformShuffle
+        // Six fragment words in, a barrier, four uvec4 a K=8 group (one loop body for K=16), and
+        // a barrier before the result leaves, both on the subgroup.
+        const auto accesses = RequireWorkgroupMemoryOperands(code, false);
+        CHECK(accesses.stores == 6);
+        CHECK(accesses.loads == 4);
+        CHECK(accesses.barriers == 2);
+        const auto constants = Constants(code);
+        for (const auto& words : Instructions(code, 224)) { // OpControlBarrier
+            CHECK(constants.at(words[0]) == 3);
+            CHECK(constants.at(words[1]) == 3);
+        }
+        const bool subgroup_id = std::ranges::any_of(
+            Instructions(code, 71), [](const auto& words) { // OpDecorate BuiltIn SubgroupId
+                return words.size() == 3 && words[1] == 11 && words[2] == 40;
+            });
+        CHECK(subgroup_id);
+        u32 roundings = 0, fmas = 0, clamps = 0;
+        for (const auto& words : Instructions(code, Op::ExtInst)) {
+            roundings += words[3] == Op::RoundEven;
+            fmas += words[3] == Op::Fma;
+            clamps += words[3] == 38; // GLSL.std.450 UMin: the warp index stays in the array
+        }
+        CHECK(roundings == 4);
+        CHECK(fmas == 32);
+        CHECK(clamps == 1);
+    }
+}
+
+TEST_CASE("Staged software HMMA keeps the shuffles where its barriers could miss lanes",
+          "[video_core][tensor][ampere]") {
+    TensorProgram fixture{1, 16};
+    fixture.profile.software_hmma_through_shared_memory = true;
+    SECTION("a workgroup row that leaves a warp unfilled") {
+        fixture.program.workgroup_size = {48, 1, 1};
+    }
+    SECTION("64-lane host subgroups") {
+        fixture.profile.max_subgroup_size = 64;
+    }
+    SECTION("staging past the shared memory limit") {
+        fixture.profile.max_compute_shared_memory_size = 1024;
+    }
+    SECTION("explicit workgroup layout") {
+        fixture.profile.support_explicit_workgroup_layout = true;
+    }
+    IR::Block head{fixture.pool};
+    IR::Block tail{fixture.pool};
+    SECTION("an HMMA inside an If") {
+        IR::IREmitter ir{head};
+        const IR::U1 cond = ir.IEqual(ir.LaneId(), ir.Imm32(0));
+        fixture.program.blocks = {&head, &fixture.block, &tail};
+        fixture.program.post_order_blocks = {&tail, &fixture.block, &head};
+        fixture.program.syntax_list = {
+            {{.block = &head}, IR::AbstractSyntaxNode::Type::Block},
+            {{.if_node = {cond, &fixture.block, &tail}}, IR::AbstractSyntaxNode::Type::If},
+            {{.block = &fixture.block}, IR::AbstractSyntaxNode::Type::Block},
+            {{.end_if = {&tail}}, IR::AbstractSyntaxNode::Type::EndIf},
+            {{.block = &tail}, IR::AbstractSyntaxNode::Type::Block},
+            {{}, IR::AbstractSyntaxNode::Type::Return}};
+    }
+    const auto code = fixture.Emit();
+    REQUIRE(Instructions(code, 345).size() == 16); // OpGroupNonUniformShuffle
+    REQUIRE(Instructions(code, 224).empty());      // OpControlBarrier
+}
+
+TEST_CASE("Staged and tile HMMA ask for maximal reconvergence where the device has it",
+          "[video_core][tensor][ampere]") {
+    const auto maximally_reconverges = [](const std::vector<u32>& code) {
+        return std::ranges::any_of(Instructions(code, 16), [](const auto& words) { // OpExecutionMode
+            return words.size() == 2 && words[1] == 6023; // MaximallyReconvergesKHR
+        });
+    };
+    enum class Path { Shuffles, Staged, Tiles };
+    for (const Path path : {Path::Shuffles, Path::Staged, Path::Tiles}) {
+        for (const bool supported : {false, true}) {
+            CAPTURE(static_cast<int>(path), supported);
+            TensorProgram fixture{1, 16};
+            fixture.profile.software_hmma_through_shared_memory = path == Path::Staged;
+            fixture.profile.support_cooperative_hmma_8x8x8 = path == Path::Tiles;
+            fixture.profile.support_maximal_reconvergence = supported;
+            const auto code = fixture.Emit();
+            REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX) == (path == Path::Tiles));
+            CHECK(maximally_reconverges(code) == (path != Path::Shuffles && supported));
+        }
+    }
 }

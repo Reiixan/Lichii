@@ -17,6 +17,7 @@
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
+#include "common/nextendo.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -28,7 +29,6 @@
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 
-#include "launch_timestamp_cache.h"
 #include "core/core_timing.h"
 #include "core/cpu_manager.h"
 #include "core/debugger/debugger.h"
@@ -71,11 +71,13 @@
 #include "core/hle/service/psc/time/system_clock.h"
 #include "core/hle/service/psc/time/time_zone_service.h"
 #include "core/hle/service/service.h"
+#include "core/hle/service/sockets/nextendo_redirect.h"
 #include "core/hle/service/services.h"
 #include "core/hle/service/set/system_settings_server.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"
+#include "core/internal_network/network_interface.h"
 #include "core/loader/deconstructed_rom_directory.h"
 #include "core/loader/loader.h"
 #include "core/loader/nx.h"
@@ -86,6 +88,7 @@
 #include "core/tools/freezer.h"
 #include "core/tools/renderdoc.h"
 #include "hid_core/hid_core.h"
+#include "launch_timestamp_cache.h"
 #include "network/network.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2_debug_control.h"
@@ -149,70 +152,71 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
 
 namespace {
 
-// The program id from a Switch 2 program's main.npdm, if it is one.
-std::optional<u64> Switch2ProgramId(FileSys::ProgramMetadata& metadata,
-                                    const FileSys::VirtualFile& npdm) {
-    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success ||
-        !metadata.IsSwitch2()) {
-        return std::nullopt;
+struct BaseProgram {
+    std::optional<u64> switch2;
+    // The title whose installed update replaces the program's ExeFS at boot, 0 when none does.
+    u64 updatable_title_id{};
+};
+
+BaseProgram ReadBaseProgram(const FileSys::VirtualFile& file, u64 program_id,
+                            std::size_t program_index) {
+    if (FileSys::NupContainer::IsNupFile(file)) {
+        FileSys::NupContainer nup{file};
+        const auto program = nup.SelectProgram();
+        return {program ? FileSys::ProgramMetadata::ReadSwitch2ProgramId(program->exefs)
+                        : std::nullopt};
     }
-    return metadata.GetTitleID();
+    const auto type = file != nullptr ? Loader::IdentifyFile(file) : Loader::FileType::Unknown;
+    const auto updatable = [program_index](u64 title_id) {
+        return program_index == 0 ? title_id : 0;
+    };
+    if (type == Loader::FileType::NX) {
+        const auto found = Loader::AppLoader_NX::ReadProgramPlatform(file, program_id);
+        return {found && found->platform == 2 ? std::optional{found->program_id} : std::nullopt};
+    }
+    if (type == Loader::FileType::XCI || type == Loader::FileType::XCZ) {
+        const FileSys::XCI xci{file, program_id, program_index};
+        if (xci.GetStatus() == Loader::ResultStatus::Success || type == Loader::FileType::XCI) {
+            return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(xci.GetProgramExeFS()),
+                    xci.GetStatus() == Loader::ResultStatus::Success
+                        ? updatable(xci.GetProgramTitleID())
+                        : 0};
+        }
+    }
+    // A PFS0-shaped .xcz is an NSP.
+    if (type == Loader::FileType::NSP || type == Loader::FileType::NSZ ||
+        type == Loader::FileType::XCZ) {
+        const FileSys::NSP nsp{file, program_id, program_index};
+        return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(nsp.GetProgramExeFS()),
+                nsp.IsExtractedType() ? 0 : updatable(nsp.GetProgramTitleID())};
+    }
+    if (type == Loader::FileType::NCA) {
+        const FileSys::NCA nca{file};
+        const bool loaded = nca.GetStatus() == Loader::ResultStatus::Success;
+        return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(loaded ? nca.GetExeFS() : nullptr),
+                loaded ? updatable(nca.GetTitleId()) : 0};
+    }
+    const auto dir = file != nullptr ? file->GetContainingDirectory() : nullptr;
+    return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(dir)};
 }
 
 } // namespace
 
-// Detect the platform and program before initializing the kernel memory layout and guest clock.
 std::optional<u64> FindSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
                                       std::size_t program_index) {
-    FileSys::ProgramMetadata metadata;
-    if (FileSys::NupContainer::IsNupFile(file)) {
-        FileSys::NupContainer nup{file};
-        const auto program = nup.SelectProgram();
-        return program ? Switch2ProgramId(metadata, program->exefs->GetFile("main.npdm"))
-                       : std::nullopt;
+    return ReadBaseProgram(file, program_id, program_index).switch2;
+}
+
+// Detect the platform and program before initializing the kernel memory layout and guest clock.
+std::optional<u64> FindSwitch2Program(const System& system, const FileSys::VirtualFile& file,
+                                      u64 program_id, std::size_t program_index) {
+    const auto base = ReadBaseProgram(file, program_id, program_index);
+    if (base.updatable_title_id == 0) {
+        return base.switch2;
     }
-    const auto type = file != nullptr ? Loader::IdentifyFile(file) : Loader::FileType::Unknown;
-    if (type == Loader::FileType::NX) {
-        const auto found = Loader::AppLoader_NX::ReadProgramPlatform(file, program_id);
-        return found && found->platform == 2 ? std::optional{found->program_id} : std::nullopt;
-    }
-    if (type == Loader::FileType::XCI || type == Loader::FileType::XCZ) {
-        const FileSys::XCI xci{file, program_id, program_index};
-        if (xci.GetStatus() != Loader::ResultStatus::Success) {
-            return std::nullopt;
-        }
-        const auto partition = xci.GetSecurePartitionNSP();
-        const auto program = partition != nullptr
-                                 ? partition->GetNCA(xci.GetProgramTitleID(),
-                                                     FileSys::ContentRecordType::Program)
-                                 : nullptr;
-        const auto exefs = program != nullptr ? program->GetExeFS() : nullptr;
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return Switch2ProgramId(metadata, npdm);
-    }
-    if (type == Loader::FileType::NSP || type == Loader::FileType::NSZ) {
-        const FileSys::NSP nsp{file, program_id, program_index};
-        if (nsp.GetStatus() != Loader::ResultStatus::Success) {
-            return std::nullopt;
-        }
-        auto exefs = nsp.GetExeFS();
-        if (!nsp.IsExtractedType()) {
-            const auto program =
-                nsp.GetNCA(nsp.GetProgramTitleID(), FileSys::ContentRecordType::Program);
-            exefs = program != nullptr ? program->GetExeFS() : nullptr;
-        }
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return Switch2ProgramId(metadata, npdm);
-    }
-    if (type == Loader::FileType::NCA) {
-        const FileSys::NCA nca{file};
-        const auto exefs = nca.GetStatus() == Loader::ResultStatus::Success ? nca.GetExeFS() : nullptr;
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return Switch2ProgramId(metadata, npdm);
-    }
-    const auto dir = file != nullptr ? file->GetContainingDirectory() : nullptr;
-    const auto npdm = dir != nullptr ? dir->GetFile("main.npdm") : nullptr;
-    return Switch2ProgramId(metadata, npdm);
+    const FileSys::PatchManager patch{base.updatable_title_id, system.GetFileSystemController(),
+                                      system.GetContentProvider()};
+    return patch.GetSwitch2ProgramId(base.switch2);
 }
 
 struct System::Impl {
@@ -507,7 +511,7 @@ struct System::Impl {
 
         const auto file = GetGameFileFromPath(virtual_filesystem, filepath);
         const auto switch2_program_id =
-            FindSwitch2Program(file, params.program_id, params.program_index);
+            FindSwitch2Program(system, file, params.program_id, params.program_index);
         const bool switch2_program = switch2_program_id.has_value();
         Kernel::KSystemControl::SetApplicationProgramId(switch2_program_id.value_or(0));
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
@@ -541,9 +545,11 @@ struct System::Impl {
             const char* value = std::getenv("EDEN_NX2_CNTFRQ");
             return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
         }();
-        const u64 cntfrq = forced_cntfrq != 0 ? forced_cntfrq
-                           : switch2_program  ? Common::WallClock::Switch2CNTFRQ
-                                              : Common::WallClock::CNTFRQ;
+        const u64 native_cntfrq =
+            switch2_program ? Common::WallClock::Switch2CNTFRQ : Common::WallClock::CNTFRQ;
+        const u64 cntfrq = forced_cntfrq != 0 && !Common::Nextendo::GameOnlineEnabled()
+                              ? forced_cntfrq
+                              : native_cntfrq;
         Common::g_wall_clock.SetGuestCNTFRQ(cntfrq);
         LOG_INFO(Core, "Guest counter frequency: {} Hz", cntfrq);
         // The guest clocks derive from the host TSC calibration (or the OS clock). A wrong rate
@@ -803,6 +809,7 @@ struct System::Impl {
         return perf_stats->GetAndResetStats(core_timing.GetGlobalTimeUs());
     }
 
+    std::optional<Common::Nextendo::GameOnlinePlay> game_online_play;
     Timing::CoreTiming core_timing;
     Kernel::KernelCore kernel;
     /// RealVfsFilesystem instance
@@ -933,6 +940,7 @@ bool System::IsPaused() const {
 
 void System::ShutdownMainProcess() {
     impl->ShutdownMainProcess();
+    impl->game_online_play.reset();
 }
 
 bool System::IsShuttingDown() const {
@@ -966,7 +974,7 @@ bool System::GetNVDECActive() {
 }
 
 void System::InitializeDebugger() {
-    impl->InitializeDebugger(*this, Settings::values.gdbstub_port.GetValue());
+    impl->InitializeDebugger(*this, Settings::GdbStubPort());
 }
 
 SystemResultStatus System::InitializeForGpuReplay(Frontend::EmuWindow& emu_window,
@@ -976,7 +984,15 @@ SystemResultStatus System::InitializeForGpuReplay(Frontend::EmuWindow& emu_windo
 
 SystemResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
                                 Service::AM::FrontendAppletParameters& params) {
-    return impl->Load(*this, emu_window, filepath, params);
+    impl->game_online_play.emplace();
+    Service::Sockets::Nextendo::ClearRememberedHosts();
+    const auto result = impl->Load(*this, emu_window, filepath, params);
+    if (result != SystemResultStatus::Success) {
+        impl->game_online_play.reset();
+        return result;
+    }
+    Network::LogSelectedNetworkInterface();
+    return result;
 }
 
 bool System::IsPoweredOn() const {
@@ -1300,7 +1316,7 @@ bool System::IsMulticore() const {
 }
 
 bool System::DebuggerEnabled() const {
-    return Settings::values.use_gdbstub.GetValue();
+    return Settings::IsGdbStubEnabled();
 }
 
 Core::Debugger& System::GetDebugger() {

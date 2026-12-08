@@ -6,11 +6,17 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <QDialog>
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
+
+#ifdef Q_OS_WIN
+#include "lichii/spotlight/top_bar.h"
+#endif
 
 namespace Core {
 class System;
@@ -40,6 +46,7 @@ class QCheckBox;
 class QColor;
 class QComboBox;
 class QLabel;
+class QSlider;
 class QtConfig;
 class QVBoxLayout;
 
@@ -91,16 +98,21 @@ private slots:
 
 signals:
     void LanguageChanged(const QString& locale);
-    void ExternalContentDirsChanged();
     void FullscreenOnStartChanged(bool enabled);
     void OpenGameFolderRequested(const QString& folder);
-    /// The Get Started wizard installed keys or firmware.
-    void ContentInstalled();
     void GraphicsPresetChanged();
+    /// The background brightness slider moved; Spotlight::BackgroundTone holds the preview.
+    void BackgroundTonePreviewed();
 
 private:
     void changeEvent(QEvent* event) override;
     void reject() override;
+#ifdef Q_OS_WIN
+    bool event(QEvent* event) override;
+    bool nativeEvent(const QByteArray& event_type, void* message, qintptr* result) override;
+
+    Spotlight::WindowsWindowFrame window_frame;
+#endif
     struct PresetSources {
         QComboBox* resolution = nullptr;
         QComboBox* filter = nullptr;
@@ -112,13 +124,13 @@ private:
     };
 
     void BuildSettings();
-    void BuildGeneral(int general, int library, int controls);
-    void BuildLibrary(int library);
+    void SetupGraphics(int graphics);
+    void SetupControls(int controls);
+    void BuildGeneral(int general, int controls);
     void BuildGraphics(int graphics);
-    void BuildControls(int category, int shortcuts);
-    void BuildShortcuts(int shortcuts);
+    void BuildControls(int category);
+    void BuildShortcuts(int general);
     void BuildSystem(int system_page);
-    void BuildProfiles(int profiles);
     void RebuildProfiles();
     void EnsureInput();
     void AddSettingRow(QVBoxLayout* group, QWidget* page, const Settings::BasicSetting& setting,
@@ -148,28 +160,59 @@ private:
     QAbstractButton* add_profile = nullptr;
     bool input_initialized = false;
     QList<int> vibration_strength;
+    /// Sliders moved (by the player, or by the Vibration dialog's changes) since the page was
+    /// built or last applied: only these are written.
+    QList<bool> vibration_touched;
     std::unique_ptr<ConfigurationShared::Builder> builder;
 
-    std::unique_ptr<ConfigureApplets> applets_tab;
-    std::unique_ptr<ConfigureAudio> audio_tab;
-    std::unique_ptr<ConfigureCpu> cpu_tab;
-    std::unique_ptr<ConfigureDebugTab> debug_tab_tab;
-    std::unique_ptr<ConfigureFilesystem> filesystem_tab;
+    template <typename T>
+    class LazyTab {
+    public:
+        explicit LazyTab(std::function<std::unique_ptr<T>()> make_) : make{std::move(make_)} {}
+
+        T* get() {
+            if (!tab) {
+                tab = std::exchange(make, {})();
+                tab->hide();
+            }
+            return tab.get();
+        }
+        T* operator->() {
+            return get();
+        }
+        T* Built() const {
+            return tab.get();
+        }
+
+    private:
+        std::function<std::unique_ptr<T>()> make;
+        std::unique_ptr<T> tab;
+    };
+
+    bool expose_compute_option = false;
+
+    LazyTab<ConfigureApplets> applets_tab;
+    LazyTab<ConfigureAudio> audio_tab;
+    LazyTab<ConfigureCpu> cpu_tab;
+    LazyTab<ConfigureDebugTab> debug_tab_tab;
+    LazyTab<ConfigureFilesystem> filesystem_tab;
     std::unique_ptr<ConfigureGeneral> general_tab;
-    std::unique_ptr<ConfigureGraphicsAdvanced> graphics_advanced_tab;
-    std::unique_ptr<ConfigureGraphicsExtensions> graphics_extensions_tab;
+    LazyTab<ConfigureGraphicsAdvanced> graphics_advanced_tab;
+    LazyTab<ConfigureGraphicsExtensions> graphics_extensions_tab;
     std::unique_ptr<ConfigureUi> ui_tab;
     std::unique_ptr<ConfigureGraphics> graphics_tab;
-    std::unique_ptr<ConfigureHotkeys> hotkeys_tab;
-    std::unique_ptr<ConfigureInput> input_tab;
-    std::unique_ptr<ConfigureNetwork> network_tab;
-    std::unique_ptr<ConfigureProfileManager> profile_tab;
-    std::unique_ptr<ConfigureSystem> system_tab;
+    LazyTab<ConfigureHotkeys> hotkeys_tab;
+    LazyTab<ConfigureInput> input_tab;
+    LazyTab<ConfigureNetwork> network_tab;
+    LazyTab<ConfigureProfileManager> profile_tab;
+    LazyTab<ConfigureSystem> system_tab;
     std::unique_ptr<ConfigureWeb> web_tab;
 
     Spotlight::SettingsPage* settings_page = nullptr;
     Spotlight::ToggleSwitch* start_fullscreen = nullptr;
+    QSlider* background_tone = nullptr;
     QVector<UISettings::GameDir> game_dirs;
+    Spotlight::ToggleSwitch* scan_game_folders = nullptr;
     QVBoxLayout* folders_layout = nullptr;
     QLabel* folder_summary = nullptr;
     bool game_dirs_changed = false;

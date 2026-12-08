@@ -7,6 +7,12 @@
 #include <array>
 #include <numbers>
 #include <optional>
+#include <string_view>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <cfgmgr32.h>
+#endif
 #ifdef __linux__
 #include <cerrno>
 #include <cstring>
@@ -29,6 +35,43 @@
 namespace InputCommon {
 
 namespace {
+#ifdef _WIN32
+bool HasXInput360UsbDevice() {
+    constexpr wchar_t enumerator[] = L"USB";
+    constexpr ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    constexpr std::wstring_view device_id = L"USB\\VID_045E&PID_028E";
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ULONG size{};
+        if (CM_Get_Device_ID_List_SizeW(&size, enumerator, flags) != CR_SUCCESS || size == 0) {
+            return false;
+        }
+
+        std::vector<wchar_t> ids(size);
+        const auto result = CM_Get_Device_ID_ListW(enumerator, ids.data(), size, flags);
+        if (result == CR_BUFFER_SMALL) {
+            continue;
+        }
+        if (result != CR_SUCCESS) {
+            return false;
+        }
+
+        for (auto* id = ids.data(); *id != L'\0';) {
+            const std::wstring_view instance_id{id};
+            if (instance_id.size() > device_id.size() &&
+                (instance_id[device_id.size()] == L'\\' || instance_id[device_id.size()] == L'&') &&
+                CompareStringOrdinal(id, static_cast<int>(device_id.size()), device_id.data(),
+                                     static_cast<int>(device_id.size()), TRUE) == CSTR_EQUAL) {
+                return true;
+            }
+            id += instance_id.size() + 1;
+        }
+        return false;
+    }
+    return false;
+}
+#endif
+
 Common::UUID GetGUID(SDL_Joystick* joystick) {
     const SDL_GUID guid = SDL_GetJoystickGUID(joystick);
     std::array<u8, 16> data{};
@@ -578,6 +621,9 @@ public:
             std::scoped_lock lock{mutex};
             last_motion_update = 0;
             motion_error_count = 0;
+            // A new connection (or none) is tested for vibration again.
+            is_vibration_tested = false;
+            has_vibration = false;
             motion_restart_threshold = InitialMotionRestartThreshold;
         }
         sdl_joystick.reset(joystick);
@@ -1059,9 +1105,9 @@ void SDLDriver::CloseJoysticks() {
 }
 
 SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
-    // Set our application name. Currently passed to DBus by SDL and visible to the user through
-    // their desktop environment.
-    SDL_SetHint(SDL_HINT_APP_NAME, "Eden");
+    // Set our application name. Passed to DBus by SDL and visible to the user through their
+    // desktop environment, and read by the audio backends to name the audio stream.
+    SDL_SetHint(SDL_HINT_APP_NAME, "Lichii");
 
     // Disable raw input. When enabled this setting causes SDL to die when a web applet opens
     SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, Settings::values.enable_raw_input ? "1" : "0");
@@ -1110,9 +1156,19 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
 
     // If the frontend is going to manage the event loop, then we don't start one here
     start_thread = SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0;
-    if (start_thread && !SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
-        LOG_CRITICAL(Input, "SDL_Init failed with: {}", SDL_GetError());
-        return;
+    if (start_thread) {
+#ifdef _WIN32
+        if (HasXInput360UsbDevice() &&
+            SDL_SetHintWithPriority(SDL_HINT_HIDAPI_LIBUSB, "0", SDL_HINT_OVERRIDE)) {
+            LOG_INFO(Input, "SDL libusb disabled for this launch: USB device 045E:028E is present");
+        }
+#endif
+        LOG_INFO(Input, "Starting SDL joystick/gamepad initialization");
+        if (!SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
+            LOG_CRITICAL(Input, "SDL_Init failed with: {}", SDL_GetError());
+            return;
+        }
+        LOG_INFO(Input, "Finished SDL joystick/gamepad initialization");
     }
 
     SDL_AddEventWatch(&SDLEventWatcher, this);
@@ -1221,6 +1277,21 @@ Common::Input::DriverResult SDLDriver::SetVibration(
 bool SDLDriver::IsVibrationEnabled(const PadIdentifier& identifier) {
     const auto joystick =
         GetSDLJoystickByGUID(identifier.guid.RawString(), static_cast<int>(identifier.port));
+    if (!joystick) {
+        return false;
+    }
+    // SDL knows whether the pad has rumble motors. The test below can't tell: with no motor, its
+    // zero-strength stop may succeed without reaching the driver.
+    // An unplugged pad keeps its wrapper, without a handle: it can't vibrate now.
+    SDL_Joystick* const sdl_joystick = joystick->GetSDLJoystick();
+    if (sdl_joystick == nullptr) {
+        return false;
+    }
+    if (!SDL_GetBooleanProperty(SDL_GetJoystickProperties(sdl_joystick),
+                                SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, false)) {
+        joystick->EnableVibration(false);
+        return false;
+    }
 
     static constexpr Common::Input::VibrationStatus test_vibration{
         .low_amplitude = 1.0f / 0xFFFF,

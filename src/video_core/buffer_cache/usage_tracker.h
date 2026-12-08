@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <span>
 #include <utility>
 #include <vector>
@@ -25,10 +26,31 @@ class UsageTracker {
     static constexpr size_t BUFFER_BYTES_PER_BITSHIFT = 6;
     static constexpr size_t BUFFER_PAGE_SHIFT = 6 + BUFFER_BYTES_PER_BITSHIFT;
     static constexpr size_t BUFFER_PAGE_BYTES = 1 << BUFFER_PAGE_SHIFT;
+    static constexpr size_t BLOCK_WORDS_SHIFT = 6; // 64 u64 words (256 KiB) per dirty_blocks bit
+    static constexpr size_t BLOCK_WORDS = size_t{1} << BLOCK_WORDS_SHIFT;
+    static constexpr size_t RECENT_SLOTS = 8;
+
 public:
+    UsageTracker() = default;
+
     explicit UsageTracker(size_t size) {
+        EnsureSize(size);
+    }
+
+    void EnsureSize(size_t size) {
         const size_t num_pages = (size >> BUFFER_PAGE_SHIFT) + 1;
-        pages.resize(num_pages, 0ULL);
+        if (pages.size() < num_pages) {
+            pages.resize(num_pages, 0ULL);
+            const size_t num_blocks = (num_pages + BLOCK_WORDS - 1) >> BLOCK_WORDS_SHIFT;
+            const size_t num_block_words = (num_blocks + 63) >> 6;
+            if (dirty_blocks.size() < num_block_words) {
+                dirty_blocks.resize(num_block_words, 0ULL);
+            }
+        }
+    }
+
+    [[nodiscard]] bool IsTracked() const noexcept {
+        return tracked;
     }
 
     void Reset() noexcept {
@@ -36,17 +58,32 @@ public:
             return;
         }
         tracked = false;
-        // Only Track sets words, and only in [set_begin, set_end): a buffer of hundreds of MiB
-        // bound in part cleared all its words (8 bytes a 4 KiB page) every frame.
-        std::fill(pages.begin() + static_cast<std::ptrdiff_t>(set_begin),
-                  pages.begin() + static_cast<std::ptrdiff_t>(set_end), 0ULL);
-        if (BackX::g_verify && std::ranges::any_of(pages, [](u64 word) { return word != 0; })) {
-            BackX::Mismatch("usage tracker word set outside the tracked extent", set_begin,
-                            set_end);
-            std::ranges::fill(pages, 0ULL);
+        // Clear only 64-word blocks that were actually written into pages[].
+        const size_t num_pages = pages.size();
+        for (size_t bw = dirty_word_begin; bw < dirty_word_end; ++bw) {
+            u64 bits = dirty_blocks[bw];
+            if (bits == 0) {
+                continue;
+            }
+            dirty_blocks[bw] = 0;
+            while (bits != 0) {
+                const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+                bits &= bits - 1;
+                const size_t block = (bw << 6) | bit;
+                const size_t start = block << BLOCK_WORDS_SHIFT;
+                const size_t end = (std::min)(start + BLOCK_WORDS, num_pages);
+                std::fill(pages.begin() + static_cast<std::ptrdiff_t>(start),
+                          pages.begin() + static_cast<std::ptrdiff_t>(end), 0ULL);
+            }
         }
-        set_begin = 0;
-        set_end = 0;
+        if (BackX::g_verify && std::ranges::any_of(pages, [](u64 word) { return word != 0; })) {
+            BackX::Mismatch("usage tracker word set outside the tracked extent", dirty_word_begin,
+                            dirty_word_end);
+            std::ranges::fill(pages, 0ULL);
+            std::ranges::fill(dirty_blocks, 0ULL);
+        }
+        dirty_word_begin = 0;
+        dirty_word_end = 0;
         recent.fill({~u64{0}, 0});
         full_begin = 0;
         full_end = 0;
@@ -62,15 +99,12 @@ public:
             }
         }
         tracked = true;
-        recent[recent_cursor++ % recent.size()] = {offset, size};
+        recent[recent_cursor++ & (RECENT_SLOTS - 1)] = {offset, size};
         const size_t page = offset >> BUFFER_PAGE_SHIFT;
         const size_t page_end = (offset + size) >> BUFFER_PAGE_SHIFT;
         if (page_end < page || page_end >= pages.size()) {
             return;
         }
-        // TrackPage and FillPages below set words only in [page, page_end].
-        set_begin = set_end == 0 ? page : (std::min)(set_begin, page);
-        set_end = (std::max)(set_end, page_end + 1);
         TrackPage(page, offset, size);
         if (page == page_end) {
             return;
@@ -82,10 +116,17 @@ public:
     }
 
     [[nodiscard]] bool IsUsed(u64 offset, u64 size) const noexcept {
+        if (!tracked || size == 0) {
+            return false;
+        }
         const size_t page = offset >> BUFFER_PAGE_SHIFT;
         const size_t page_end = (offset + size) >> BUFFER_PAGE_SHIFT;
         if (page_end < page || page_end >= pages.size()) {
             return false;
+        }
+        const size_t last_page = (offset + size - 1) >> BUFFER_PAGE_SHIFT;
+        if (full_begin < full_end && page < full_end && last_page >= full_begin) {
+            return true;
         }
         if (IsPageUsed(page, offset, size)) {
             return true;
@@ -101,42 +142,57 @@ public:
     }
 
     [[nodiscard]] std::span<const u64> Pages() const noexcept {
+        if (full_begin < full_end) {
+            MaterializeRange(full_begin, full_end);
+        }
         return pages;
     }
 
 private:
+    void MarkBlockDirty(size_t word_index) const noexcept {
+        const size_t block = word_index >> BLOCK_WORDS_SHIFT;
+        const size_t bw = block >> 6;
+        dirty_blocks[bw] |= u64{1} << (block & 63);
+        dirty_word_begin = dirty_word_end == 0 ? bw : (std::min)(dirty_word_begin, bw);
+        dirty_word_end = (std::max)(dirty_word_end, bw + 1);
+    }
+
+    void MaterializeRange(size_t begin, size_t end) const noexcept {
+        if (begin >= end) {
+            return;
+        }
+        std::fill(pages.begin() + static_cast<std::ptrdiff_t>(begin),
+                  pages.begin() + static_cast<std::ptrdiff_t>(end), ~u64{0});
+        const size_t first_block = begin >> BLOCK_WORDS_SHIFT;
+        const size_t last_block = (end - 1) >> BLOCK_WORDS_SHIFT;
+        for (size_t block = first_block; block <= last_block; ++block) {
+            const size_t bw = block >> 6;
+            dirty_blocks[bw] |= u64{1} << (block & 63);
+            dirty_word_begin = dirty_word_end == 0 ? bw : (std::min)(dirty_word_begin, bw);
+            dirty_word_end = (std::max)(dirty_word_end, bw + 1);
+        }
+    }
+
     void FillPages(size_t begin, size_t end) noexcept {
         if (begin >= end) {
             return;
         }
-        // Pages in [full_begin, full_end) are all ones already (only Reset clears a page): fill
-        // around that run and grow it. Keeps tracking a multi-megabyte binding O(1) once filled.
-        if (end < full_begin || begin > full_end) {
-            std::fill(pages.begin() + begin, pages.begin() + end, ~u64{0});
-            if (end - begin > full_end - full_begin) {
-                full_begin = begin;
-                full_end = end;
-            }
+        // Keep the widest contiguous all-ones run [full_begin, full_end) implicitly without
+        // touching pages[] or Reset(). Disjoint smaller runs materialize into pages[].
+        if (full_end == 0) {
+            full_begin = begin;
+            full_end = end;
             return;
         }
-        if (Nx2Perf::Verify()) {
-            static std::atomic<u32> logged{};
-            const size_t check_begin = (std::max)(begin, full_begin);
-            const size_t check_end = (std::min)(end, full_end);
-            if (!std::all_of(pages.begin() + check_begin, pages.begin() + check_end,
-                             [](u64 page) { return page == ~u64{0}; }) &&
-                logged.fetch_add(1, std::memory_order_relaxed) < 64) {
-                LOG_ERROR(HW_GPU, "Nx2Perf draw-binds: usage pages {}..{} not all tracked",
-                          check_begin, check_end);
+        if (end < full_begin || begin > full_end) {
+            if (end - begin > full_end - full_begin) {
+                MaterializeRange(full_begin, full_end);
+                full_begin = begin;
+                full_end = end;
+            } else {
+                MaterializeRange(begin, end);
             }
-            std::fill(pages.begin() + begin, pages.begin() + end, ~u64{0});
-        } else {
-            if (begin < full_begin) {
-                std::fill(pages.begin() + begin, pages.begin() + full_begin, ~u64{0});
-            }
-            if (end > full_end) {
-                std::fill(pages.begin() + full_end, pages.begin() + end, ~u64{0});
-            }
+            return;
         }
         full_begin = (std::min)(begin, full_begin);
         full_end = (std::max)(end, full_end);
@@ -146,13 +202,20 @@ private:
         if (size == 0) {
             return;
         }
+        if (page >= full_begin && page < full_end) {
+            return;
+        }
         const size_t offset_in_page = offset % BUFFER_PAGE_BYTES;
         const size_t first_bit = offset_in_page >> BUFFER_BYTES_PER_BITSHIFT;
         const size_t bytes = std::min<size_t>(size, BUFFER_PAGE_BYTES - offset_in_page);
         const size_t last_bit = (offset_in_page + bytes - 1) >> BUFFER_BYTES_PER_BITSHIFT;
         const size_t num_bits = last_bit - first_bit + 1;
         const size_t mask = ~u64{0} >> (64 - num_bits);
-        pages[page] |= (~u64{0} & mask) << first_bit;
+        const u64 bits = (~u64{0} & mask) << first_bit;
+        if ((pages[page] & bits) != bits) {
+            pages[page] |= bits;
+            MarkBlockDirty(static_cast<size_t>(page));
+        }
     }
 
     bool IsPageUsed(u64 page, u64 offset, u64 size) const noexcept {
@@ -170,16 +233,25 @@ private:
     }
 
 private:
-    std::vector<u64> pages;
+    mutable std::vector<u64> pages;
+    mutable std::vector<u64> dirty_blocks;
+    mutable size_t dirty_word_begin{};
+    mutable size_t dirty_word_end{};
     /// Ranges tracked last, (offset, size).
-    std::array<std::pair<u64, u64>, 4> recent{{{~u64{0}, 0}, {~u64{0}, 0}, {~u64{0}, 0}, {~u64{0}, 0}}};
+    std::array<std::pair<u64, u64>, RECENT_SLOTS> recent{{
+        {~u64{0}, 0},
+        {~u64{0}, 0},
+        {~u64{0}, 0},
+        {~u64{0}, 0},
+        {~u64{0}, 0},
+        {~u64{0}, 0},
+        {~u64{0}, 0},
+        {~u64{0}, 0},
+    }};
     size_t recent_cursor{};
-    /// Pages known to be all ones (FillPages).
+    /// Implicit all-ones page run [full_begin, full_end); zero writes on Track and Reset.
     size_t full_begin{};
     size_t full_end{};
-    /// The words set since the last reset lie in [set_begin, set_end) (none when set_end is 0).
-    size_t set_begin{};
-    size_t set_end{};
     bool tracked{};
 };
 

@@ -173,16 +173,26 @@ public:
         return ((synchronized_mask >> slot) & 1) != 0;
     }
 
-    /// Call 'func' for each CPU modified range and unmark those pages as CPU modified
+    /// Call 'func' for each CPU modified range and unmark those pages as CPU modified.
+    /// Returns whether any untracked page was newly tracked during the call.
     template <typename Func>
-    void ForEachUploadRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
+    bool ForEachUploadRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
         const auto upload = [this, &func](VAddr address, u64 size) {
             ever_synchronized_pages.Mark(address, size);
             func(address, size);
         };
-        IteratePages<true>(query_cpu_range, query_size, [&upload](Manager* manager, u64 offset, size_t size) {
-            manager->ForEachModifiedRange(Type::CPU, true, manager->cpu_addr + offset, size, upload);
-        });
+        typename Manager::CollectedRanges batch_ranges;
+        IteratePages<true>(query_cpu_range, query_size,
+                           [&upload, &batch_ranges](Manager* manager, u64 offset, size_t size) {
+                               manager->ForEachModifiedRange(Type::CPU, true,
+                                                             manager->cpu_addr + offset, size,
+                                                             upload, &batch_ranges);
+                           });
+        if (!batch_ranges.empty()) {
+            ApplyBatchTrackRanges(batch_ranges);
+            return true;
+        }
+        return false;
     }
 
     /// Call 'func' for each range marked as Preflushable
@@ -211,23 +221,43 @@ public:
     /// ForEachUploadRange without the clean words (word_manager.h) at either end of each manager's
     /// part of the range: they have nothing to find or change. A per-word form of PR #161's skip.
     template <typename Func>
-    void ForEachDirtyUploadRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
+    bool ForEachDirtyUploadRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
         const auto upload = [this, &func](VAddr address, u64 size) {
             ever_synchronized_pages.Mark(address, size);
             func(address, size);
         };
-        IteratePages<true>(query_cpu_range, query_size, [&upload](Manager* manager, u64 offset, size_t size) {
-            const u64 dirty =
-                manager->DirtyWords(offset / BYTES_PER_WORD, (offset + size - 1) / BYTES_PER_WORD);
-            if (dirty == 0) {
-                return;
-            }
-            const u64 begin = (std::max<u64>)(offset, std::countr_zero(dirty) * BYTES_PER_WORD);
-            const u64 end =
-                (std::min<u64>)(offset + size, (64 - std::countl_zero(dirty)) * BYTES_PER_WORD);
-            manager->ForEachModifiedRange(Type::CPU, true, manager->cpu_addr + begin,
-                                          static_cast<s64>(end - begin), upload);
-        });
+        typename Manager::CollectedRanges batch_ranges;
+        IteratePages<true>(
+            query_cpu_range, query_size,
+            [&upload, &batch_ranges](Manager* manager, u64 offset, size_t size) {
+                const u64 dirty = manager->DirtyWords(offset / BYTES_PER_WORD,
+                                                      (offset + size - 1) / BYTES_PER_WORD);
+                if (dirty == 0) {
+                    return;
+                }
+                const u64 begin = (std::max<u64>)(offset, std::countr_zero(dirty) * BYTES_PER_WORD);
+                const u64 end =
+                    (std::min<u64>)(offset + size, (64 - std::countl_zero(dirty)) * BYTES_PER_WORD);
+                manager->ForEachModifiedRange(Type::CPU, true, manager->cpu_addr + begin,
+                                              static_cast<s64>(end - begin), upload, &batch_ranges);
+            });
+        if (!batch_ranges.empty()) {
+            ApplyBatchTrackRanges(batch_ranges);
+            return true;
+        }
+        return false;
+    }
+
+    void ApplyBatchTrackRanges(typename Manager::CollectedRanges& ranges) const {
+        ASSERT_MSG(t_deferred_page_caching == nullptr,
+                   "ApplyBatchTrackRanges called while DeferredPageCaching scope is active");
+        if (ranges.size() > 1) {
+            std::sort(ranges.begin(), ranges.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            Manager::CoalesceInPlace(ranges);
+        }
+        device_tracker->UpdatePagesCachedBatch(
+            std::span<const std::pair<VAddr, size_t>>(ranges.data(), ranges.size()), 1);
     }
     /// Whether a page of the range ever left the CPU-modified state (an upload or an unmark) or
     /// was marked GPU-modified or preflushable. Pages without any are CPU-modified as their

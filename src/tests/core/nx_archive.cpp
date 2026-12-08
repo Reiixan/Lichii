@@ -27,6 +27,7 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/loader/loader.h"
+#include "core/loader/nca.h"
 #include "core/loader/nx.h"
 #include "tests/core/system_test_context.h"
 
@@ -260,7 +261,8 @@ TEST_CASE("NX: the program index selects a secondary program", "[core][nx]") {
     }
 }
 
-TEST_CASE("NX: a standalone update shows its version and can be disabled", "[core][nx]") {
+TEST_CASE("NX: a standalone update shows its version and can be disabled",
+          "[core][nx][boot-version]") {
     ScopedSystemTestContext environment;
     Core::System system;
     const auto display_version = [&] {
@@ -271,6 +273,9 @@ TEST_CASE("NX: a standalone update shows its version and can be disabled", "[cor
     };
     // Added from a bare update folder: no display version, no base dependency.
     CHECK(display_version() == "v131072");
+    Loader::AppLoader_NX loader{system, OpenFixture("standalone_update.nx")};
+    CHECK(loader.ReadBootVersion(system, Loader::AppLoader::BootVersionFormat::DisplayOnly)
+              .empty());
     Settings::values.disabled_addons[ApplicationId] = {"Update@131072"};
     const auto without = display_version();
     Settings::values.disabled_addons.erase(ApplicationId);
@@ -394,7 +399,88 @@ TEST_CASE("NX: a native base supports external updates and version disabling",
                       4096, std::string_view(archive) == "native_external_base.nx" ? 0x11 : 0x22));
             CHECK(build_byte(true) ==
                   (std::string_view(archive) == "native_external_base.nx" ? 0x11 : 0x22));
+
+            const auto packed = provider.GetEntryForVersion(
+                FileSys::GetUpdateTitleID(ApplicationId), FileSys::ContentRecordType::Program, 2);
+            REQUIRE(packed);
+            provider.ClearAllEntries();
+            Settings::values.disabled_addons[ApplicationId] = {"Update@131072"};
+            const auto patched = patches.PatchRomFS(base.get(), base->GetRomFS(),
+                                                     FileSys::ContentRecordType::Program, packed);
+            const auto tree = FileSys::ExtractRomFS(patched);
+            REQUIRE(tree);
+            REQUIRE(tree->GetFile("data.bin"));
+            CHECK(tree->GetFile("data.bin")->ReadAllBytes() == std::vector<u8>(4096, 0x33));
+            Settings::values.disabled_addons[ApplicationId] = {"Update"};
+            CHECK(patches.PatchRomFS(base.get(), base->GetRomFS(),
+                                     FileSys::ContentRecordType::Program, packed) ==
+                  base->GetRomFS());
         }
+    }
+}
+
+TEST_CASE("Boot version follows the enabled update source and version", "[boot-version]") {
+    ScopedSystemTestContext environment;
+    FileSys::ManualContentProvider fixture;
+    REQUIRE(fixture.AddEntriesFromContainer(OpenFixture("external_update.nsp")));
+    const auto update_file = fixture.GetEntryRaw(FileSys::GetUpdateTitleID(ApplicationId),
+                                                 FileSys::ContentRecordType::Program);
+    const auto control_file = fixture.GetEntryRaw(FileSys::GetUpdateTitleID(ApplicationId),
+                                                  FileSys::ContentRecordType::Control);
+    REQUIRE(update_file);
+    REQUIRE(control_file);
+
+    for (const u64 id : std::array<u64, 2>{ApplicationId, 0x0400C3F00006E000ULL}) {
+        CAPTURE(id);
+        Core::System system;
+        FileSys::ManualContentProvider nand;
+        FileSys::ManualContentProvider manual;
+        system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
+        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::UserNAND, &nand);
+        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual, &manual);
+
+        const auto update_id = FileSys::GetUpdateTitleID(id);
+        const auto previous = Settings::values.disabled_addons[id];
+        SCOPE_EXIT {
+            Settings::values.disabled_addons[id] = previous;
+        };
+        Settings::values.disabled_addons[id].clear();
+        nand.AddEntry(FileSys::TitleType::Update, FileSys::ContentRecordType::Program, update_id,
+                      update_file);
+        nand.AddEntry(FileSys::TitleType::Update, FileSys::ContentRecordType::Control, update_id,
+                      control_file);
+        Loader::AppLoader_NCA loader{update_file, id};
+        CHECK(loader.ReadBootVersion(system) == "1.2");
+
+        manual.AddEntryWithVersion(FileSys::TitleType::Update, FileSys::ContentRecordType::Program,
+                                   update_id, 0x80000, "1.8.0", update_file);
+        manual.AddEntryWithVersion(FileSys::TitleType::Update, FileSys::ContentRecordType::Program,
+                                   update_id, 0x90000, "1.9.0", update_file);
+        manual.AddEntryWithVersion(FileSys::TitleType::Update, FileSys::ContentRecordType::Program,
+                                   update_id, 0xA0000, "", update_file);
+        CHECK(loader.ReadBootVersion(system) == "v655360");
+        CHECK(loader.ReadBootVersion(system, Loader::AppLoader::BootVersionFormat::DisplayOnly)
+                  .empty());
+        const FileSys::PatchManager pm{id, system.GetFileSystemController(),
+                                       system.GetContentProvider()};
+        CHECK(pm.GetEnabledUpdateDisplayVersion(false) == std::optional{std::string{}});
+        Settings::values.disabled_addons[id] = {"Update@655360"};
+        CHECK(loader.ReadBootVersion(system) == "1.9.0");
+        Settings::values.disabled_addons[id].push_back("Update@589824");
+        CHECK(loader.ReadBootVersion(system) == "1.8.0");
+        Settings::values.disabled_addons[id].push_back("Update@524288");
+        CHECK(loader.ReadBootVersion(system) == "1.2");
+        Settings::values.disabled_addons[id].push_back("Update (NAND)");
+        CHECK(loader.ReadBootVersion(system).empty());
+        CHECK_FALSE(pm.GetEnabledUpdateDisplayVersion(false).has_value());
+        nand.AddEntry(FileSys::TitleType::Application, FileSys::ContentRecordType::Control, id,
+                      control_file);
+        CHECK(pm.GetBaseDisplayVersion() == "1.2");
+
+        Loader::AppLoader_NX tree{system, OpenFixture("lichii_synthetic.nx")};
+        REQUIRE(tree.ReadContainerUpdateVersion() == "1.2.0");
+        Settings::values.disabled_addons[id].clear();
+        CHECK(tree.ReadBootVersion(system) == "1.2.0");
     }
 }
 

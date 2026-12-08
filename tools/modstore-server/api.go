@@ -100,7 +100,17 @@ func (s *store) registerReads(mux *http.ServeMux, prefix string, admin bool) {
 		return s.listMods(w, r, admin)
 	}, catalogFillSlots)
 	jsonRead("/mods/{id}", func(w http.ResponseWriter, r *http.Request) error {
-		detail, err := s.detail(r.Context(), r.PathValue("id"), admin, catalogTargets(w, r, admin))
+		installable := false
+		if !admin {
+			q, err := params(r, "installable")
+			if err != nil {
+				return err
+			}
+			if installable, err = installableView(q); err != nil {
+				return err
+			}
+		}
+		detail, err := s.detail(r.Context(), r.PathValue("id"), admin, catalogTargets(w, r, admin), installable)
 		if err != nil {
 			return err
 		}
@@ -213,11 +223,15 @@ func pageBounds(q url.Values) (int, int, error) {
 }
 
 func (s *store) listGames(w http.ResponseWriter, r *http.Request) error {
-	q, err := params(r, "limit", "offset")
+	q, err := params(r, "limit", "offset", "installable")
 	if err != nil {
 		return err
 	}
 	limit, offset, err := pageBounds(q)
+	if err != nil {
+		return err
+	}
+	installable, err := installableView(q)
 	if err != nil {
 		return err
 	}
@@ -226,7 +240,7 @@ func (s *store) listGames(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	games := view.data(githubCatalog(r)).games
+	games := view.data(githubCatalog(r), installable).games
 	start := min(offset, len(games))
 	result := page[game]{Items: games[start:min(start+limit+1, len(games))]}
 	result.trim(limit, offset)
@@ -238,8 +252,14 @@ func (s *store) listMods(w http.ResponseWriter, r *http.Request, admin bool) err
 	allowed := []string{"title_id", "q", "type", "sort", "limit", "offset"}
 	if admin {
 		allowed = append(allowed, "status")
+	} else {
+		allowed = append(allowed, "installable")
 	}
 	q, err := params(r, allowed...)
+	if err != nil {
+		return err
+	}
+	installable, err := installableView(q)
 	if err != nil {
 		return err
 	}
@@ -267,7 +287,7 @@ func (s *store) listMods(w http.ResponseWriter, r *http.Request, admin bool) err
 		if err != nil {
 			return err
 		}
-		result := view.data(githubCatalog(r)).mods(title, term, category, sort == "name", limit, offset)
+		result := view.data(githubCatalog(r), installable).mods(title, term, category, sort == "name", limit, offset)
 		reply(w, 200, map[string]any{"mods": result.Items, "next_offset": result.NextOffset})
 		return nil
 	}

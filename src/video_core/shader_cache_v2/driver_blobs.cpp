@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstring>
 #include <unordered_set>
 #include <utility>
 
@@ -155,29 +156,57 @@ DriverBlobStore::~DriverBlobStore() {
 }
 
 std::optional<std::vector<u8>> DriverBlobStore::Find(RecordKind kind, u64 key) {
-    std::scoped_lock lock{mutex};
-    const auto it = index.find({kind, key});
-    if (closed || it == index.end() || it->second.state != State::Stored) {
-        return std::nullopt;
+    u64 offset{};
+    u32 payload_size{};
+    {
+        std::scoped_lock lock{mutex};
+        const auto it = index.find({kind, key});
+        if (closed || it == index.end() || it->second.state != State::Stored) {
+            return std::nullopt;
+        }
+        const Entry& entry = it->second;
+        if (!reader.IsOpen()) {
+            // A new file: opened once it holds a blob of this session
+            reader.Open(file, Common::FS::FileAccessMode::Read, Common::FS::FileType::BinaryFile,
+                        Common::FS::FileShareFlag::ShareReadWrite);
+            if (!reader.IsOpen()) {
+                return std::nullopt;
+            }
+        }
+        offset = entry.offset;
+        payload_size = entry.payload_size;
+        ++active_reads;
     }
-    Entry& entry = it->second;
-    if (!reader.IsOpen()) {
-        // A new file: opened once it holds a blob of this session
-        reader.Open(file, Common::FS::FileAccessMode::Read, Common::FS::FileType::BinaryFile,
-                    Common::FS::FileShareFlag::ShareReadWrite);
-    }
-    std::vector<u8> bytes(RecordHeaderSize + entry.payload_size + RecordHashSize);
+
+    std::vector<u8> bytes(RecordHeaderSize + payload_size + RecordHashSize);
     std::optional<LogRecord> record;
-    if (reader.Seek(static_cast<s64>(entry.offset)) &&
-        reader.ReadSpan(std::span<u8>{bytes}) == bytes.size()) {
-        record = ParseRecord(bytes, entry.offset);
+    if (reader.ReadAt(offset, std::span<u8>{bytes}) == bytes.size()) {
+        record = ParseRecord(bytes, offset);
     }
-    if (!record || record->kind != kind || record->key != key) {
-        entry.state = State::Rejected;
-        rejected.fetch_add(1, std::memory_order_relaxed);
+    const bool valid = record && record->kind == kind && record->key == key;
+    {
+        std::scoped_lock lock{mutex};
+        if (!valid) {
+            if (const auto it = index.find({kind, key});
+                it != index.end() && it->second.state == State::Stored &&
+                it->second.offset == offset) {
+                it->second.state = State::Rejected;
+            }
+            rejected.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (--active_reads == 0 && closed) {
+            reads_done.notify_all();
+        }
+    }
+    if (!valid) {
         return std::nullopt;
     }
-    return std::vector<u8>(record->payload.begin(), record->payload.end());
+    const size_t size = record->payload.size();
+    if (size != 0 && record->payload.data() != bytes.data()) {
+        std::memmove(bytes.data(), record->payload.data(), size);
+    }
+    bytes.resize(size);
+    return bytes;
 }
 
 void DriverBlobStore::Used(RecordKind kind, u64 key) {
@@ -259,6 +288,7 @@ void DriverBlobStore::Close() {
         return;
     }
     closed = true;
+    reads_done.wait(lock, [this] { return active_reads == 0; });
     // Before the compaction: Windows doesn't rename over a file that is open.
     reader.Close();
     u64 max_bytes = options.max_bytes;

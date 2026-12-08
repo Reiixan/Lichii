@@ -733,9 +733,7 @@ void NextendoGameLine::SetProgramId(u64 program_id_) {
 void NextendoGameLine::Refresh() {
     const auto& live = NextendoLive::Instance();
     const auto* game = live.Find(program_id);
-    // Switch 2 titles also show before their servers report players, with the version they need.
     const auto* switch2 = Connected() ? Common::Nextendo::FindSwitch2Title(program_id) : nullptr;
-    setVisible(game != nullptr || switch2 != nullptr);
     parts.clear();
     friend_names.clear();
     if (game) {
@@ -748,15 +746,13 @@ void NextendoGameLine::Refresh() {
         friend_names = game->friends;
     }
     if (switch2) {
-        parts << tr("Online with version %1")
-                     .arg(QString::fromUtf8(switch2->version.data(),
-                                            static_cast<qsizetype>(switch2->version.size())));
         const auto account = Common::Nextendo::LoadAccount(
             Service::Account::Nextendo::CurrentProfile(*QtCommon::system));
         if (account && !Common::Nextendo::MissingSwitch2Scope(program_id, *account).empty()) {
             parts << tr("Sign in again to allow NextRupees");
         }
     }
+    setVisible(!parts.isEmpty());
     friends = friend_names.isEmpty() ? QString{} : Friends(friend_names.size());
     playing = game != nullptr && game->players > 0;
     setToolTip(OnlineBadgeToolTip(program_id));

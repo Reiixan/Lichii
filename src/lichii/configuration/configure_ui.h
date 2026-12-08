@@ -7,6 +7,7 @@
 #include <QWidget>
 #include "common/settings_enums.h"
 
+class QCheckBox;
 class QLineEdit;
 
 namespace Core {
@@ -36,8 +37,6 @@ signals:
     void LanguageChanged(const QString& locale);
 
 private:
-    void RequestGameListUpdate();
-
     void SetConfiguration();
 
     void changeEvent(QEvent*) override;
@@ -54,6 +53,7 @@ private:
 
     std::unique_ptr<Ui::ConfigureUi> ui;
     QLineEdit* steamgriddb_key_edit = nullptr;
+    QCheckBox* steamgriddb_auto_art = nullptr;
 
     Settings::AspectRatio ratio;
     Settings::ResolutionSetup resolution_setting;

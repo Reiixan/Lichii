@@ -11,6 +11,7 @@
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/submission_package.h"
 #include "core/hle/kernel/k_process.h"
@@ -159,6 +160,13 @@ ResultStatus AppLoader_XCI::ReadProgramIds(std::vector<u64>& out_program_ids) {
     return ResultStatus::Success;
 }
 
+std::optional<u64> AppLoader_XCI::ReadSwitch2ProgramId(u64 program_id) const {
+    if (xci->GetStatus() == ResultStatus::Success && program_id != xci->GetProgramTitleID()) {
+        return AppLoader::ReadSwitch2ProgramId(program_id);
+    }
+    return FileSys::ProgramMetadata::ReadSwitch2ProgramId(xci->GetProgramExeFS());
+}
+
 ResultStatus AppLoader_XCI::ReadIcon(std::vector<u8>& buffer) {
     if (icon_file == nullptr) {
         return ResultStatus::ErrorNoControl;
@@ -175,6 +183,17 @@ ResultStatus AppLoader_XCI::ReadTitle(std::string& title) {
 
     title = nacp_file->GetApplicationName();
     return ResultStatus::Success;
+}
+
+ResultStatus AppLoader_XCI::ReadDisplayVersion(std::string& version) {
+    if (const auto control = xci->GetNCAByType(FileSys::NCAContentType::Control)) {
+        const auto metadata = FileSys::PatchManager::ParseControlRomFS(control->GetRomFS());
+        if (metadata.first) {
+            version = metadata.first->GetVersionString();
+            return ResultStatus::Success;
+        }
+    }
+    return ResultStatus::ErrorNoControl;
 }
 
 ResultStatus AppLoader_XCI::ReadControlData(FileSys::NACP& control) {

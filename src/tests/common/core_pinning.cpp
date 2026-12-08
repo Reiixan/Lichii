@@ -41,11 +41,12 @@ using Common::LogicalProcessor;
 constexpr u32 FirstCpuSetId = 256;
 
 void AddCores(std::vector<LogicalProcessor>& processors, u32 cores, u32 threads_per_core,
-              u8 efficiency_class) {
+              u8 efficiency_class, u32 cache_domain = 0) {
     for (u32 core = 0; core < cores; ++core) {
         const u32 first = static_cast<u32>(processors.size());
         for (u32 thread = 0; thread < threads_per_core; ++thread) {
-            processors.push_back({FirstCpuSetId + first + thread, first, efficiency_class});
+            processors.push_back(
+                {FirstCpuSetId + first + thread, first, efficiency_class, cache_domain});
         }
     }
 }
@@ -254,6 +255,50 @@ TEST_CASE("Core pinning: a 4P+4E CPU whose E-cores rank lower is skipped",
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 4);
     CheckSkipped(plan);
+}
+
+TEST_CASE("Core pinning: dual-CCD 16 cores stays within one L3 cache domain",
+          "[common][core_pinning]") {
+    std::vector<LogicalProcessor> processors;
+    AddCores(processors, 8, 2, 0, 0);
+    AddCores(processors, 8, 2, 0, 16);
+    const auto plan = Common::PlanGpuThreadPinning(processors);
+    CHECK(plan.performance_cores == 16);
+    CHECK(plan.domain_cores == 8);
+    CHECK(plan.single_cache_domain);
+    CHECK(plan.front == Ids(2, 2));
+    CHECK(plan.back == Ids(4, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 10)));
+    CheckCoresAreDedicated(processors, plan);
+}
+
+TEST_CASE("Core pinning: dual-CCD 12 cores stays within one L3 cache domain",
+          "[common][core_pinning]") {
+    std::vector<LogicalProcessor> processors;
+    AddCores(processors, 6, 2, 0, 0);
+    AddCores(processors, 6, 2, 0, 12);
+    const auto plan = Common::PlanGpuThreadPinning(processors);
+    CHECK(plan.performance_cores == 12);
+    CHECK(plan.domain_cores == 6);
+    CHECK(plan.single_cache_domain);
+    CHECK(plan.front == Ids(2, 2));
+    CHECK(plan.back == Ids(4, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 6)));
+    CheckCoresAreDedicated(processors, plan);
+}
+
+TEST_CASE("Core pinning: dual-CCX 4+4 cores spans both domains", "[common][core_pinning]") {
+    std::vector<LogicalProcessor> processors;
+    AddCores(processors, 4, 2, 0, 0);
+    AddCores(processors, 4, 2, 0, 8);
+    const auto plan = Common::PlanGpuThreadPinning(processors);
+    CHECK(plan.performance_cores == 8);
+    CHECK(plan.domain_cores == 8);
+    CHECK(!plan.single_cache_domain);
+    CHECK(plan.front == Ids(2, 2));
+    CHECK(plan.back == Ids(4, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 10)));
+    CheckCoresAreDedicated(processors, plan);
 }
 
 #if defined(__linux__) && !defined(__ANDROID__)

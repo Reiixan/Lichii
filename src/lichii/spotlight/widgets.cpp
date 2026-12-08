@@ -46,6 +46,36 @@ protected:
 private:
     int duration;
 };
+
+// QGraphicsOpacityEffect resamples the widget's pixmap when the scale is fractional; this copies
+// it pixel for pixel instead.
+class FadeEffect final : public QGraphicsOpacityEffect {
+public:
+    using QGraphicsOpacityEffect::QGraphicsOpacityEffect;
+
+protected:
+    void draw(QPainter* painter) override {
+        if (opacity() >= 1.0) {
+            drawSource(painter);
+            return;
+        }
+        if (opacity() <= 0.0) {
+            return;
+        }
+        QPoint offset;
+        const QPixmap pixmap = sourcePixmap(Qt::DeviceCoordinates, &offset, NoPad);
+        if (pixmap.isNull()) {
+            return;
+        }
+        const qreal ratio = pixmap.devicePixelRatio();
+        painter->save();
+        painter->setOpacity(opacity());
+        painter->setWorldTransform(QTransform::fromScale(1 / ratio, 1 / ratio));
+        painter->drawPixmap(QRectF(QPointF(offset) * ratio, pixmap.size()), pixmap,
+                            QRectF(QPointF(), pixmap.size()));
+        painter->restore();
+    }
+};
 } // namespace
 
 QString KeyText(const QKeySequence& sequence) {
@@ -73,7 +103,7 @@ void FadeIn(QWidget* widget, int duration) {
     if (!widget->isVisible() || widget->graphicsEffect() != nullptr) {
         return;
     }
-    auto* effect = new QGraphicsOpacityEffect(widget);
+    auto* effect = new FadeEffect(widget);
     effect->setOpacity(0);
     widget->setGraphicsEffect(effect);
     auto* animation = new QPropertyAnimation(effect, "opacity", widget);

@@ -54,7 +54,8 @@ void A32EmitX64::GenFastmemFallbacks() {
             for (int value_idx : idxes) {
                 for (const auto& [bitsize, callback] : read_callbacks) {
                     code.align();
-                    read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    const auto read_fn = code.getCurr<void (*)()>();
+                    read_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr_idx][value_idx] = read_fn;
                     ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
                     // params = { this, vaddr, size }
                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
@@ -69,12 +70,13 @@ void A32EmitX64::GenFastmemFallbacks() {
                     ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
                     code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
                     code.ret();
-                    PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a32_read_fallback_{}", bitsize));
+                    PerfMapRegister(read_fn, code.getCurr(), fmt::format("a32_read_fallback_{}", bitsize));
                 }
 
                 for (const auto& [bitsize, callback] : write_callbacks) {
                     code.align();
-                    write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    const auto write_fn = code.getCurr<void (*)()>();
+                    write_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr_idx][value_idx] = write_fn;
                     ABI_PushCallerSaveRegistersAndAdjustStack(code);
                     // params = { this, vaddr, value, size }
                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
@@ -98,12 +100,13 @@ void A32EmitX64::GenFastmemFallbacks() {
                     if (ordered) code.mfence();
                     ABI_PopCallerSaveRegistersAndAdjustStack(code);
                     code.ret();
-                    PerfMapRegister(write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a32_write_fallback_{}", bitsize));
+                    PerfMapRegister(write_fn, code.getCurr(), fmt::format("a32_write_fallback_{}", bitsize));
                 }
 
                 for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
                     code.align();
-                    exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    const auto excl_fn = code.getCurr<void (*)()>();
+                    exclusive_write_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr_idx][value_idx] = excl_fn;
                     ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
                         code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
@@ -126,14 +129,27 @@ void A32EmitX64::GenFastmemFallbacks() {
                     callback.EmitCall(code);
                     ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
                     code.ret();
-                    PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a32_exclusive_write_fallback_{}", bitsize));
+                    PerfMapRegister(excl_fn, code.getCurr(), fmt::format("a32_exclusive_write_fallback_{}", bitsize));
                 }
             }
         }
     }
 }
 
-static void RecordFastmemFault(const A32::UserConfig&, bool) {}
+static void RecordFastmemFault(u64, bool) {}
+static void RecordInvalidatedBlocks(u64, size_t, size_t) {}
+
+void A32EmitX64::EmitUserConfigPointer(Xbyak::Reg64 reg) {
+    code.mov(reg, std::bit_cast<u64>(&conf));
+}
+
+void A32EmitX64::EmitExclusiveAddressPointer(Xbyak::Reg64 reg) {
+    code.mov(reg, std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
+}
+
+void A32EmitX64::EmitExclusiveValuePointer(Xbyak::Reg64 reg) {
+    code.mov(reg, std::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
+}
 
 #define Axx A32
 #include "dynarmic/backend/x64/emit_x64_memory.cpp.inc"

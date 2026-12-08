@@ -35,7 +35,7 @@ struct FastLinkedGraphicsPipeline {
         const bool output = subset == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
         const VkGraphicsPipelineLibraryCreateInfoEXT library_ci{
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
-            .flags = subset,
+            .flags = static_cast<VkGraphicsPipelineLibraryFlagsEXT>(subset),
         };
         auto rasterization = *whole.pRasterizationState;
         rasterization.rasterizerDiscardEnable = VK_FALSE;

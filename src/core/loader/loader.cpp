@@ -15,6 +15,7 @@
 #include "common/logging.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/common_funcs.h"
@@ -78,9 +79,23 @@ std::optional<IndexedProgram> ResolveIndexedProgram(Core::System& system, u64 pr
     return std::nullopt;
 }
 
+bool HasApplicationProgramContent(const std::shared_ptr<FileSys::NSP>& nsp) {
+    if (!nsp) {
+        return false;
+    }
+
+    const auto& ncas = nsp->GetNCAs();
+    return std::any_of(ncas.cbegin(), ncas.cend(), [](const auto& title_entry) {
+        const auto& nca_map = title_entry.second;
+        return nca_map.find({FileSys::TitleType::Application,
+                             FileSys::ContentRecordType::Program}) != nca_map.end();
+    });
+}
+
+} // namespace
+
 std::shared_ptr<FileSys::NSP> OpenContainerAsNsp(FileSys::VirtualFile file, FileType type,
-                                                 u64 program_id = 0,
-                                                 std::size_t program_index = 0) {
+                                                 u64 program_id, std::size_t program_index) {
     if (!file) {
         return nullptr;
     }
@@ -110,22 +125,6 @@ std::shared_ptr<FileSys::NSP> OpenContainerAsNsp(FileSys::VirtualFile file, File
 
     return nullptr;
 }
-
-bool HasApplicationProgramContent(const std::shared_ptr<FileSys::NSP>& nsp) {
-    if (!nsp) {
-        return false;
-    }
-
-    const auto& ncas = nsp->GetNCAs();
-    return std::any_of(ncas.cbegin(), ncas.cend(), [](const auto& title_entry) {
-        const auto& nca_map = title_entry.second;
-        return nca_map.find(
-                   {FileSys::TitleType::Application, FileSys::ContentRecordType::Program}) !=
-               nca_map.end();
-    });
-}
-
-} // namespace
 
 FileType IdentifyFile(FileSys::VirtualFile file) {
     if (const auto nsp_type = IdentifyFileLoader<AppLoader_NSP>(file)) {
@@ -375,6 +374,10 @@ std::ostream& operator<<(std::ostream& os, ResultStatus status) {
 AppLoader::AppLoader(FileSys::VirtualFile file_) : file(std::move(file_)) {}
 AppLoader::~AppLoader() = default;
 
+std::optional<u64> AppLoader::ReadSwitch2ProgramId(u64 program_id) const {
+    return Core::FindSwitch2Program(file, program_id, 0);
+}
+
 ResultStatus AppLoader::ReadDeveloper(std::string& developer) {
     FileSys::NACP control;
     if (const ResultStatus result = ReadControlData(control); result != ResultStatus::Success) {
@@ -391,6 +394,25 @@ ResultStatus AppLoader::ReadDisplayVersion(std::string& version) {
     }
     version = control.GetVersionString();
     return ResultStatus::Success;
+}
+
+std::string AppLoader::ReadBootVersion(Core::System& system, BootVersionFormat format) {
+    std::string version;
+    u64 source_id{};
+    if (BootsInstalledUpdate() && ReadBootSourceProgramId(source_id) == ResultStatus::Success &&
+        source_id != 0) {
+        const FileSys::PatchManager patches{source_id, system.GetFileSystemController(),
+                                            system.GetContentProvider()};
+        const bool include_revision = format == BootVersionFormat::DisplayOrRevision;
+        if (auto update_version = patches.GetEnabledUpdateDisplayVersion(include_revision)) {
+            return std::move(*update_version);
+        }
+        if (ReadBaseDisplayVersion(version) == ResultStatus::Success && !version.empty()) {
+            return version;
+        }
+        return patches.GetBaseDisplayVersion();
+    }
+    return ReadBootFileVersion(version, format) == ResultStatus::Success ? version : std::string{};
 }
 
 std::optional<std::string> AppLoader::ReadMainBuildIdHex(Core::System& system) {

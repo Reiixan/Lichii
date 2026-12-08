@@ -7,6 +7,7 @@
 #include <QPixmapCache>
 
 #include "lichii/game/artwork_image.h"
+#include "lichii/game/folder_badge.h"
 #include "lichii/game/game_card.h"
 #include "lichii/spotlight/nextendo_live.h"
 #include "lichii/spotlight/theme.h"
@@ -51,9 +52,9 @@ QPixmap SoftShadow(QSizeF size, qreal radius, int blur, const QColor& color, qre
 
 void PaintShadow(QPainter& painter, const QRectF& rect, qreal radius, int blur, int offset,
                  const QColor& color) {
-    painter.drawPixmap(rect.topLeft() + QPointF(-blur, offset - blur),
-                       SoftShadow(rect.size(), radius, blur, color,
-                                  painter.device()->devicePixelRatioF()));
+    ArtworkImage::DrawPixmap(
+        painter, rect.topLeft() + QPointF(-blur, offset - blur),
+        SoftShadow(rect.size(), radius, blur, color, painter.device()->devicePixelRatioF()));
 }
 
 } // namespace
@@ -63,17 +64,39 @@ GameCard::GameCard(QObject* parent) : QStyledItemDelegate(parent) {}
 QSize GameCard::UpdateSize(QSize available, bool carousel) {
     const auto setting = UISettings::values.game_cover_size.GetValue();
     show_name = UISettings::values.show_game_name.GetValue();
-    const int preferred = setting == UISettings::AutomaticGameIconSize
-                              ? std::clamp(available.width() * (carousel ? 20 : 16) / 100, 128, 416)
-                              : static_cast<int>(setting);
+    // Automatic artwork keeps one size, like the chrome around it, so a larger window shows more
+    // games instead of larger ones.
+    const int preferred = setting == UISettings::AutomaticGameIconSize ? (carousel ? 240 : 192)
+                                                                       : static_cast<int>(setting);
     const int max_width = available.width() - TileOffset - 8;
-    const int max_height = available.height() - TileOffset - (show_name ? 22 : 0) - 16;
-    icon_size = std::min(preferred, std::max(32, std::min(max_width, max_height)));
+    const auto fit = [&](int badge_row) {
+        const int max_height =
+            available.height() - TileOffset - (show_name ? 22 : 0) - badge_row - 16;
+        return std::min(preferred, std::max(32, std::min(max_width, max_height)));
+    };
+    icon_size = fit(0);
+    if (folder_row && icon_size < BadgeOnArt) {
+        // The badge moves under the tile, so its row has to fit in the height too.
+        icon_size = fit(BadgeRow);
+    }
     tile_size = icon_size == 0 ? 132 : icon_size + 8;
-    const int height = icon_size == 0 ? 48 : tile_size;
-    const int content_height = height + (show_name && icon_size > 0 ? 22 : 0) + 16;
-    cell_size = {tile_size + 20, std::max(carousel ? available.height() : 0, content_height)};
+    const int width = tile_size + 20;
+    cell_size = {BadgeBelow() ? std::max(width, BadgeCell) : width,
+                 std::max(carousel ? available.height() : 0, ContentHeight())};
     return cell_size;
+}
+
+void GameCard::SetFolderRow(bool shown) {
+    folder_row = shown;
+}
+
+bool GameCard::BadgeBelow() const {
+    return folder_row && icon_size < BadgeOnArt;
+}
+
+int GameCard::ContentHeight() const {
+    const int height = icon_size == 0 ? 48 : tile_size;
+    return height + (show_name && icon_size > 0 ? 22 : 0) + (BadgeBelow() ? BadgeRow : 0) + 16;
 }
 
 QSize GameCard::sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const {
@@ -82,9 +105,8 @@ QSize GameCard::sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const 
 
 QRect GameCard::CardRect(const QRect& cell) const {
     const int height = icon_size == 0 ? 48 : tile_size;
-    const int content_height = height + (show_name && icon_size > 0 ? 22 : 0) + 16;
-    return {cell.x() + TileOffset,
-            cell.y() + TileOffset + std::max(0, (cell.height() - content_height - TileOffset) / 2),
+    return {cell.x() + TileOffset + (cell_size.width() - tile_size - 20) / 2,
+            cell.y() + TileOffset + std::max(0, (cell.height() - ContentHeight() - TileOffset) / 2),
             tile_size, height};
 }
 
@@ -105,19 +127,47 @@ QRect GameCard::OnlineBadgeRect(const QRect& tile, u64 program_id, bool favorite
     return {QPoint(tile.right() - 12 - (favorite ? 22 : 0) - size.width(), tile.top() + 12), size};
 }
 
-QString GameCard::OnlineToolTip(const QPoint& point, const QRect& cell,
-                                const QModelIndex& index) const {
+QRect GameCard::FolderBadgeRect(const QRect& cell, const QModelIndex& index, bool hover) const {
+    const QString name = FolderBadge::Name(index);
+    if (name.isEmpty()) {
+        return {};
+    }
+    const QRect tile = CardRect(cell);
+    if (BadgeBelow()) {
+        const int width = FolderBadge::Width(name, cell_size.width() - 8);
+        const int top = tile.y() + tile.height() + (show_name && icon_size > 0 ? 26 : 6);
+        return {tile.center().x() + 1 - width / 2, top, width, FolderBadge::Height};
+    }
+    const QRect play = hover ? PlayRect(cell) : QRect{};
+    const int left = tile.x() + 10;
+    const int right = play.isEmpty() ? tile.right() - 10 : play.left() - 6;
+    // Above the title that artwork-less tiles show at their bottom when names are off.
+    const bool lifted = !show_name && !index.data(GameListItemPath::HasIconRole).toBool();
+    return {left, tile.bottom() - 9 - FolderBadge::Height - (lifted ? 26 : 0),
+            FolderBadge::Width(name, right - left + 1), FolderBadge::Height};
+}
+
+QString GameCard::ToolTip(const QPoint& point, const QRect& cell, const QModelIndex& index) const {
     const auto program_id = index.data(GameListItemPath::ProgramIdRole).toULongLong();
     const bool favorite = program_id != 0 && UISettings::values.favorited_ids.contains(program_id);
-    return OnlineBadgeRect(CardRect(cell), program_id, favorite).contains(point)
-               ? Spotlight::OnlineBadgeToolTip(program_id)
-               : QString{};
+    if (OnlineBadgeRect(CardRect(cell), program_id, favorite).contains(point)) {
+        return Spotlight::OnlineBadgeToolTip(program_id);
+    }
+    if (FolderBadgeRect(cell, index, true).contains(point)) {
+        return FolderBadge::ToolTip(index);
+    }
+    return {};
 }
 
 bool GameCard::HitTest(const QPoint& point, const QRect& cell) const {
     QRect target = CardRect(cell);
     if (show_name && icon_size > 0) {
         target.adjust(0, 0, 0, 22);
+    }
+    if (BadgeBelow()) {
+        const int below = target.bottom() + 1;
+        target |= QRect(target.center().x() + 1 - (cell_size.width() - 8) / 2, below,
+                        cell_size.width() - 8, BadgeRow);
     }
     return target.contains(point);
 }
@@ -185,12 +235,13 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
     }
     const QRect online = OnlineBadgeRect(tile, program_id, favorite);
     PaintOnlineBadge(*painter, online, program_id);
+    FolderBadge::Paint(*painter, FolderBadgeRect(option.rect, index, hover),
+                       FolderBadge::Name(index));
     painter->setFont(Font(12));
     if (show_name || icon_size == 0) {
         const QRect name = icon_size > 0 ? QRect(tile.x(), tile.bottom() + 4, tile.width(), 20)
                                          : tile.adjusted(4, 0, -4, 0);
-        painter->setPen(UISettings::IsLichiiTheme() ? Color::TextSecondary()
-                                                    : option.palette.color(QPalette::Text));
+        painter->setPen(Color::TextSecondary());
         painter->drawText(name, Qt::AlignCenter,
                           painter->fontMetrics().elidedText(title, Qt::ElideRight, name.width()));
     }

@@ -9,6 +9,12 @@
 #include <QList>
 #include <QStringList>
 
+#include "lichii/spotlight/dither.h"
+
+#ifdef Q_OS_WIN
+#include "lichii/spotlight/top_bar.h"
+#endif
+
 class QLabel;
 class QVBoxLayout;
 
@@ -50,6 +56,10 @@ protected:
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+#ifdef Q_OS_WIN
+    bool event(QEvent* event) override;
+    bool nativeEvent(const QByteArray& event_type, void* message, qintptr* result) override;
+#endif
 
 private:
     class Step;
@@ -74,10 +84,14 @@ private:
     QWidget* Options(const QList<Option>& options);
     bool StepDone(int step) const;
 
+#ifdef Q_OS_WIN
+    WindowsWindowFrame window_frame;
+#endif
     Core::System& system;
     Setup setup;
     QList<Step*> steps;
     Progress* progress;
+    DitheredBackdrop backdrop{this};
     QLabel* counter;
     QLabel* title;
     QLabel* description;

@@ -144,13 +144,47 @@ public:
         written.overwritten = false;
     }
 
+    /// Reads `size` bytes at `address` from memory or from a kept inline upload that wrote it last,
+    /// provided no other queued write covers the range and the pages are not GPU-written.
+    template <typename Memory>
+    [[nodiscard]] bool ReadPatchedBytes(const GpuSplit& split, const Memory& memory,
+                                        GPUVAddr address, void* out, size_t size) const {
+        if (size == 0 || !memory.IsMapped(address, size)) {
+            return false;
+        }
+        const auto device = memory.Device(address);
+        if (!device || memory.GpuWritten(*device, size)) {
+            return false;
+        }
+        const u64 target = memory.WritesTarget(split, address, size);
+        if (split.Ran(target)) {
+            memory.Read(address, out, size);
+            return true;
+        }
+        const size_t count = (std::min)(uploads_count, uploads.size());
+        for (size_t i = 1; i <= count; ++i) {
+            const KeptUpload& kept = uploads[(uploads_count - i) % uploads.size()];
+            if (split.Ran(kept.position)) {
+                break;
+            }
+            if (kept.memory == memory.Id() && kept.position == target &&
+                kept.address <= address && kept.address + kept.size >= address + size &&
+                split.Ran(kept.prior)) {
+                std::memcpy(out, kept.bytes.data() + (address - kept.address), size);
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The scheduling of PCAS action `argument` on the QMD at `address` that the back runs at the
     /// entry just sent (KeplerCompute::ProcessNativeMethod); `inline_qmd`: the QMD it writes there
     /// right before. Notes what the launches it runs release, or has the signal wait. The entry
     /// must still be unpublished (GpuSplit::PublishHold): the back must not have run it.
-    template <typename Memory>
-    void Signal(GpuSplit& split, const Memory& memory, GPUVAddr address, u32 argument,
-                const Descriptor* inline_qmd) {
+    /// Returns whether every launch triggered by the signal was placed by `on_launch`.
+    template <typename Memory, typename OnLaunch>
+    bool Signal(GpuSplit& split, const Memory& memory, GPUVAddr address, u32 argument,
+                const Descriptor* inline_qmd, OnLaunch&& on_launch) {
         split.NoteCacheWrite(); // The dispatches' shader stores
         const u64 position = split.Position();
         if (Nx2DrainCheck::g_enabled) {
@@ -162,26 +196,34 @@ public:
         if (!synced) {
             Count(g_acquire_stats.qmd_unvalued);
             split.NoteUnnotedReleases();
-            return;
+            return false;
         }
         if (!waiting.empty()) {
             // Behind a signal still waiting.
             Wait(split, position, memory.Id(), address, argument, inline_qmd);
-            return;
+            return false;
         }
         const Outcome outcome =
-            Attempt(split, memory, position, address, argument, inline_qmd, false);
+            Attempt(split, memory, position, address, argument, inline_qmd, false, on_launch);
         if (outcome.valued) {
             Count(g_acquire_stats.qmd_valued);
-            return;
+            return outcome.all_placed;
         }
         if (outcome.retry_after) {
             retry_after = *outcome.retry_after;
             Wait(split, position, memory.Id(), address, argument, inline_qmd);
-            return;
+            return false;
         }
         LoseTable(outcome.loss);
         split.NoteUnnotedReleases();
+        return false;
+    }
+
+    template <typename Memory>
+    void Signal(GpuSplit& split, const Memory& memory, GPUVAddr address, u32 argument,
+                const Descriptor* inline_qmd) {
+        (void)Signal(split, memory, address, argument, inline_qmd,
+                     [](const Descriptor&) { return true; });
     }
 
     /// EDEN_NX2_DRAIN_CHECK: what the view read and noted for the signals of the entry just sent,
@@ -246,6 +288,7 @@ private:
         bool valued;
         std::optional<u64> retry_after;
         QmdLoss loss{}; ///< Why, if for good
+        bool all_placed{true};
     };
 
     /// Signals that wait, at most: a back that far behind leaves the view to its next takeover.
@@ -296,7 +339,8 @@ private:
             }
             const Outcome outcome =
                 Attempt(split, memory, first.position, first.address, first.argument,
-                        first.has_inline ? &first.inline_qmd : nullptr, true);
+                        first.has_inline ? &first.inline_qmd : nullptr, true,
+                        [](const Descriptor&) { return true; });
             if (outcome.retry_after) {
                 retry_after = *outcome.retry_after;
                 return;
@@ -317,9 +361,9 @@ private:
     /// Runs the signal sent at `position` on the table as the back runs it, and notes what its
     /// launches release, or places it if `late`. Takes it back where the front can't read a QMD
     /// as the back reads it.
-    template <typename Memory>
+    template <typename Memory, typename OnLaunch>
     Outcome Attempt(GpuSplit& split, const Memory& memory, u64 position, GPUVAddr address,
-                    u32 argument, const Descriptor* inline_qmd, bool late) {
+                    u32 argument, const Descriptor* inline_qmd, bool late, OnLaunch&& on_launch) {
         // The back finds the mappings every change sent before the signal made, and none after it.
         const u64 mapping_change = split.LastMappingChange();
         if (mapping_change > position) {
@@ -363,7 +407,13 @@ private:
             return true;
         };
         scheduler.BeginAttempt();
-        scheduler.Signal(address, argument, read, release, [](const Descriptor&) { return true; });
+        bool all_placed = true;
+        scheduler.Signal(address, argument, read, release, [&](const Descriptor& qmd) {
+            if (!late && !on_launch(qmd)) {
+                all_placed = false;
+            }
+            return true;
+        });
         if (!failure && late && ReleasesIntoLateReads(memory)) {
             failure = Outcome{false, std::nullopt, QmdLoss::ReleasedInto};
         }
@@ -390,7 +440,7 @@ private:
                 NoteRelease(split, memory, noted.address, noted.payload, noted.flags);
             }
         }
-        return {true, std::nullopt};
+        return {true, std::nullopt, QmdLoss::Mappings, all_placed};
     }
 
     /// A release writes at most 16 bytes at its address (four words).
@@ -595,11 +645,7 @@ private:
         if (device && (reduction || maximum)) {
             base = WordAt(split, memory, address, *device, landing == GpuSplit::Landing::Fenced);
         }
-        if (four_words) {
-            memory.NoteWrite(split, address, size);
-        } else {
-            memory.NoteSemaphoreRelease(split, address);
-        }
+        memory.NoteSemaphoreRelease(split, address, size);
         if (!device) {
             return;
         }

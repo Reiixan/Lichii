@@ -196,7 +196,7 @@ public:
     /// GPURender: the host sync of a value WriteImmediate wrote, at the next NotifyWFI.
     void AddPayloadSync(DAddr address, u64 value, u64 size);
 
-    void NotifyWFI();
+    bool NotifyWFI(bool skip_post_barrier = false);
 
     bool AccelerateHostConditionalRendering();
     /// GPURender: what AccelerateHostConditionalRendering does for a static render enable.

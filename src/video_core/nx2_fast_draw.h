@@ -63,6 +63,9 @@ inline constexpr std::array<const char*, static_cast<size_t>(Reason::Count)> rea
 
 /// Read by every thread: on its own cache line, away from the serials the breaks bump.
 alignas(64) inline std::atomic<bool> g_enabled{true};
+/// Enabled while unlent draws run with full fast draws off: tracks only constant buffer binds and
+/// inline constant buffer device writes so BufferCache::BeginGraphicsUniforms keeps unchanged UBOs.
+alignas(64) inline std::atomic<bool> g_uniform_delta{false};
 
 /// Whether pipelines take their vertex input as dynamic state (VK_EXT_vertex_input_dynamic_state):
 /// then the vertex attribute formats are draw parameters, as only each attribute's type class is
@@ -73,6 +76,30 @@ inline std::atomic<bool> g_dynamic_vertex_input{};
 /// input with extended dynamic state keeps them out of the pipeline key, and UpdateVertexInput
 /// and the vertex buffer binds record them for every draw. Set with g_dynamic_vertex_input.
 inline std::atomic<bool> g_dynamic_vertex_streams{};
+
+/// Capability bitmask for registers that stay out of the pipeline key and are recorded dynamically
+/// on every draw (UpdateDynamicStates). Defaults to 0 so non-Vulkan/headless paths stay conservative.
+enum DynamicStateBit : u8 {
+    Always = 1u << 0,
+    VertexInput = 1u << 1,
+    VertexStreams = 1u << 2,
+    Core = 1u << 3,
+    Ext1 = 1u << 4,
+    Ext2 = 1u << 5,
+    Ext3Blend = 1u << 6,
+};
+inline std::atomic<u8> g_dynamic_state_mask{};
+
+[[nodiscard]] inline u8 DynamicStateMask() noexcept {
+    u8 mask = DynamicStateBit::Always | g_dynamic_state_mask.load(std::memory_order_relaxed);
+    if (g_dynamic_vertex_input.load(std::memory_order_relaxed)) {
+        mask |= DynamicStateBit::VertexInput;
+    }
+    if (g_dynamic_vertex_streams.load(std::memory_order_relaxed)) {
+        mask |= DynamicStateBit::VertexStreams;
+    }
+    return mask;
+}
 
 /// Any thread: whether fast draws run (always, unless a test turned them off). The rasterizer
 /// latches it per draw (on the thread that draws) and starts with a full resolve when it turns on.
@@ -89,6 +116,11 @@ inline std::atomic<bool> g_dynamic_vertex_streams{};
         return 0;
     }
     return classes[(format >> 27) & 7];
+}
+
+[[nodiscard]] inline bool UniformDeltaEnabled() {
+    return g_enabled.load(std::memory_order_relaxed) ||
+           g_uniform_delta.load(std::memory_order_relaxed);
 }
 
 /// Tests only.
@@ -158,6 +190,17 @@ inline void BeginMemoryChange() {
     g_changes_landing.fetch_add(1, std::memory_order_relaxed);
     // Visible before the bytes: a comparison that finds them finds the change landing too.
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+/// Fast path for guest writes when full fast draws are disabled (e.g. unlent render follower):
+/// returns false without touching g_changes_landing or issuing a fence, and caller skips
+/// EndMemoryChange.
+[[nodiscard]] inline bool TryBeginMemoryChange() {
+    if (!Enabled()) [[likely]] {
+        return false;
+    }
+    BeginMemoryChange();
+    return true;
 }
 
 /// Once the change landed. `changed` false ends a BeginMemoryChange that changed nothing.
@@ -327,7 +370,7 @@ struct Delta {
     }
 };
 
-inline Delta g_delta;
+alignas(64) inline Delta g_delta;
 
 /// Moves g_delta into `out` and clears it, copying only the ranges in use (Delta is ~0.5 KiB and
 /// taken for every draw).
@@ -352,8 +395,9 @@ inline void TakeDelta(Delta& out) {
 /// makes Reaches more conservative.
 inline bool AppendRange(std::array<u64, Delta::MaxWrites>& begins,
                         std::array<u64, Delta::MaxWrites>& ends, u32& count, u64 begin, u64 end) {
-    if (count != 0 && ends[count - 1] == begin) {
-        ends[count - 1] = end;
+    if (count != 0 && begin <= ends[count - 1] && begins[count - 1] <= end) {
+        begins[count - 1] = (std::min)(begins[count - 1], begin);
+        ends[count - 1] = (std::max)(ends[count - 1], end);
         return false;
     }
     for (u32 i = 0; i < count; ++i) {
@@ -385,7 +429,7 @@ inline bool AppendRange(std::array<u64, Delta::MaxWrites>& begins,
 }
 
 inline void NoteBind(size_t stage, u32 slot) {
-    if (Enabled()) {
+    if (UniformDeltaEnabled()) {
         g_delta.binds[stage] |= 1U << slot;
     }
 }
@@ -400,11 +444,15 @@ inline void NoteConstantData(GPUVAddr begin, GPUVAddr end) {
 }
 
 /// The device addresses [begin, end) that inline constant buffer data landed on.
+inline void NoteDeviceDataUnchecked(DAddr begin, DAddr end) {
+    Delta& delta = g_delta;
+    delta.no_uniform_keeps |= AppendRange(delta.device_begin, delta.device_end,
+                                          delta.num_device_writes, begin, end);
+}
+
 inline void NoteDeviceData(DAddr begin, DAddr end) {
-    if (Enabled()) {
-        Delta& delta = g_delta;
-        delta.no_uniform_keeps |= AppendRange(delta.device_begin, delta.device_end,
-                                              delta.num_device_writes, begin, end);
+    if (UniformDeltaEnabled()) {
+        NoteDeviceDataUnchecked(begin, end);
     }
 }
 

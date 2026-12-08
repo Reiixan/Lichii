@@ -89,6 +89,7 @@ private:
 
     std::vector<QList<QStandardItem*>> list_items;
     std::vector<QStandardItem*> update_items;
+    bool show_installed_updates = true;
 
     Core::System& system;
 };

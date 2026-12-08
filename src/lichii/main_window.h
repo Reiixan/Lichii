@@ -336,7 +336,6 @@ private:
     bool ConfirmChangeGame();
     bool ConfirmForceLockedExit();
     void RequestGameExit();
-    void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -397,6 +396,7 @@ private slots:
     void OnMenuLoadFolder();
     void IncrementInstallProgress();
     void OnMenuInstallToNAND();
+    void InstallFilesToNAND(u64 program_id);
     void OnMenuRecentFile();
     void OnConfigure();
     void OnConfigureTas();
@@ -486,7 +486,7 @@ private slots:
     void CheckNextendoOnlineStatus();
     // When a game boots with online play on: says when the signed game catalogue doesn't accept
     // its version.
-    void CheckNextendoGameVersion(u64 title_id, std::string version);
+    void CheckNextendoGameVersion(u64 title_id, std::optional<std::string> foreground_version);
     // While a game runs: refreshes the friend list the friend service reads and sends presence.
     void UpdateNextendoSocial();
     // Pulls the Nextendo nickname and picture into the current user. Not while a game runs, as
@@ -532,6 +532,7 @@ private:
 
     void UpdateVolumeUI();
     void UpdateStatusBar();
+    void UpdateOnlineSpeedLock();
     void ToggleInGameMenu();
     void UpdateInGameGraphicsSummary();
     void UpdateGPUAccuracyButton();
@@ -594,6 +595,7 @@ private:
         bool using_global;
     };
     std::optional<SessionSpeedLimit> speed_limit_before_hotkeys;
+    bool online_speed_was_locked = false;
 
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
@@ -678,10 +680,15 @@ private:
     bool boot_in_progress = false;
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
+    QMetaObject::Connection library_launch_connection;
     bool close_pending = false;
+    // The "Close Lichii?" card while it is shown (ConfirmClose)
+    QPointer<QDialog> close_confirmation;
     // The path to the game currently running
     QString current_game_path;
     QString current_game_title;
+    QString current_game_version;
+    u64 booted_program_id{};
     // Whether a user was set on the command line (skips UserSelector if it's forced to show up)
     bool user_flag_cmd_line = false;
 
@@ -693,17 +700,12 @@ private:
     QTimer mouse_hide_timer;
     QTimer update_input_timer;
 
-    QString startup_icon_theme;
-
     QActionGroup* game_size_actions;
 
     // Debugger panes
     ControllerDialog* controller_dialog = nullptr;
 
     QAction* actions_recent_files[max_recent_files_item];
-
-    // stores default icon theme search paths for the platform
-    QStringList default_theme_paths;
 
     HotkeyRegistry hotkey_registry;
 

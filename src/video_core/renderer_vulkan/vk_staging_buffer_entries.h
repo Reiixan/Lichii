@@ -7,11 +7,11 @@
 #include <new>
 #include <stdexcept>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/container/unordered_map.h"
 
 namespace Vulkan {
 
@@ -51,7 +51,7 @@ struct StagingBufferEntries {
     /// Handed out deferred, by index, until FreeDeferred: lookups don't scan them. Tens of
     /// thousands of copies of GPU-written command list pages stay held in Hyrule Warriors:
     /// Age of Imprisonment fights, which made each dispatch's copies scan them all.
-    std::unordered_map<u64, Entry> deferred{};
+    Common::unordered_map<u64, Entry> deferred{};
     size_t retired_count{};
     size_t delete_index{};
     size_t iterate_index{};

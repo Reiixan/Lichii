@@ -227,13 +227,38 @@ static bool VectorViewIsExact(EmitContext& ctx, const IR::Value& offset, u32 siz
     return ctx.profile.min_ssbo_alignment >= size;
 }
 
+static Id LoadStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index) {
+    if (!binding.IsImmediate()) {
+        throw NotImplementedException("Dynamic storage buffer indexing");
+    }
+    const Id ssbo{ctx.ssbos[binding.U32()].U32};
+    const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,
+                                       word_index)};
+    return ctx.OpLoad(ctx.U32[1], pointer);
+}
+
+static void WriteStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index, Id value) {
+    if (!binding.IsImmediate()) {
+        throw NotImplementedException("Dynamic storage buffer indexing");
+    }
+    const Id ssbo{ctx.ssbos[binding.U32()].U32};
+    const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,
+                                       word_index)};
+    ctx.OpStore(pointer, value);
+}
+
 Id EmitLoadStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
     if (VectorViewIsExact(ctx, offset, sizeof(u32[2]))) {
         return LoadStorage(ctx, binding, offset, ctx.U32[2], ctx.storage_types.U32x2,
                            sizeof(u32[2]), &StorageDefinitions::U32x2);
-    } else {
+    } else if (offset.IsImmediate()) {
         return ctx.OpCompositeConstruct(ctx.U32[2], LoadStorage32(ctx, binding, offset, 0),
                                         LoadStorage32(ctx, binding, offset, 1));
+    } else {
+        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
+        const Id w0{LoadStorage32At(ctx, binding, base)};
+        const Id w1{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(1u)))};
+        return ctx.OpCompositeConstruct(ctx.U32[2], w0, w1);
     }
 }
 
@@ -241,11 +266,18 @@ Id EmitLoadStorage128(EmitContext& ctx, const IR::Value& binding, const IR::Valu
     if (VectorViewIsExact(ctx, offset, sizeof(u32[4]))) {
         return LoadStorage(ctx, binding, offset, ctx.U32[4], ctx.storage_types.U32x4,
                            sizeof(u32[4]), &StorageDefinitions::U32x4);
-    } else {
+    } else if (offset.IsImmediate()) {
         return ctx.OpCompositeConstruct(ctx.U32[4], LoadStorage32(ctx, binding, offset, 0),
                                         LoadStorage32(ctx, binding, offset, 1),
                                         LoadStorage32(ctx, binding, offset, 2),
                                         LoadStorage32(ctx, binding, offset, 3));
+    } else {
+        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
+        const Id w0{LoadStorage32At(ctx, binding, base)};
+        const Id w1{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(1u)))};
+        const Id w2{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(2u)))};
+        const Id w3{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(3u)))};
+        return ctx.OpCompositeConstruct(ctx.U32[4], w0, w1, w2, w3);
     }
 }
 
@@ -303,10 +335,18 @@ void EmitWriteStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Va
     if (VectorViewIsExact(ctx, offset, sizeof(u32[2]))) {
         WriteStorage(ctx, binding, offset, value, ctx.storage_types.U32x2, sizeof(u32[2]),
                      &StorageDefinitions::U32x2);
-    } else {
+    } else if (offset.IsImmediate()) {
         for (u32 index = 0; index < 2; ++index) {
             const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
             WriteStorage32(ctx, binding, offset, element, index);
+        }
+    } else {
+        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
+        for (u32 index = 0; index < 2; ++index) {
+            const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
+            const Id word_idx{index == 0 ? base
+                                         : ctx.OpIAdd(ctx.U32[1], base, ctx.Const(index))};
+            WriteStorage32At(ctx, binding, word_idx, element);
         }
     }
 }
@@ -316,10 +356,18 @@ void EmitWriteStorage128(EmitContext& ctx, const IR::Value& binding, const IR::V
     if (VectorViewIsExact(ctx, offset, sizeof(u32[4]))) {
         WriteStorage(ctx, binding, offset, value, ctx.storage_types.U32x4, sizeof(u32[4]),
                      &StorageDefinitions::U32x4);
-    } else {
+    } else if (offset.IsImmediate()) {
         for (u32 index = 0; index < 4; ++index) {
             const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
             WriteStorage32(ctx, binding, offset, element, index);
+        }
+    } else {
+        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
+        for (u32 index = 0; index < 4; ++index) {
+            const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
+            const Id word_idx{index == 0 ? base
+                                         : ctx.OpIAdd(ctx.U32[1], base, ctx.Const(index))};
+            WriteStorage32At(ctx, binding, word_idx, element);
         }
     }
 }

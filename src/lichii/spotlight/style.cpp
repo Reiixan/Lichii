@@ -29,8 +29,8 @@ namespace Spotlight {
 
 void PreparePopupWindow(QWidget* widget) {
     if (!widget->testAttribute(Qt::WA_WState_Created)) {
-        widget->setWindowFlags(widget->windowFlags() | Qt::FramelessWindowHint |
-                               Qt::NoDropShadowWindowHint);
+        widget->overrideWindowFlags(widget->windowFlags() | Qt::FramelessWindowHint |
+                                    Qt::NoDropShadowWindowHint);
         widget->setAttribute(Qt::WA_TranslucentBackground);
     }
     widget->setAutoFillBackground(false);

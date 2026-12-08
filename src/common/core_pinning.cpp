@@ -24,6 +24,7 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
     std::ranges::sort(cores);
     cores.erase(std::unique(cores.begin(), cores.end()), cores.end());
     plan.performance_cores = cores.size();
+    plan.domain_cores = cores.size();
     if (cores.size() == CoresForGpuBackCorePinning) {
         // Only on a CPU of one class whose every core has two SMT siblings: the back's speed comes
         // from its sibling staying idle, which a 4-thread CPU cannot afford.
@@ -51,10 +52,54 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
     if (cores.size() < MinCoresForGpuThreadPinning) {
         return plan;
     }
+
+    // On multi-CCD CPUs (e.g. dual-CCD Ryzen 9 7950X / 9950X), keep GPU front, GPU back, guest
+    // cores, and Vulkan workers inside one L3 cache domain whenever that domain alone has enough
+    // performance cores, avoiding cross-CCD Infinity Fabric cache bouncing.
+    std::vector<u32> domains;
+    for (const LogicalProcessor& processor : processors) {
+        if (processor.efficiency_class == fastest) {
+            domains.push_back(processor.cache_domain);
+        }
+    }
+    std::ranges::sort(domains);
+    domains.erase(std::unique(domains.begin(), domains.end()), domains.end());
+
+    bool restrict_domain = false;
+    u32 chosen_domain = 0;
+    if (domains.size() >= 2) {
+        std::vector<u32> best_domain_cores;
+        for (const u32 domain : domains) {
+            std::vector<u32> domain_cores;
+            for (const LogicalProcessor& processor : processors) {
+                if (processor.efficiency_class == fastest && processor.cache_domain == domain) {
+                    domain_cores.push_back(processor.core);
+                }
+            }
+            std::ranges::sort(domain_cores);
+            domain_cores.erase(std::unique(domain_cores.begin(), domain_cores.end()),
+                               domain_cores.end());
+            // Prefer the domain with the most cores, tie-breaking by lowest domain id (CCD0).
+            if (domain_cores.size() > best_domain_cores.size()) {
+                best_domain_cores = std::move(domain_cores);
+                chosen_domain = domain;
+            }
+        }
+        if (best_domain_cores.size() >= MinCoresForGpuThreadPinning) {
+            cores = std::move(best_domain_cores);
+            plan.domain_cores = cores.size();
+            plan.single_cache_domain = true;
+            restrict_domain = true;
+        }
+    }
+
     const u32 front_core = cores[1];
     const u32 back_core = cores[2];
     for (const LogicalProcessor& processor : processors) {
         if (processor.efficiency_class != fastest) {
+            continue;
+        }
+        if (restrict_domain && processor.cache_domain != chosen_domain) {
             continue;
         }
         if (processor.core == front_core) {

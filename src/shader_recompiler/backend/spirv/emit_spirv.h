@@ -31,6 +31,9 @@ struct RenderAreaLayout {
 constexpr u32 RESCALING_LAYOUT_WORDS_OFFSET = offsetof(RescalingLayout, rescaling_textures);
 constexpr u32 RESCALING_LAYOUT_DOWN_FACTOR_OFFSET = offsetof(RescalingLayout, down_factor);
 constexpr u32 RENDERAREA_LAYOUT_OFFSET = offsetof(RenderAreaLayout, render_area);
+constexpr u32 MESH_EMULATION_RENDER_AREA_OFFSET = sizeof(RescalingLayout);
+constexpr u32 MESH_EMULATION_BASE_OFFSET =
+    MESH_EMULATION_RENDER_AREA_OFFSET + sizeof(RenderAreaLayout);
 
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
 [[nodiscard]] inline std::vector<u32> EmitSPIRV(const Profile& profile, IR::Program& program) {
@@ -46,9 +49,12 @@ constexpr u32 COOPERATIVE_HMMA_TEST_LANE_WORDS = 10;
 /// buffer (set 0, binding 0), to check at startup that the driver's matrix layout is the expected.
 [[nodiscard]] std::vector<u32> EmitCooperativeHmmaTest(u32 spirv_version);
 
-/// Index the emulation writes for the vertices of a point or line past the primitive count. The
-/// vertex shader moves such a vertex outside the clip volume. (Triangles get 0 0 0 instead, a
-/// degenerate triangle.)
+/// The same for the 8x8 tile lowering, with one warp a workgroup: workgroup w reads and writes
+/// lanes 32w to 32w + 31 of the buffer, in the layout above.
+[[nodiscard]] std::vector<u32> EmitCooperativeHmmaTileTest(u32 spirv_version);
+
+/// Index the emulation writes for every corner of an unused or invalid primitive. The vertex
+/// shader clips it before rasterization.
 constexpr u32 MESH_EMULATION_UNUSED_VERTEX = ~0U;
 
 /// Mesh emulation without VK_EXT_mesh_shader. The mesh program runs as a compute shader
@@ -84,6 +90,7 @@ struct MeshEmulationDistributionConstants {
     u32 block_words;        ///< output words per mesh workgroup
     u32 vertices_per_group; ///< draw vertices per mesh workgroup
     u32 max_groups;         ///< the device's maxComputeWorkGroupCount[0]
+    u32 args_base_words;    ///< this chunk's arguments; the first also holds the draw args
 };
 /// Words of the distribution's argument buffer: vkCmdDispatchIndirect at 0, the mesh workgroups
 /// the tasks asked for at 3, vkCmdDrawIndirect at MESH_EMULATION_DRAW_ARGS_OFFSET, then the
@@ -95,10 +102,10 @@ constexpr u32 MESH_EMULATION_ARGS_TASKS = 9;
 constexpr u32 MESH_EMULATION_ARGS_WORDS = 10;
 
 /// Distribution pass (one invocation) between the task and mesh dispatches, set 0: payload
-/// buffer (binding 0), offsets (1: first mesh workgroup of each task), arguments (2) and the
-/// arena counter (3: output words allocated so far, kept counting past the arena's end). The
-/// draw's output is allocated from the arena every draw of the submission shares; mesh
-/// workgroups that do not fit are not dispatched.
+/// buffer (binding 0), offsets (1: first mesh workgroup of each task), arguments (2) and
+/// the arena counter (3). A draw can share its argument buffer across chunks, with one indirect
+/// draw at the first chunk's draw arguments. Mesh workgroups that do not fit the arena are not
+/// dispatched.
 [[nodiscard]] std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile);
 
 } // namespace Shader::Backend::SPIRV

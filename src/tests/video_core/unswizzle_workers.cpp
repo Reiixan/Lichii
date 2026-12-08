@@ -18,9 +18,14 @@
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/device_memory.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/memory.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/memory_manager.h"
+#include "video_core/rasterizer_interface.h"
 #include "video_core/texture_cache/util.h"
+#include "video_core/textures/astc.h"
 #include "video_core/textures/decoders.h"
 #include "video_core/textures/unswizzle_worker.h"
 #include "video_core/textures/workers.h"
@@ -550,5 +555,321 @@ TEST_CASE("Native address spaces can upload both texture GOB orders",
         [[maybe_unused]] const auto copies = UnswizzleImage(memory, 0, info, input, actual, &worker);
         CHECK(actual == expected);
         CHECK(actual[16] == input[native ? 0x40 : 0x20]);
+    }
+}
+
+TEST_CASE("Parallel large 2D, 3D and array UnswizzleImage match serial decoding",
+          "[unswizzle_workers][texture_layout]") {
+    using namespace VideoCommon;
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, 16};
+    memory.EnableNativeTiling();
+
+    // Large 2D (4 MiB, pitch % 4 == 0)
+    {
+        ImageInfo info;
+        info.type = ImageType::e2D;
+        info.format = PixelFormat::A8B8G8R8_UNORM;
+        info.size = {1024, 1024, 1};
+        info.block = {0, 4, 0};
+        info.resources = {1, 1};
+        info.native_tiling = true;
+        info.layer_stride = CalculateLayerStride(info);
+        std::vector<u8> input(CalculateGuestSizeInBytes(info));
+        Fill(input);
+        std::vector<u8> expected(CalculateUnswizzledSizeBytes(info));
+        std::vector<u8> actual(expected.size());
+        UnswizzleTexture(expected, input, 4, 1024, 1024, 1, 4, 0, 4, true);
+        [[maybe_unused]] const auto copies = UnswizzleImage(memory, 0, info, input, actual, nullptr);
+        REQUIRE(actual == expected);
+    }
+
+    // Large 3D (8 MiB: 256x256x32 RGBA8, block_depth=2)
+    {
+        ImageInfo info;
+        info.type = ImageType::e3D;
+        info.format = PixelFormat::A8B8G8R8_UNORM;
+        info.size = {256, 256, 32};
+        info.block = {0, 3, 2};
+        info.resources = {1, 1};
+        info.native_tiling = true;
+        info.layer_stride = CalculateLayerStride(info);
+        std::vector<u8> input(CalculateGuestSizeInBytes(info));
+        Fill(input);
+        std::vector<u8> expected(CalculateUnswizzledSizeBytes(info));
+        std::vector<u8> actual(expected.size());
+        UnswizzleTexture(expected, input, 4, 256, 256, 32, 3, 2, 4, true);
+        [[maybe_unused]] const auto copies = UnswizzleImage(memory, 0, info, input, actual, nullptr);
+        REQUIRE(actual == expected);
+    }
+
+    // Large 2D array (4 MiB: 256x256 x 16 layers)
+    {
+        ImageInfo info;
+        info.type = ImageType::e2D;
+        info.format = PixelFormat::A8B8G8R8_UNORM;
+        info.size = {256, 256, 1};
+        info.block = {0, 3, 0};
+        info.resources = {1, 16};
+        info.native_tiling = true;
+        info.layer_stride = CalculateLayerStride(info);
+        std::vector<u8> input(CalculateGuestSizeInBytes(info));
+        Fill(input);
+        std::vector<u8> expected(CalculateUnswizzledSizeBytes(info));
+        std::vector<u8> actual(expected.size());
+        for (u32 layer = 0; layer < 16; ++layer) {
+            UnswizzleTexture(std::span{expected}.subspan(size_t{layer} * 256 * 256 * 4, 256 * 256 * 4),
+                             std::span{input}.subspan(size_t{layer} * info.layer_stride), 4, 256,
+                             256, 1, 3, 0, 4, true);
+        }
+        [[maybe_unused]] const auto copies = UnswizzleImage(memory, 0, info, input, actual, nullptr);
+        REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("Parallel ASTC::IsOpaque matches exact alpha detection across >1 MiB buffers",
+          "[unswizzle_workers][astc]") {
+    // 2 MiB of LDR void-extent opaque blocks: low=0x00000DFC (bits 0..8=0x1FC, bit 9=0 LDR,
+    // reserved bits 10..11=11), RGBA16 UNORM alpha at bytes 14..15 = 0xFFFF (opaque).
+    constexpr size_t TotalBytes = 2 * 1024 * 1024;
+    std::vector<u8> data(TotalBytes, 0);
+    for (size_t off = 0; off < TotalBytes; off += 16) {
+        data[off + 0] = 0xFC;
+        data[off + 1] = 0x0D;
+        data[off + 14] = 0xFF;
+        data[off + 15] = 0xFF;
+    }
+    REQUIRE(Tegra::Texture::ASTC::IsOpaque(data));
+
+    // Place a single non-opaque block at start, middle, and final block.
+    for (const size_t alpha_block : {size_t{0}, TotalBytes / 2, TotalBytes - 16}) {
+        data[alpha_block + 14] = 0x00;
+        data[alpha_block + 15] = 0x80;
+        REQUIRE_FALSE(Tegra::Texture::ASTC::IsOpaque(data));
+        data[alpha_block + 14] = 0xFF;
+        data[alpha_block + 15] = 0xFF;
+    }
+    // Verify HDR void-extent opaque block (bit 9=1, FP16 alpha=1.0 -> 0x3C00)
+    data[TotalBytes / 3 & ~size_t{15}] = 0xFC;
+    data[(TotalBytes / 3 & ~size_t{15}) + 1] = 0x0F;
+    data[(TotalBytes / 3 & ~size_t{15}) + 14] = 0x00;
+    data[(TotalBytes / 3 & ~size_t{15}) + 15] = 0x3C;
+    REQUIRE(Tegra::Texture::ASTC::IsOpaque(data));
+}
+
+TEST_CASE("TryReadSingleSlice3D matches full guest read across block depths and tilings",
+          "[unswizzle_workers]") {
+    using namespace VideoCommon;
+    struct LocalNullRasterizer final : VideoCore::RasterizerInterface {
+        void Draw(bool, u32) override {}
+        void DrawTexture() override {}
+        void Clear(u32) override {}
+        void DispatchCompute() override {}
+        void ResetCounter(VideoCommon::QueryType) override {}
+        void Query(GPUVAddr, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags, u32,
+                   u32) override {}
+        void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
+        void DisableGraphicsUniformBuffer(size_t, u32) override {}
+        void SignalFence(std::function<void()>&&) override {}
+        void SyncOperation(std::function<void()>&&) override {}
+        void SignalSyncPoint(u32) override {}
+        void SignalReference() override {}
+        void ReleaseFences(bool) override {}
+        void FlushAll() override {}
+        void FlushRegion(DAddr, u64, VideoCommon::CacheType) override {}
+        bool MustFlushRegion(DAddr, u64, VideoCommon::CacheType) override {
+            return false;
+        }
+        VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
+            return {addr, addr + size, false};
+        }
+        void InvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
+        void OnCacheInvalidation(DAddr, u64) override {}
+        bool OnCPUWrite(DAddr, u64) override {
+            return false;
+        }
+        void InvalidateGPUCache() override {}
+        void UnmapMemory(DAddr, u64) override {}
+        void ModifyGPUMemory(size_t, GPUVAddr, u64) override {}
+        void FlushAndInvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
+        void WaitForIdle() override {}
+        void FragmentBarrier() override {}
+        void TiledCacheBarrier() override {}
+        void FlushCommands() override {}
+        void TickFrame() override {}
+        Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override {
+            std::terminate();
+        }
+        void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
+    };
+
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    LocalNullRasterizer rasterizer;
+    device_memory.BindInterface(&rasterizer);
+
+    Kernel::KProcess process{system.Kernel()};
+    SCOPE_EXIT {
+        system.Kernel().UnregisterKernelObject(&process);
+    };
+    constexpr size_t MaxBytes = 16ULL * 1024 * 1024;
+    constexpr GPUVAddr BaseGpu = 0x10000000;
+    constexpr DAddr BaseDev = 0x01000000;
+    constexpr u64 BaseVAddr = 0x00100000;
+    auto& table = process.GetPageTable().GetImpl();
+    table.Resize(25, 12);
+    u8* const backing = physical.GetPointerFromRaw<u8>(0x01000000);
+    for (u64 page = 0; page < MaxBytes / 0x1000; ++page) {
+        table.entries.GetAndFault((BaseVAddr >> 12) + page)
+            .Store(false, Common::PageType::Memory, 1,
+                   reinterpret_cast<uintptr_t>(backing) - BaseVAddr);
+    }
+    process.GetMemory().SetCurrentPageTable(process);
+    const Core::Asid asid = device_memory.RegisterProcess(&process.GetMemory());
+    device_memory.Map(BaseDev, BaseVAddr, MaxBytes, asid);
+    SCOPE_EXIT {
+        device_memory.Unmap(BaseDev, MaxBytes);
+        device_memory.UnregisterProcess(asid);
+    };
+
+    for (const bool native : {false, true}) {
+        Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, 16};
+        memory.BindRasterizer(&rasterizer);
+        if (native) {
+            memory.EnableNativeTiling();
+        }
+        for (const u32 block_depth : {1U, 2U, 4U}) {
+            ImageInfo info;
+            info.type = ImageType::e3D;
+            info.native_tiling = native;
+            info.format = PixelFormat::A2B10G10R10_UNORM;
+            info.size = {512, 512, 1};
+            info.block = {0, 4, block_depth};
+            info.resources = {1, 1};
+            const size_t guest_bytes = CalculateGuestSizeInBytes(info);
+            const size_t host_bytes = CalculateUnswizzledSizeBytes(info);
+            CAPTURE(native, block_depth, guest_bytes, host_bytes);
+
+            // Map in 64 KiB non-contiguous reversed order to exercise both non-contiguous page
+            // walks and parallel reads.
+            const size_t chunks = guest_bytes / 0x10000;
+            for (size_t c = 0; c < chunks; ++c) {
+                const DAddr dev_chunk = BaseDev + (chunks - 1 - c) * 0x10000;
+                memory.Map(BaseGpu + c * 0x10000, dev_chunk, 0x10000, Tegra::PTEKind::PITCH, false);
+            }
+            std::vector<u8> guest(guest_bytes);
+            Fill(guest);
+            memory.WriteBlockUnsafe(BaseGpu, guest.data(), guest_bytes);
+
+            std::vector<u8> expected(host_bytes);
+            [[maybe_unused]] const auto full_copies =
+                UnswizzleImage(memory, BaseGpu, info, guest, expected, nullptr);
+
+            PrefaultGuestMemory(memory, BaseGpu, guest_bytes);
+            Common::ScratchBuffer<u8> compact;
+            REQUIRE(TryReadSingleSlice3D(memory, BaseGpu, info, guest_bytes, compact));
+            REQUIRE(compact.size() == (guest_bytes >> block_depth));
+            ImageInfo compact_info = info;
+            compact_info.block.depth = 0;
+            std::vector<u8> actual(host_bytes);
+            [[maybe_unused]] const auto compact_copies = UnswizzleImage(
+                memory, BaseGpu, compact_info, std::span<const u8>{compact.data(), compact.size()},
+                actual, nullptr);
+            REQUIRE(actual == expected);
+            REQUIRE(compact_copies.size() == full_copies.size());
+
+            // Also verify ReadBlockParallel produces identical bytes to ReadBlockUnsafe.
+            std::vector<u8> par(guest_bytes);
+            ReadBlockParallel(memory, BaseGpu, par.data(), guest_bytes);
+            REQUIRE(par == guest);
+
+            if (block_depth == 1 && !native) {
+                // Verify AstcGpuDataLooksOpaque across non-contiguous 64 KiB segments.
+                std::vector<u8> opaque_astc(guest_bytes, 0);
+                for (size_t off = 0; off < guest_bytes; off += 16) {
+                    opaque_astc[off + 0] = 0xFC;
+                    opaque_astc[off + 1] = 0x0D;
+                    opaque_astc[off + 14] = 0xFF;
+                    opaque_astc[off + 15] = 0xFF;
+                }
+                memory.WriteBlockUnsafe(BaseGpu, opaque_astc.data(), guest_bytes);
+                Common::ScratchBuffer<u8> fallback;
+                REQUIRE(AstcGpuDataLooksOpaque(memory, BaseGpu, guest_bytes, fallback));
+                REQUIRE(fallback.size() == 0);
+                opaque_astc[guest_bytes / 2 + 14] = 0x00;
+                opaque_astc[guest_bytes / 2 + 15] = 0x80;
+                memory.WriteBlockUnsafe(BaseGpu, opaque_astc.data(), guest_bytes);
+                REQUIRE_FALSE(AstcGpuDataLooksOpaque(memory, BaseGpu, guest_bytes, fallback));
+                REQUIRE(fallback.size() == 0);
+            }
+
+            memory.Unmap(BaseGpu, guest_bytes);
+        }
+    }
+
+    // Verify AstcGpuDataLooksOpaque scans in place (zero copy into fallback) when a single
+    // contiguous GPU+device range is backed by non-contiguous physical pages (GetSpan == nullptr).
+    {
+        constexpr size_t TotalBytes = 1ULL * 1024 * 1024;
+        constexpr size_t RunBytes = 64ULL * 1024;
+        constexpr size_t NumRuns = TotalBytes / RunBytes;
+        constexpr DAddr FragDev = BaseDev + MaxBytes;
+        constexpr u64 FragVAddr = BaseVAddr + MaxBytes;
+        u8* const frag_backing = physical.GetPointerFromRaw<u8>(0x02000000);
+        for (size_t run = 0; run < NumRuns; ++run) {
+            // Map physical runs in reversed order so DeviceMemory continuity breaks every 64 KiB
+            // even though DAddr and GPUVAddr are one contiguous 1 MiB region.
+            u8* const phys_run = frag_backing + (NumRuns - 1 - run) * RunBytes;
+            const u64 run_vaddr = FragVAddr + run * RunBytes;
+            for (size_t p = 0; p < RunBytes / 0x1000; ++p) {
+                table.entries.GetAndFault((run_vaddr >> 12) + p)
+                    .Store(false, Common::PageType::Memory, 1,
+                           reinterpret_cast<uintptr_t>(phys_run) - run_vaddr);
+            }
+        }
+        device_memory.Map(FragDev, FragVAddr, TotalBytes, asid);
+        SCOPE_EXIT {
+            device_memory.Unmap(FragDev, TotalBytes);
+        };
+
+        Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, 16};
+        memory.BindRasterizer(&rasterizer);
+        memory.Map(BaseGpu, FragDev, TotalBytes, Tegra::PTEKind::PITCH, true);
+        SCOPE_EXIT {
+            memory.Unmap(BaseGpu, TotalBytes);
+        };
+
+        // Confirm GetSpan rejects the contiguous GPU range because physical backing is fragmented.
+        REQUIRE(memory.GetSpan(BaseGpu, TotalBytes) == nullptr);
+
+        std::vector<u8> astc(TotalBytes, 0);
+        for (size_t off = 0; off < TotalBytes; off += 16) {
+            astc[off + 0] = 0xFC;
+            astc[off + 1] = 0x0D;
+            astc[off + 14] = 0xFF;
+            astc[off + 15] = 0xFF;
+        }
+        memory.WriteBlockUnsafe(BaseGpu, astc.data(), TotalBytes);
+
+        Common::ScratchBuffer<u8> fallback;
+        REQUIRE(AstcGpuDataLooksOpaque(memory, BaseGpu, TotalBytes, fallback));
+        REQUIRE(fallback.size() == 0);
+
+        for (const size_t alpha_off :
+             {size_t{0}, RunBytes + 16, TotalBytes / 2, TotalBytes - 16}) {
+            astc[alpha_off + 14] = 0x00;
+            astc[alpha_off + 15] = 0x80;
+            memory.WriteBlockUnsafe(BaseGpu, astc.data(), TotalBytes);
+            REQUIRE_FALSE(AstcGpuDataLooksOpaque(memory, BaseGpu, TotalBytes, fallback));
+            REQUIRE(fallback.size() == 0);
+            astc[alpha_off + 14] = 0xFF;
+            astc[alpha_off + 15] = 0xFF;
+        }
     }
 }

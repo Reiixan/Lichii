@@ -50,14 +50,53 @@ QImage SquareIcon(const QImage& source) {
     return image;
 }
 
+namespace {
+
+QRectF IconTarget(QSizeF source, const QRectF& bounds) {
+    const QSizeF size = source.scaled(bounds.size(), Qt::KeepAspectRatio);
+    return {bounds.center() - QPointF(size.width() / 2, size.height() / 2), size};
+}
+
+QImage RoundedIcon(const QImage& source, QSize pixels, qreal radius, qreal ratio) {
+    QImage rounded(pixels, QImage::Format_ARGB32_Premultiplied);
+    rounded.fill(Qt::transparent);
+    {
+        QPainter canvas(&rounded);
+        canvas.setRenderHint(QPainter::Antialiasing);
+        canvas.setPen(Qt::NoPen);
+        canvas.setBrush(source.scaled(pixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+        canvas.drawRoundedRect(QRectF(rounded.rect()), radius * ratio, radius * ratio);
+    }
+    rounded.setDevicePixelRatio(ratio);
+    return rounded;
+}
+
+} // namespace
+
+void DrawPixmap(QPainter& painter, const QPointF& position, const QPixmap& pixmap) {
+    const qreal ratio = pixmap.devicePixelRatio();
+    const QTransform world = painter.worldTransform();
+    if (ratio != painter.device()->devicePixelRatioF() || world.type() > QTransform::TxTranslate) {
+        painter.drawPixmap(position, pixmap);
+        return;
+    }
+    // At a fractional scale a logical position falls between device pixels, and Qt resamples the
+    // whole pixmap to get there; snapping to a device pixel copies it instead.
+    const QPointF device = world.map(position) * ratio;
+    painter.save();
+    painter.setTransform(QTransform::fromScale(1 / ratio, 1 / ratio));
+    painter.drawPixmap(QRectF(QPointF(qRound(device.x()), qRound(device.y())), pixmap.size()),
+                       pixmap, QRectF(QPointF(), pixmap.size()));
+    painter.restore();
+}
+
 void PaintIcon(QPainter& painter, const QRectF& bounds, const QPixmap& source, qreal radius) {
     if (source.isNull() || bounds.isEmpty()) {
         return;
     }
-    const QSizeF size = QSizeF(source.size()).scaled(bounds.size(), Qt::KeepAspectRatio);
-    const QRectF target(bounds.center() - QPointF(size.width() / 2, size.height() / 2), size);
+    const QRectF target = IconTarget(source.size(), bounds);
     const qreal ratio = painter.device()->devicePixelRatioF();
-    const QSize pixels = (size * ratio).toSize().expandedTo({1, 1});
+    const QSize pixels = (target.size() * ratio).toSize().expandedTo({1, 1});
     const QString key = QStringLiteral("artwork-icon:%1:%2x%3:%4:%5")
                             .arg(source.cacheKey())
                             .arg(pixels.width())
@@ -66,19 +105,20 @@ void PaintIcon(QPainter& painter, const QRectF& bounds, const QPixmap& source, q
                             .arg(ratio);
     QPixmap rounded;
     if (!QPixmapCache::find(key, &rounded)) {
-        rounded = QPixmap(pixels);
-        rounded.fill(Qt::transparent);
-        {
-            QPainter canvas(&rounded);
-            canvas.setRenderHint(QPainter::Antialiasing);
-            canvas.setPen(Qt::NoPen);
-            canvas.setBrush(source.scaled(pixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
-            canvas.drawRoundedRect(QRectF(rounded.rect()), radius * ratio, radius * ratio);
-        }
-        rounded.setDevicePixelRatio(ratio);
+        rounded = QPixmap::fromImage(RoundedIcon(source.toImage(), pixels, radius, ratio));
         QPixmapCache::insert(key, rounded);
     }
-    painter.drawPixmap(target.topLeft(), rounded);
+    DrawPixmap(painter, target.topLeft(), rounded);
+}
+
+void PaintIcon(QPainter& painter, const QRectF& bounds, const QImage& source, qreal radius) {
+    if (source.isNull() || bounds.isEmpty()) {
+        return;
+    }
+    const QRectF target = IconTarget(source.size(), bounds);
+    const qreal ratio = painter.device()->devicePixelRatioF();
+    const QSize pixels = (target.size() * ratio).toSize().expandedTo({1, 1});
+    painter.drawImage(target.topLeft(), RoundedIcon(source, pixels, radius, ratio));
 }
 
 void PaintMissingArt(QPainter& painter, const QRectF& bounds, qreal radius) {
