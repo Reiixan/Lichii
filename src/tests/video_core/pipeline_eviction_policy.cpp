@@ -7,6 +7,7 @@
 
 using Vulkan::DefaultKeptPipelines;
 using Vulkan::KeptPipelinesForMemory;
+using Vulkan::MaxKeptPipelines;
 using Vulkan::MaxUnusedPrebuiltPipelines;
 using Vulkan::PipelinesToEvict;
 using Vulkan::PrebuildLimit;
