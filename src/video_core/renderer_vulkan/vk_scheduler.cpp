@@ -120,8 +120,7 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
 }
 
 bool Scheduler::DeviceSupportsRenderFollower(const Device& device) {
-    return device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY && !device.IsMoltenVK() &&
-           device.IsHostQueryResetSupported();
+    return !device.IsMoltenVK() && device.IsHostQueryResetSupported();
 }
 
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
