@@ -381,3 +381,35 @@ TEST_CASE("NX2 released memory loses the device addresses of the ranges inside i
     REQUIRE(registry.DeviceAddressOf(0x13800) == 0x300800U);
     REQUIRE(registry.DeviceAddressOf(0x14000) == 0x400000U);
 }
+
+TEST_CASE("NX2 sparse regions replay before overlaid maps and destroy trims them",
+          "[video_core][nx2_mapping]") {
+    Nx2GpuMemoryRegistry registry;
+    registry.CreateSparse(0x81'0000'0000ULL, 0x20'0000ULL);
+    registry.MapAt(0x81'0001'0000ULL, 0x20'0000'0000ULL, 0x1'0000ULL);
+
+    Recorder recorder;
+    registry.AddListener(
+        &recorder,
+        [&](u64 gpu_address, u64, u64) { recorder.Add("map " + std::to_string(gpu_address)); },
+        [](u64, u64) {}, {},
+        [&](u64 gpu_address, u64, bool create) {
+            recorder.Add((create ? "sparse+ " : "sparse- ") + std::to_string(gpu_address));
+        });
+    const std::vector<std::string> expected{
+        "sparse+ " + std::to_string(0x81'0000'0000ULL),
+        "map " + std::to_string(0x81'0001'0000ULL),
+    };
+    REQUIRE(recorder.Get() == expected);
+
+    registry.DestroySparse(0x81'0000'0000ULL, 0x20'0000ULL);
+    Recorder after;
+    registry.AddListener(
+        &after,
+        [&](u64 gpu_address, u64, u64) { after.Add("map " + std::to_string(gpu_address)); },
+        [](u64, u64) {}, {},
+        [&](u64 gpu_address, u64, bool create) {
+            after.Add((create ? "sparse+ " : "sparse- ") + std::to_string(gpu_address));
+        });
+    REQUIRE(after.Get().empty());
+}

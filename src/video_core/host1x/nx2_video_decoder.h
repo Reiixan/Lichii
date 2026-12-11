@@ -48,8 +48,10 @@ public:
 
     const std::string& Name() const;
 
-    /// Decodes one compressed frame and appends the pictures it completes.
-    void Decode(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>& pictures);
+    /// Decodes one compressed frame and appends the pictures it completes. Optional Annex-B
+    /// `prefix` (e.g. SPS/PPS from Configure) is prepended after normalizing `data`'s framing.
+    void Decode(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>& pictures,
+                std::span<const u8> prefix = {});
 
     /// End of stream: appends the pictures the decoder still holds, then starts over.
     void Drain(std::vector<Nx2Picture>& pictures);

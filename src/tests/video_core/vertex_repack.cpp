@@ -124,3 +124,21 @@ TEST_CASE("Vertex repack planning keeps the source range inside the buffer", "[v
     REQUIRE_FALSE(Vulkan::MakeVertexRepackParameters(0, 69, 256, 1U << 20, 65535, 68));
     REQUIRE_FALSE(Vulkan::MakeVertexRepackParameters(300, 69, 256, 1U << 20, 65535, 256));
 }
+
+TEST_CASE("Unlent vertex repack check never mutates mask before lending", "[vertex_repack]") {
+    const auto stay_unrepacked = Vulkan::PlanUnlentVertexRepackUpdate(0, 0);
+    REQUIRE_FALSE(stay_unrepacked.lend);
+    REQUIRE_FALSE(stay_unrepacked.clear_mask);
+
+    const auto enter_repack = Vulkan::PlanUnlentVertexRepackUpdate(0, 1);
+    REQUIRE(enter_repack.lend);
+    REQUIRE_FALSE(enter_repack.clear_mask);
+
+    const auto change_repack = Vulkan::PlanUnlentVertexRepackUpdate(1, 2);
+    REQUIRE(change_repack.lend);
+    REQUIRE_FALSE(change_repack.clear_mask);
+
+    const auto leave_repack = Vulkan::PlanUnlentVertexRepackUpdate(1, 0);
+    REQUIRE_FALSE(leave_repack.lend);
+    REQUIRE(leave_repack.clear_mask);
+}

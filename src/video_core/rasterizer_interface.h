@@ -251,6 +251,15 @@ public:
         }
     }
 
+    /// InnerInvalidation of deferred inline-to-memory writes (MemoryManager::AccumulateInvalidation).
+    /// Inline uploads are GPU engine writes that must reach the buffer cache even when
+    /// SkipCpuInnerInvalidation is enabled.
+    virtual void InvalidateInlineData(std::span<const std::pair<DAddr, std::size_t>> sequences) {
+        for (const auto& [cpu_addr, size] : sequences) {
+            InvalidateRegion(cpu_addr, size, VideoCommon::CacheType::All);
+        }
+    }
+
     /// InnerInvalidation of constant buffer data (MemoryManager::WriteConstantBufferData).
     virtual void InvalidateConstantBufferData(
         std::span<const std::pair<DAddr, std::size_t>> sequences) {

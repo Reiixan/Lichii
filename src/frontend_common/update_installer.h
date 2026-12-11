@@ -37,8 +37,19 @@ std::filesystem::path StagedPath(const std::filesystem::path& target);
 // Where the replaced file is kept for one rollback.
 std::filesystem::path PreviousPath(const std::filesystem::path& target);
 
+// Whether new files can be created in a folder.
+bool CanWriteFolder(const std::filesystem::path& folder);
+
 // Whether a file can be replaced in place: it exists and its folder accepts new files.
 bool CanReplace(const std::filesystem::path& target);
+
+// The folder of the unpacked Linux package (the release tar.gz) that `exe` runs from: `exe` is
+// <root>/usr/bin/<name> with the qt.conf the package keeps beside it. Empty for any other layout,
+// such as a distribution's /usr/bin.
+std::filesystem::path PackageRoot(const std::filesystem::path& exe);
+
+// The folder an unpacked archive keeps its files in: its only top-level folder, or `dir` itself.
+std::filesystem::path UnpackedRoot(const std::filesystem::path& dir);
 
 // Replace `target` with `staged`, keeping the old file at PreviousPath(target). The new file takes
 // the old file's permissions and is executable. On failure `target` is left as it was.

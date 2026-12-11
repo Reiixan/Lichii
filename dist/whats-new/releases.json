@@ -1,5 +1,124 @@
 [
   {
+    "build": 596,
+    "date": "2026-12-08",
+    "summary": "Faster Switch 2 emulation, in-app mod installs, and game fixes.",
+    "changes": [
+      {
+        "icon": "cpu",
+        "title": "Faster Switch 2 emulation",
+        "body": "The GPU and CPU do less work per frame. On one setup, mean FPS in the Mario Kart World 24-kart race-start test rose by 17.4%, then by another 12%. A third round of changes reached 60 FPS during active racing on that setup. Performance varies with hardware, settings, and the scene."
+      },
+      {
+        "icon": "download",
+        "title": "Install mods from the Mod Store",
+        "body": "Install listed mods without opening a browser, including ZIP, 7z, and RAR downloads. Choose which parts of a bundle to install and use Change mods to change your selection later."
+      },
+      {
+        "icon": "layers",
+        "title": "Updates, DLC, and game versions",
+        "body": "Install updates and DLC bundled in .xci and .xcz files. The game menu has an Install update or DLC… action that warns if a file belongs to another game. The launcher now shows the version Lichii will actually boot."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4 and Minecraft",
+        "body": "The Metroid Prime 4 scan reticle works on Vulkan in both editions. Local players in Minecraft split-screen now use their own account IDs."
+      },
+      {
+        "icon": "bug",
+        "title": "Game and stability fixes",
+        "body": "Fix a Kirby Air Riders menu freeze and a long boot stall in games and mod loaders such as Super Smash Bros. Ultimate. Fix GPU synchronization races and recognize Switch 2 Edition updates for Switch 1 games."
+      },
+      {
+        "icon": "clock",
+        "title": "A quicker library",
+        "body": "Open the library from cache and check for changes in the background. See games appear as a scan finds them and stop scans sooner. Resizing and scrolling are smoother in the new design."
+      },
+      {
+        "icon": "globe",
+        "title": "Nextendo and multiplayer",
+        "body": "Nextendo keeps games at normal speed during a live connection and unlocks speed when you disconnect. Multiplayer picks the default network adapter automatically and keeps each game's version visible in room listings."
+      }
+    ]
+  },
+  {
+    "build": 457,
+    "date": "2026-12-01",
+    "summary": "All the changes since build 410: a new design, Switch 2 online play through Nextendo, more mods, and game fixes.",
+    "changes": [
+      {
+        "icon": "apps",
+        "title": "The new design",
+        "body": "Browse a searchable grid, list, or carousel with larger artwork that scales to the window and display. The library toolbar remembers your artwork size. Windows Snap and snap layouts work again. Search global and per-game settings, press Ctrl+G for the in-game menu, or press Alt for the classic menu bar."
+      },
+      {
+        "icon": "globe",
+        "title": "Switch 2 online play through Nextendo",
+        "body": "Mario Kart World 1.8.0 now connects instead of hanging. The Legend of Zelda: Ocarina of Time 1.1.1 requires NextRupees permission. Reconnect your Nextendo account if Lichii asks. Nextendo is a community service, separate from Nintendo's online services."
+      },
+      {
+        "icon": "download",
+        "title": "More Switch 2 mods in the Mod Store",
+        "body": "The GameBanana importer can recover missing Ocarina of Time and Pokémon Pokopia listings and recognizes mods marked for Kirby and the Forgotten Land's Switch 2 Edition. The live catalogue updates separately."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Splatoon 2, Splatoon 3, and Splatoon Raiders",
+        "body": "Splatoon 2 and 3 run at 1x so scaling no longer inflates turf points or charges specials too fast. Saved resolution settings stay unchanged. Splatoon Raiders avoids a hang in automatic mode and reuses depth images on RADV."
+      },
+      {
+        "icon": "bug",
+        "title": "Mario Kart World on macOS",
+        "body": "Fix a Metal crash when blending into integer targets. Large textures share one memory allowance and keep lower-detail levels when they cannot fit, addressing the nearly black terrain seen on Apple Silicon."
+      },
+      {
+        "icon": "layers",
+        "title": "Ocarina of Time and Fast Fusion upscaling",
+        "body": "Ocarina of Time keeps its upscaling history during normal camera movement, handles smaller tonemaps in No Sharpening, and fixes DLSS banding in skies and haze. Fast Fusion uses the corrected race upscaler."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Star Fox and Pokémon Pokopia",
+        "body": "Star Fox boots in HDR and the opening cutscenes no longer show a corrupted band. Pokémon Pokopia fixes flickering outdoor shadows with Extended Dynamic State disabled, and fixes a memory-write issue on macOS."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Xenoblade Chronicles Switch 2 Editions",
+        "body": "Correct the texture layout for affected title-screen art in Xenoblade Chronicles 2 and the colour-grading texture linked to cyan and magenta tiles in Definitive Edition."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Fire Emblem and Kirby Air Riders",
+        "body": "Keep scene textures intact when opening menus in Fire Emblem: Fortune's Weave and improve shader translation. Fix an NVIDIA GPU hang in Kirby Air Riders City Trial and two problems translating its compute shaders."
+      },
+      {
+        "icon": "gamepad",
+        "title": "More game fixes",
+        "body": "Mario Tennis Fever can fall back to the built-in font instead of stalling at launch. Fix misplaced auroras in Orbitals, missing prompts in Shine Post: Be Your Idol!, and shader capture and temporary buffer cleanup in Yoshi and the Mysterious Book."
+      },
+      {
+        "icon": "apps",
+        "title": "Desktop and controller fixes",
+        "body": "Search filters the carousel as you type. Press Enter to launch the sole result, bind Tab on a controller, and turn off rumble without losing its saved strength. DSU touch reaches the emulated screen, and disconnected pads no longer leave inputs held."
+      },
+      {
+        "icon": "cpu",
+        "title": "Vulkan graphics and performance",
+        "body": "Recover from more presentation failures and keep GPU buffers from wrapping onto data still in use. Fix 24-bit depth backing on AMD's proprietary driver. Apple Silicon avoids a slow MoltenVK driver cache, and supported four-core Linux systems give the GPU back thread a core of its own."
+      },
+      {
+        "icon": "clock",
+        "title": "Shader and boot fixes",
+        "body": "Shader warm-up no longer opens every loose RomFS file. Incomplete shader records can rebuild, some shader builds recover from low memory, and a failed guest memory allocation stops boot cleanly."
+      },
+      {
+        "icon": "bug",
+        "title": "Save errors and emulation stability",
+        "body": "Games see errors when buffered save writes fail at commit or a requested flush fails. This release also fixes GPU synchronization and shutdown races, audio resampling, ARM emulation, and launches handed off from the emulated HOME Menu."
+      }
+    ]
+  },
+  {
     "build": 410,
     "date": "2026-11-25",
     "summary": "Kirby boots on AMD, older GeForce cards render correctly again, and some games run faster.",

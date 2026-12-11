@@ -10,6 +10,7 @@ namespace FileSys {
 constexpr Result ResultPathNotFound{ErrorModule::FS, 1};
 constexpr Result ResultPathAlreadyExists{ErrorModule::FS, 2};
 constexpr Result ResultTargetLocked{ErrorModule::FS, 7};
+constexpr Result ResultDirectoryNotEmpty{ErrorModule::FS, 8};
 constexpr Result ResultNotEnoughFreeSpace{ErrorModule::FS, 30};
 constexpr Result ResultUnsupportedSdkVersion{ErrorModule::FS, 50};
 constexpr Result ResultPartitionNotFound{ErrorModule::FS, 1001};

@@ -113,12 +113,14 @@ void ComputePipeline::Configure() {
             // array, for each element).
             return TexturePair(VideoCommon::EvaluateTextureHandle(
                                    info, desc.handle_program, *gpu_memory,
-                                   [&](u32 cbuf) -> GPUVAddr {
+                                   [&](u32 cbuf) -> VideoCommon::CbufBinding {
                                        return cbuf < cbufs.size() &&
                                                       ((qmd.const_buffer_enable_mask >> cbuf) &
                                                        1) != 0
-                                                  ? cbufs[cbuf].Address()
-                                                  : GPUVAddr{};
+                                                  ? VideoCommon::CbufBinding{
+                                                        cbufs[cbuf].Address(),
+                                                        cbufs[cbuf].size.Value()}
+                                                  : VideoCommon::CbufBinding{};
                                    },
                                    storage_buffer_alignment, index),
                                via_header_index);

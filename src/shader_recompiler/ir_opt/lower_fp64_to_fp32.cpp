@@ -63,6 +63,10 @@ IR::Opcode Replace(IR::Opcode op) {
         return IR::Opcode::FPFloor32;
     case IR::Opcode::FPFma64:
         return IR::Opcode::FPFma32;
+    case IR::Opcode::FPMax64:
+        return IR::Opcode::FPMax32;
+    case IR::Opcode::FPMin64:
+        return IR::Opcode::FPMin32;
     case IR::Opcode::FPMul64:
         return IR::Opcode::FPMul32;
     case IR::Opcode::FPNeg64:
@@ -75,6 +79,8 @@ IR::Opcode Replace(IR::Opcode op) {
         return IR::Opcode::FPClamp32;
     case IR::Opcode::FPTrunc64:
         return IR::Opcode::FPTrunc32;
+    case IR::Opcode::SelectF64:
+        return IR::Opcode::SelectF32;
     case IR::Opcode::CompositeConstructF64x2:
         return IR::Opcode::CompositeConstructF32x2;
     case IR::Opcode::CompositeConstructF64x3:

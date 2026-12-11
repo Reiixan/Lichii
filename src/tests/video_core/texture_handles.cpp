@@ -1027,3 +1027,86 @@ TEST_CASE("A handle word the translation saw dereferenced is not a handle withou
     desc.handle_program = 0;
     CHECK_FALSE(VideoCommon::HandleIsStoragePointer(info, desc, 0));
 }
+
+TEST_CASE("A constant buffer table with a negative displacement and split-multiply index becomes a "
+          "handle table",
+          "[video_core][texture_handles]") {
+    HandleProgram shader;
+    const Value mask{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R0}})};
+    const Value rev{shader.Emit(Opcode::BitReverse32, {mask})};
+    const Value msb{shader.Emit(Opcode::FindUMsb32, {rev})};
+    const Value cbuf_base{shader.Emit(Opcode::GetCbufU32, {Value{3U}, Value{0x7cU}})};
+    const Value neg_base{shader.Emit(Opcode::INeg32, {cbuf_base})};
+    const Value idx{shader.Add(msb, neg_base)};
+    const Value lo{shader.Emit(Opcode::BitFieldUExtract, {idx, Value{0U}, Value{16U}})};
+    const Value lo_mul{shader.Emit(Opcode::IMul32, {lo, Value{144U}})};
+    const Value lo_add{shader.Add(lo_mul, Value{240U})};
+    const Value hi{shader.Emit(Opcode::BitFieldUExtract, {idx, Value{16U}, Value{16U}})};
+    const Value hi_mul{shader.Emit(Opcode::IMul32, {hi, Value{144U}})};
+    const Value hi_shl{shader.Emit(Opcode::ShiftLeftLogical32, {hi_mul, Value{16U}})};
+    const Value sum{shader.Add(hi_shl, lo_add)};
+    const Value displaced{shader.Add(sum, Value{0xfffffff0U})};
+    const Value handle{shader.Emit(Opcode::GetCbufU32, {Value{3U}, displaced})};
+    auto& sample{shader.Sample(handle)};
+    shader.Run();
+
+    REQUIRE(shader.program.info.texture_descriptors.size() == 1);
+    const auto& descriptor{shader.Descriptor(sample)};
+    REQUIRE(descriptor.handle_program < shader.program.info.handle_programs.size());
+    CHECK(descriptor.count == 64);
+    for (const u32 element : {0U, 1U, 2U, 63U}) {
+        const auto result{Shader::EvaluateHandleProgram(
+            shader.program.info.handle_programs[descriptor.handle_program],
+            [](u32 bank, u32 offset) -> u32 {
+                REQUIRE(bank == 3U);
+                return 0x2000U + offset;
+            },
+            [](u32, u32) -> u32 { throw std::logic_error("Unexpected evaluator storage read"); },
+            element)};
+        REQUIRE(result.has_value());
+        CHECK(*result == 0x2000U + element * 144U + 224U);
+    }
+    REQUIRE_FALSE(sample.Arg(0).IsEmpty());
+    const IR::Inst* const selection{sample.Arg(0).InstRecursive()};
+    REQUIRE(selection->GetOpcode() == Opcode::UMin32);
+    CHECK(selection->Arg(0).Resolve() == idx.Resolve());
+    CHECK(selection->Arg(1).U32() == 63U);
+}
+
+TEST_CASE("CbufBinding bounds-checks constant buffer handle reads",
+          "[video_core][texture_handles]") {
+    constexpr GPUVAddr cbuf = 0x4000;
+    constexpr u32 cbuf_size = 512;
+    HandleTestMemory memory;
+    memory.words[cbuf + 224] = 0x111U;
+    memory.words[cbuf + 368] = 0x222U;
+    Shader::Info info;
+    using Op = Shader::HandleOp;
+    // cbuf3[Index * 144 + 224]: elements 0 and 1 are in bounds, 2 (offset 512) and 3 are not.
+    info.handle_programs.push_back({static_cast<u32>(Op::Index), static_cast<u32>(Op::Immediate),
+                                    144U, static_cast<u32>(Op::Mul),
+                                    static_cast<u32>(Op::Immediate), 224U,
+                                    static_cast<u32>(Op::Add), static_cast<u32>(Op::CbufDynamic),
+                                    3U});
+    const auto cbuf_binding = [](u32 index) -> VideoCommon::CbufBinding {
+        return index == 3U ? VideoCommon::CbufBinding{cbuf, cbuf_size} : VideoCommon::CbufBinding{};
+    };
+    const auto read_u32 = [&memory](GPUVAddr addr) -> u32 {
+        REQUIRE(addr >= cbuf);
+        REQUIRE(addr <= cbuf + cbuf_size - sizeof(u32));
+        return memory.Read<u32>(addr);
+    };
+    const auto storage_base = [](u32) -> GPUVAddr { return 0; };
+    std::vector<u32> handles;
+    VideoCommon::EvaluateTextureHandles(info, 0, memory, cbuf_binding, 0, 4,
+                                        [&handles](u32, u32 h) { handles.push_back(h); });
+    CHECK(handles == std::vector<u32>{0x111U, 0x222U, 0U, 0U});
+    handles.clear();
+    VideoCommon::EvaluateTextureHandlesCached(info, 0, cbuf_binding, read_u32, storage_base, 4,
+                                              [&handles](u32, u32 h) { handles.push_back(h); });
+    CHECK(handles == std::vector<u32>{0x111U, 0x222U, 0U, 0U});
+    CHECK(VideoCommon::EvaluateTextureHandle(info, 0, memory, cbuf_binding, 0, 1) == 0x222U);
+    CHECK(VideoCommon::EvaluateTextureHandle(info, 0, memory, cbuf_binding, 0, 2) == 0U);
+    CHECK(VideoCommon::EvaluateTextureHandleCached(info, 0, cbuf_binding, read_u32, storage_base,
+                                                   2) == 0U);
+}

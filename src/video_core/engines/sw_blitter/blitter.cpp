@@ -205,7 +205,11 @@ SoftwareBlitEngine::SoftwareBlitEngine(MemoryManager& memory_manager_)
 SoftwareBlitEngine::~SoftwareBlitEngine() = default;
 
 bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
-                              Fermi2D::Config& config) {
+                              Fermi2D::Config& config,
+                              std::pair<GPUVAddr, size_t>* written_native_range) {
+    if (written_native_range != nullptr) {
+        *written_native_range = {};
+    }
     const auto get_surface_size = [](Fermi2D::Surface& surface, u32 bytes_per_pixel) {
         if (surface.linear == Fermi2D::MemoryLayout::BlockLinear) {
             return CalculateSize(true, bytes_per_pixel, surface.width, surface.height,
@@ -328,6 +332,14 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
                                      static_cast<size_t>(dst_bytes_per_pixel));
         }
     } // tmp_buffer2 writes the destination back here
+    if (written_native_range != nullptr && dst.linear == Fermi2D::MemoryLayout::BlockLinear &&
+        memory_manager.UsesNativeTiling() && dst.depth == 1 && config.src_x1 > config.src_x0 &&
+        config.src_y1 > config.src_y0 && config.dst_x1 > config.dst_x0 &&
+        config.dst_y1 > config.dst_y0 && config.dst_x0 == 0 && dst_extent_x == dst.width &&
+        dst_part.origin_y == 0 &&
+        (dst_extent_y == dst_part.height || (config.dst_y0 == 0 && dst_extent_y == dst.height))) {
+        *written_native_range = {dst.Address() + dst_part.offset, dst_part.size};
+    }
     impl->ReleaseLargeBuffers();
     return true;
 }

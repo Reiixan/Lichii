@@ -585,6 +585,16 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
 
 } // Anonymous namespace
 
+bool GuestBytesArePixels(const ImageInfo& info) noexcept {
+    if (info.type != ImageType::e2D || info.resources.levels != 1 || info.resources.layers != 1 ||
+        info.num_samples != 1 || DefaultBlockWidth(info.format) != 1 ||
+        DefaultBlockHeight(info.format) != 1) {
+        return false;
+    }
+    const u64 pixels = u64{info.size.width} * info.size.height * BytesPerBlock(info.format);
+    return CalculateGuestSizeInBytes(info) == pixels;
+}
+
 u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept {
     if (info.type == ImageType::Buffer) {
         return info.size.width * BytesPerBlock(info.format);

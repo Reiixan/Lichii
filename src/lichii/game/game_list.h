@@ -97,6 +97,7 @@ public:
 
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
     void SetScanEnabled(bool enabled, bool stop_worker = true);
+    bool IsScanEnabled() const;
     void SetReportableProgramId(u64 program_id);
     /// The File menu's NAND install action: while it is disabled an install is running.
     void SetInstallAction(QAction* action);

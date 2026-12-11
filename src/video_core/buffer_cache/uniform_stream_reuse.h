@@ -18,6 +18,16 @@
 
 namespace VideoCommon {
 
+/// A clean, non-stream-written small uniform buffer bind deferred from GPUBack to GPURender.
+/// Carries only the 16-byte range descriptor (zero payload copy on GPUBack).
+struct DeferredStreamUniform {
+    u64 device_addr;
+    u32 size;
+    u16 entry_index;
+    u8 stage;
+    u8 slot;
+};
+
 /// What a buffer cache runtime offers for stream uniform reuse.
 ///  - StreamUniformRef: a small trivially copyable description of one stream allocation (the
 ///    host buffer, its offset and whatever else the runtime needs to add it to a descriptor
@@ -60,6 +70,9 @@ public:
         Ref ref{};
         u64 tick{};
         u64 device_addr{}; ///< Where `bytes` were last read
+        u64 cached_host_serial{};
+        u64 cached_page{};
+        const u8* cached_page_ptr{};
         u32 size{};        // 0: nothing streamed yet
         u16 misses{};      ///< Binds in a row whose bytes differed from the slot's last
         u16 direct{};      ///< Binds left that copy without comparing
@@ -72,6 +85,9 @@ public:
             for (Slot& slot : stage) {
                 slot.size = 0;
                 slot.tick = 0;
+                slot.cached_host_serial = 0;
+                slot.cached_page = 0;
+                slot.cached_page_ptr = nullptr;
                 slot.misses = 0;
                 slot.direct = 0;
                 slot.direct_cap = DirectBinds;
@@ -134,20 +150,37 @@ template <class DeviceMemory>
         }
     }
 #ifdef ARCHITECTURE_x86_64
-    if (size <= 256) [[likely]] {
-        if (size >= 16) [[likely]] {
+    if (size <= 512) [[likely]] {
+        if (size >= 32) [[likely]] {
             u32 off = 0;
-            while (off + 16 < size) {
-                const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + off));
-                const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + off));
-                if (_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) != 0xFFFF) {
+            while (off + 32 < size) {
+                const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + off));
+                const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + off));
+                const __m128i va1 =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + off + 16));
+                const __m128i vb1 =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + off + 16));
+                const __m128i eq =
+                    _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+                if (_mm_movemask_epi8(eq) != 0xFFFF) {
                     return false;
                 }
-                off += 16;
+                off += 32;
             }
-            const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 16));
-            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 16));
-            return _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) == 0xFFFF;
+            const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 32));
+            const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 32));
+            const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 16));
+            const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 16));
+            const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+            return _mm_movemask_epi8(eq) == 0xFFFF;
+        }
+        if (size >= 16) [[likely]] {
+            const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+            const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+            const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 16));
+            const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 16));
+            const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+            return _mm_movemask_epi8(eq) == 0xFFFF;
         }
         if (size >= 8) {
             u64 x1, y1;
@@ -168,17 +201,28 @@ template <class DeviceMemory>
 
 inline void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept {
 #ifdef ARCHITECTURE_x86_64
-    if (size <= 256) [[likely]] {
-        if (size >= 16) [[likely]] {
+    if (size <= 512) [[likely]] {
+        if (size >= 32) [[likely]] {
             u32 off = 0;
-            while (off + 16 < size) {
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off),
-                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off)));
-                off += 16;
+            while (off + 32 < size) {
+                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+                const __m128i v1 =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off + 16));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), v0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off + 16), v1);
+                off += 32;
             }
-            _mm_storeu_si128(
-                reinterpret_cast<__m128i*>(dst + size - 16),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 16)));
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 32));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 32), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 16), v1);
+            return;
+        }
+        if (size >= 16) [[likely]] {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 16), v1);
             return;
         }
         if (size >= 8) {
@@ -206,12 +250,39 @@ inline void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept {
     std::memcpy(dst, src, size);
 }
 
+template <class Runtime>
+[[nodiscard]] inline bool StreamUniformSlotAlive(const Runtime& runtime,
+                                                 const typename Runtime::StreamUniformRef& ref,
+                                                 u64 slot_tick) noexcept {
+    if constexpr (requires { runtime.IsStreamUniformAlive(ref); }) {
+        return runtime.IsStreamUniformAlive(ref) || slot_tick == runtime.CurrentTick();
+    } else {
+        return slot_tick == runtime.CurrentTick();
+    }
+}
+
 template <class Runtime, class DeviceMemory, class Reuse>
 [[nodiscard]] bool BindUniformSlotReusing(Reuse& reuse, typename Reuse::Slot& slot,
                                           Runtime& runtime, DeviceMemory& device_memory,
                                           size_t bind_stage, u32 binding_index, u64 device_addr,
-                                          u32 size, bool verify_keeps, u32* kept_size) {
-    const u8* const direct_ptr = DirectUniformPointer(device_memory, device_addr, size);
+                                          u32 size, bool verify_keeps, u32* kept_size,
+                                          u64 host_serial = 0) {
+    const u8* direct_ptr = nullptr;
+    constexpr u64 PageSize = 0x1000ULL;
+    const u64 page_off = device_addr & (PageSize - 1);
+    const u64 page = device_addr & ~(PageSize - 1);
+    if (host_serial != 0 && page_off + size <= PageSize &&
+        slot.cached_host_serial == host_serial && slot.cached_page == page &&
+        slot.cached_page_ptr != nullptr) [[likely]] {
+        direct_ptr = slot.cached_page_ptr + page_off;
+    } else {
+        direct_ptr = DirectUniformPointer(device_memory, device_addr, size);
+        if (host_serial != 0 && page_off + size <= PageSize && direct_ptr != nullptr) {
+            slot.cached_host_serial = host_serial;
+            slot.cached_page = page;
+            slot.cached_page_ptr = direct_ptr - page_off;
+        }
+    }
     if (slot.direct != 0) {
         // Keeps use the allocation, not its CPU copy. The next comparison and the verifier
         // still need the previous bind's bytes. Never read back from `span` (write-combined BAR).
@@ -243,7 +314,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
     if (direct_ptr != nullptr) [[likely]] {
         const bool same_bytes =
             slot.size >= size && SmallBytesEqual(slot.bytes.data(), direct_ptr, size);
-        if (same_bytes && slot.tick == runtime.CurrentTick()) {
+        if (same_bytes && StreamUniformSlotAlive(runtime, slot.ref, slot.tick)) {
             slot.misses = 0;
             slot.direct_cap = Reuse::DirectBinds;
             if (slot.device_addr != device_addr) {
@@ -289,7 +360,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
 
     const bool same_bytes =
         slot.size >= size && std::memcmp(slot.bytes.data(), scratch, size) == 0;
-    if (same_bytes && slot.tick == runtime.CurrentTick()) {
+    if (same_bytes && StreamUniformSlotAlive(runtime, slot.ref, slot.tick)) {
         slot.misses = 0;
         slot.direct_cap = Reuse::DirectBinds;
         if (slot.device_addr != device_addr) {
@@ -342,7 +413,7 @@ template <class Runtime, class DeviceMemory>
 [[nodiscard]] bool BindSmallUniformReusing(
     UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
     DeviceMemory& device_memory, size_t stage, u32 index, u32 binding_index, u64 device_addr,
-    u32 size, bool verify_keeps, u32* kept_size = nullptr) {
+    u32 size, bool verify_keeps, u32* kept_size = nullptr, u64 host_serial = 0) {
     using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
     if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
         index >= Reuse::NumSlots) {
@@ -350,7 +421,7 @@ template <class Runtime, class DeviceMemory>
     }
     return uniform_reuse_detail::BindUniformSlotReusing(
         reuse, reuse.slots[stage][index], runtime, device_memory, stage, binding_index, device_addr,
-        size, verify_keeps, kept_size);
+        size, verify_keeps, kept_size, host_serial);
 }
 
 template <class Runtime, class DeviceMemory>
@@ -375,7 +446,7 @@ template <class Runtime>
     }
     const typename Reuse::Slot& slot = reuse.slots[stage][index];
     return slot.size >= size && slot.device_addr == device_addr &&
-           slot.tick == runtime.CurrentTick();
+           uniform_reuse_detail::StreamUniformSlotAlive(runtime, slot.ref, slot.tick);
 }
 
 template <class Runtime>

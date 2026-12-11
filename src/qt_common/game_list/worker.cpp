@@ -677,13 +677,19 @@ QList<Scan::Row> GameListWorker::ScanInstalledTitles(GameListItemType type) {
         if (stop_requested) {
             break;
         }
+        if (!IsBaseApplicationTitleID(game.title_id)) {
+            continue;
+        }
         const auto file = installed->GetEntryUnparsed(game.title_id, game.type);
         if (!file) {
             continue;
         }
         auto loader = Loader::GetLoader(system, file);
         u64 id{};
-        if (!loader || loader->ReadProgramId(id) != Loader::ResultStatus::Success) {
+        if (!loader || loader->GetFileType() == Loader::FileType::Error ||
+            loader->GetFileType() == Loader::FileType::Unknown ||
+            loader->ReadProgramId(id) != Loader::ResultStatus::Success ||
+            !IsBaseApplicationTitleID(id)) {
             continue;
         }
 
@@ -753,7 +759,8 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
     const auto type = loader->GetFileType();
     if (type == FileType::NCA) {
         u64 id{};
-        if (loader->ReadProgramId(id) == Loader::ResultStatus::Success) {
+        if (loader->ReadProgramId(id) == Loader::ResultStatus::Success &&
+            IsBaseApplicationTitleID(id)) {
             const auto record_type = GetCRTypeFromNCAType(NCA{file}.GetType());
             provider->AddEntry(TitleType::Application, record_type, id, file);
             capture(TitleType::Application, record_type, id, 0, {}, file);
@@ -860,13 +867,15 @@ std::optional<QList<Scan::Row>> GameListWorker::ScanFile(const QString& path) {
 
     const bool title_container = file_type == FileType::XCI || file_type == FileType::XCZ ||
                                  file_type == FileType::NSP || file_type == FileType::NSZ;
-    if ((title_container || file_type == FileType::NUP || file_type == FileType::NX) &&
+    if ((title_container || file_type == FileType::NUP || file_type == FileType::NX ||
+         file_type == FileType::NCA || file_type == FileType::NAX) &&
         !Loader::IsBootableGameContainer(file, file_type)) {
         const auto status = Loader::GetContainerProgramStatus(file, file_type);
         const auto reason = Loader::GetResultStatusString(status);
         if (!Loader::IsMissingKeyStatus(status)) {
             if (status != ResultStatus::Success && status != ResultStatus::ErrorNSPMissingProgramNCA &&
-                status != ResultStatus::ErrorMissingBKTRBaseRomFS) {
+                status != ResultStatus::ErrorMissingBKTRBaseRomFS &&
+                status != ResultStatus::ErrorNCANotProgram) {
                 LOG_WARNING(Frontend, "Not listing {}: {}", physical_name, reason);
             }
             return QList<Scan::Row>{};
@@ -885,9 +894,7 @@ std::optional<QList<Scan::Row>> GameListWorker::ScanFile(const QString& path) {
     const auto id_result = loader->ReadProgramId(program_id);
     std::vector<u64> program_ids;
     loader->ReadProgramIds(program_ids);
-    const bool can_forward = (!title_container || !program_ids.empty()) &&
-                             (file_type != FileType::NCA ||
-                              Loader::AppLoader_NCA::IdentifyType(file) == FileType::NCA);
+    const bool can_forward = !title_container || !program_ids.empty();
     const bool loose = IsExtractedNCAMain(physical_name);
     QList<Scan::Row> rows;
     const auto add_entry = [&](Loader::AppLoader& app_loader, u64 id) {
@@ -895,18 +902,29 @@ std::optional<QList<Scan::Row>> GameListWorker::ScanFile(const QString& path) {
         app_loader.ReadIcon(icon);
         std::string name = " ";
         const auto result = app_loader.ReadTitle(name);
-        if (result != ResultStatus::Success || name.empty() || name == " ") {
+        const FileSys::PatchManager patch{id, system.GetFileSystemController(),
+                                          system.GetContentProvider()};
+        if ((file_type == FileType::NCA || file_type == FileType::NAX) && id != 0 &&
+            (result != ResultStatus::Success || name.empty() || name == " " || icon.empty())) {
+            const auto [nacp, icon_file] = patch.GetControlMetadata();
+            if (nacp && (result != ResultStatus::Success || name.empty() || name == " ")) {
+                name = nacp->GetApplicationName();
+            }
+            if (icon_file && icon.empty()) {
+                icon = icon_file->ReadAllBytes();
+            }
+        }
+        if (name.empty() || name == " ") {
             if (loose) {
                 const auto loose_name = LooseExeFSName(physical_name);
                 if (!loose_name.isEmpty()) {
                     name = loose_name.toStdString();
                 }
-            } else if (file_type == FileType::NX || file_type == FileType::NUP) {
+            } else if (file_type == FileType::NX || file_type == FileType::NUP ||
+                       file_type == FileType::NCA || file_type == FileType::NAX) {
                 name = QFileInfo{path}.completeBaseName().toStdString();
             }
         }
-        const FileSys::PatchManager patch{id, system.GetFileSystemController(),
-                                          system.GetContentProvider()};
         auto* const limit = Core::Crypto::SolidDecodeLimit::Current();
         const auto refused = limit != nullptr ? limit->Refused() : 0;
         auto row = MakeRow(path, name, loose ? 0 : file->GetSize(), icon, app_loader, id, system,

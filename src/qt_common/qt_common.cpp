@@ -216,10 +216,10 @@ void Init(QWidget* root) {
     // initialization stuff
     Common::FS::CreateEdenPaths();
 
-    system->Initialize();
-
     Common::Log::Initialize();
     Common::Log::Start();
+
+    system->Initialize();
 #ifdef _WIN32
     Common::Windows::InstallCrashHandler(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir));
 #endif

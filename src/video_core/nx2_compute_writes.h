@@ -7,13 +7,16 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <span>
+#include <utility>
 
 #include "common/common_types.h"
 #include "shader_recompiler/shader_info.h"
 
 namespace VideoCommon::Nx2ComputeWrites {
 
-static constexpr size_t MaxWrittenSsbos = 8;
+static constexpr size_t MaxWrittenSsbos = 16;
+static constexpr size_t MaxNullPointerSlots = 8;
 static constexpr size_t TableSets = 2048;
 static constexpr size_t TableWays = 2;
 
@@ -24,13 +27,20 @@ struct WrittenSsboSlot {
     Shader::StorageWriteExtent write_extent{};
 };
 
+struct NullPointerSlot {
+    u8 cbuf_index{};
+    u16 cbuf_offset{};
+};
+
 struct Schema {
     u64 address_space{};
     u64 code_addr{};
     u64 generation{};
     bool placeable{};
     u8 count{};
+    u8 null_count{};
     std::array<WrittenSsboSlot, MaxWrittenSsbos> slots{};
+    std::array<NullPointerSlot, MaxNullPointerSlots> null_slots{};
 };
 
 struct Slot {
@@ -62,14 +72,26 @@ inline void InvalidateAll() noexcept {
 }
 
 inline void Publish(u64 address_space, u64 code_addr, const Shader::Info& info,
-                    bool null_pointer_slots_empty) noexcept {
+                    std::span<const std::pair<u32, u32>> null_pointer_slots) noexcept {
     Schema schema{};
     schema.address_space = address_space;
     schema.code_addr = code_addr;
     schema.generation = Generation();
-    bool ok = null_pointer_slots_empty && !info.stores_global_memory &&
+    bool ok = null_pointer_slots.size() <= MaxNullPointerSlots && !info.stores_global_memory &&
               std::ranges::none_of(info.image_buffer_descriptors,
                                    &Shader::ImageBufferDescriptor::is_written);
+    if (ok) {
+        for (const auto& [cbuf_index, cbuf_offset] : null_pointer_slots) {
+            if (cbuf_index >= 8 || cbuf_offset > 0xffffU) {
+                ok = false;
+                break;
+            }
+            schema.null_slots[schema.null_count++] = NullPointerSlot{
+                .cbuf_index = static_cast<u8>(cbuf_index),
+                .cbuf_offset = static_cast<u16>(cbuf_offset),
+            };
+        }
+    }
     if (ok) {
         for (const auto& desc : info.storage_buffers_descriptors) {
             if (!desc.is_written) {

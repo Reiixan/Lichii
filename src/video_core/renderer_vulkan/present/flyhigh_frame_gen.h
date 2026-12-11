@@ -15,13 +15,22 @@ namespace Vulkan {
 class Device;
 class Scheduler;
 
+/// What the session is built with; a change rebuilds it.
+struct FlyHighSettings {
+    bool protect_hud{};
+    bool precise_motion{};
+    bool gpu_priority{};
+
+    bool operator==(const FlyHighSettings&) const = default;
+};
+
 class FlyHighFrameGen {
 public:
     static constexpr size_t MAX_GENERATIONS = 3;
 
     /// Throws std::runtime_error with the reason when FlyHigh can't run on this device.
     explicit FlyHighFrameGen(const Device& device, MemoryAllocator& memory_allocator,
-                             VkExtent2D extent, VkFormat format, bool protect_hud);
+                             VkExtent2D extent, VkFormat format, FlyHighSettings settings);
     ~FlyHighFrameGen();
 
     FlyHighFrameGen(const FlyHighFrameGen&) = delete;

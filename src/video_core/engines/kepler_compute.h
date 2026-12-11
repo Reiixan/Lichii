@@ -307,6 +307,8 @@ private:
                          bool last_call);
     void FrontNoteUpload(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                          bool last_call);
+    void FrontNoteUploadBatch(VideoCommon::GpuSplit& split, FrontState& state,
+                              std::span<const u32> words, bool last_call);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state, u32 control);
     void FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontState& state, u32 last_word);
     void FrontQmdCheck(VideoCommon::GpuSplit& split);

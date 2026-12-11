@@ -14,6 +14,16 @@ namespace FileSys {
 constexpr u64 AOC_TITLE_ID_MASK = 0x7FF;
 constexpr u64 AOC_TITLE_ID_OFFSET = 0x1000;
 constexpr u64 BASE_TITLE_ID_MASK = 0xFFFFFFFFFFFFE000;
+constexpr u64 APPLICATION_TITLE_ID_MASK = 0x00FFFFFFFFFF0000;
+constexpr u64 NON_BASE_APPLICATION_TITLE_ID_MASK = 0x1800;
+
+[[nodiscard]] constexpr bool IsApplicationTitleID(u64 title_id) {
+    return (title_id & APPLICATION_TITLE_ID_MASK) != 0;
+}
+
+[[nodiscard]] constexpr bool IsBaseApplicationTitleID(u64 title_id) {
+    return IsApplicationTitleID(title_id) && (title_id & NON_BASE_APPLICATION_TITLE_ID_MASK) == 0;
+}
 
 /**
  * Gets the base title ID from a given title ID.

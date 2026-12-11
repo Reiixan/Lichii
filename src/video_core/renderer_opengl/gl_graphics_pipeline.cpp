@@ -316,10 +316,11 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                 // array, for each element).
                 return TexturePair(VideoCommon::EvaluateTextureHandle(
                                        info, desc.handle_program, *gpu_memory,
-                                       [&](u32 cbuf) -> GPUVAddr {
+                                       [&](u32 cbuf) -> VideoCommon::CbufBinding {
                                            return cbuf < cbufs.size() && cbufs[cbuf].enabled
-                                                      ? cbufs[cbuf].address
-                                                      : GPUVAddr{};
+                                                      ? VideoCommon::CbufBinding{
+                                                            cbufs[cbuf].address, cbufs[cbuf].size}
+                                                      : VideoCommon::CbufBinding{};
                                        },
                                        storage_buffer_alignment, index),
                                    via_header_index);

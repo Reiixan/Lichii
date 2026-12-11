@@ -141,12 +141,23 @@ inline void Nx2ClearGpuWrittenPages() {
     if (last < first || last >= g_nx2_gpu_written_pages.size() * 64) {
         return true;
     }
-    for (u64 page = first; page <= last; ++page) {
-        if ((g_nx2_gpu_written_pages[page / 64].load(std::memory_order_relaxed) >> (page % 64)) & 1) {
+    const u64 first_word = first >> 6;
+    const u64 last_word = last >> 6;
+    const u64 first_mask = ~u64{0} << (first & 63);
+    const u64 last_mask = ~u64{0} >> (63 - (last & 63));
+    if (first_word == last_word) [[likely]] {
+        return (g_nx2_gpu_written_pages[first_word].load(std::memory_order_relaxed) &
+                (first_mask & last_mask)) != 0;
+    }
+    if ((g_nx2_gpu_written_pages[first_word].load(std::memory_order_relaxed) & first_mask) != 0) {
+        return true;
+    }
+    for (u64 w = first_word + 1; w < last_word; ++w) {
+        if (g_nx2_gpu_written_pages[w].load(std::memory_order_relaxed) != 0) {
             return true;
         }
     }
-    return false;
+    return (g_nx2_gpu_written_pages[last_word].load(std::memory_order_relaxed) & last_mask) != 0;
 }
 
 // NVN2 queues release their progress values into the second page of a two-page GPU-accessible

@@ -136,6 +136,14 @@ public:
         lru_tick = lru_tick_;
     }
 
+    [[nodiscard]] u64 getCreationId() const noexcept {
+        return creation_id;
+    }
+
+    void setCreationId(u64 id) noexcept {
+        creation_id = id;
+    }
+
 private:
     VAddr cpu_addr = 0;
     BufferFlagBits flags{};
@@ -144,6 +152,7 @@ private:
     size_t size_bytes = 0;
     u64 write_tick = 0;
     u64 lru_tick = ~u64{0};
+    u64 creation_id = 0;
 };
 
 } // namespace VideoCommon

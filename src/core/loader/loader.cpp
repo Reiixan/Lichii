@@ -22,6 +22,7 @@
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/submission_package.h"
+#include "core/file_sys/xts_archive.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/loader/deconstructed_rom_directory.h"
 #include "core/loader/kip.h"
@@ -79,6 +80,12 @@ std::optional<IndexedProgram> ResolveIndexedProgram(Core::System& system, u64 pr
     return std::nullopt;
 }
 
+bool IsBootableApplicationNCA(const FileSys::NCA& nca) {
+    return nca.GetStatus() == ResultStatus::Success &&
+           nca.GetType() == FileSys::NCAContentType::Program && !nca.IsUpdate() &&
+           FileSys::IsBaseApplicationTitleID(nca.GetTitleId()) && nca.GetExeFS() != nullptr;
+}
+
 bool HasApplicationProgramContent(const std::shared_ptr<FileSys::NSP>& nsp) {
     if (!nsp) {
         return false;
@@ -86,9 +93,14 @@ bool HasApplicationProgramContent(const std::shared_ptr<FileSys::NSP>& nsp) {
 
     const auto& ncas = nsp->GetNCAs();
     return std::any_of(ncas.cbegin(), ncas.cend(), [](const auto& title_entry) {
+        if (!FileSys::IsBaseApplicationTitleID(title_entry.first)) {
+            return false;
+        }
         const auto& nca_map = title_entry.second;
-        return nca_map.find({FileSys::TitleType::Application,
-                             FileSys::ContentRecordType::Program}) != nca_map.end();
+        const auto it = nca_map.find(
+            {FileSys::TitleType::Application, FileSys::ContentRecordType::Program});
+        return it != nca_map.end() && it->second != nullptr &&
+               it->second->GetStatus() == ResultStatus::Success && !it->second->IsUpdate();
     });
 }
 
@@ -190,6 +202,20 @@ bool IsBootableGameContainer(FileSys::VirtualFile file, FileType type, u64 progr
         return AppLoader_NX::IsBootable(file);
     }
 
+    if (type == FileType::NCA) {
+        const FileSys::NCA nca{file};
+        return IsBootableApplicationNCA(nca);
+    }
+
+    if (type == FileType::NAX) {
+        const FileSys::NAX nax{file};
+        if (nax.GetStatus() != ResultStatus::Success) {
+            return false;
+        }
+        const auto nca = nax.AsNCA();
+        return nca != nullptr && IsBootableApplicationNCA(*nca);
+    }
+
     if (!IsContainerType(type)) {
         return false;
     }
@@ -206,6 +232,9 @@ bool IsMissingKeyStatus(ResultStatus status) {
 }
 
 ResultStatus GetContainerProgramStatus(FileSys::VirtualFile file, FileType type) {
+    if (type == FileType::NCA || type == FileType::NAX) {
+        return ResultStatus::ErrorNCANotProgram;
+    }
     const auto nsp = OpenContainerAsNsp(file, type);
     if (!nsp) {
         const bool nsp_shaped = type == FileType::NSP || type == FileType::NSZ ||

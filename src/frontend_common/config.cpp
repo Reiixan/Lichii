@@ -570,6 +570,15 @@ void Config::ReadRendererValues() {
     ReadCategory(Settings::Category::RendererExtensions);
     ReadCategory(Settings::Category::RendererDebug);
 
+    // One-time upgrade: render_thread previously defaulted to false, leaving existing configs
+    // running GPUBack + GPURender on one thread. Enable it once unless already migrated.
+    if (!ReadBooleanSetting(std::string("render_thread_default_migrated"), false)) {
+        if ((global || !Settings::values.render_thread.UsingGlobal()) &&
+            !Settings::values.render_thread.GetValue()) {
+            Settings::values.render_thread.SetValue(true);
+        }
+    }
+
     Settings::RefreshNvidiaDlssRuntimeSettings();
 
     EndGroup();
@@ -878,6 +887,7 @@ void Config::SaveRendererValues() {
     WriteCategory(Settings::Category::RendererHacks);
     WriteCategory(Settings::Category::RendererExtensions);
     WriteCategory(Settings::Category::RendererDebug);
+    WriteBooleanSetting(std::string("render_thread_default_migrated"), true);
 
     EndGroup();
 }

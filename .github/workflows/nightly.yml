@@ -1,0 +1,57 @@
+name: nightly
+
+# Every 4 hours, starts release-binaries for the nightly channel when nx2 moved since the last
+# nightly. That run builds the usual packages and replaces the rolling "nightly" pre-release
+# (tools/ci/publish-nightly.sh). Nothing is built when nx2 has not moved. The nightly builds save
+# nx2's compiler caches like any nx2 build and prune the entries they supersede, so they add no
+# caches (docs/CI.md).
+on:
+  schedule:
+    - cron: "41 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build nx2's head even when the nightly has it or a run of it failed
+        type: boolean
+        default: false
+      dry_run:
+        description: Only report whether a nightly build would start
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Start the nightly build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out the nightly scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: tools/ci
+          persist-credentials: false
+
+      - name: Check nx2
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/nightly-check.sh nx2 "${{ inputs.force && 'true' || 'false' }}" >> "$GITHUB_OUTPUT"
+
+      - name: Start release-binaries for the nightly channel
+        if: steps.check.outputs.dispatch == 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run release-binaries.yml --repo "$GITHUB_REPOSITORY" --ref nx2 \
+            -f nightly=true -f publish_release=true -f include_whats_new=false \
+            -f nsight_aftermath=false -f pgo_train=false
+          echo "Started the nightly build of nx2 at ${{ steps.check.outputs.sha }}"

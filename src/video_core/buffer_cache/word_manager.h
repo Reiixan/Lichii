@@ -482,6 +482,21 @@ struct WordManager {
         return mask & ~clean_words;
     }
 
+    [[nodiscard]] bool AllClean() const noexcept {
+        constexpr u64 all_mask = num_words == 64 ? ~u64{0} : ((u64{1} << num_words) - 1);
+        return (clean_words & all_mask) == all_mask;
+    }
+
+    /// True when a range lying within one 64-page word has no CPU or Untracked page set.
+    [[nodiscard]] bool IsSingleWordClean(u64 offset, u64 size) const noexcept {
+        const size_t word_index = offset / BYTES_PER_WORD;
+        const size_t first_bit = (offset % BYTES_PER_WORD) / BYTES_PER_PAGE;
+        const size_t last_bit = ((offset + size - 1) % BYTES_PER_WORD) / BYTES_PER_PAGE;
+        const u64 mask = (~u64{0} >> (63 - (last_bit - first_bit))) << first_bit;
+        return ((heap[word_index] | heap[num_words * size_t(Type::Untracked) + word_index]) &
+                mask) == 0;
+    }
+
     /// Recounts the clean words: true when clean_words matches the CPU and Untracked words.
     [[nodiscard]] bool CleanWordsHold() const noexcept {
         const std::span<const u64> cpu_words = Span(Type::CPU);

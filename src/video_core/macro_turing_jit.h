@@ -129,6 +129,48 @@ public:
     template <typename Read, typename Emit>
     Result Execute(Word start, std::vector<Word>& parameters, std::span<Word> data_ram, Read read,
                    Emit emit, Word* last_pc, const FastAccess& fast) {
+        return Execute(start, std::span<const Word>{parameters}, parameters, data_ram,
+                       std::move(read), std::move(emit), last_pc, fast);
+    }
+
+    Result ExecuteRaw(Word start, std::span<const Word> initial_params, std::vector<Word>& fifo,
+                      std::span<Word> data_ram, void* user,
+                      bool (*emit_fn)(State*, Word, Word), Word (*read_fn)(State*, Word),
+                      const FastAccess& fast) {
+        State state;
+        std::memset(state.regs.data(), 0, sizeof(state.regs));
+        state.carry = state.method = state.increment = 0;
+        state.loop_count = state.loop_start = state.loop_end = 0;
+        state.consumed = 0;
+        state.fail_pc = 0;
+        state.last_pc = ~0U;
+        state.end_next = state.stopped = state.cancel_end = 0;
+        state.start = start;
+        state.steps = 1000000;
+        state.params = initial_params.data();
+        state.params_size = static_cast<Word>(initial_params.size());
+        state.dram = data_ram.data();
+        state.fifo = &fifo;
+        state.fast_regs = fast.regs;
+        state.fast_shadow = fast.shadow;
+        state.fast_skip_mask = fast.skip_mask;
+        state.fast_read_mask = fast.read_mask;
+        state.fast_regs_limit = fast.regs_limit;
+        state.control_method = fast.control_method;
+        state.user = user;
+        state.emit = emit_fn;
+        state.read = read_fn;
+        const Word error = programs[0].program->entry(&state);
+        if (error == None) {
+            return {true, state.fail_pc, state.consumed, {}};
+        }
+        return {false, state.fail_pc, state.consumed, ErrorText(error)};
+    }
+
+    template <typename Read, typename Emit>
+    Result Execute(Word start, std::span<const Word> initial_params, std::vector<Word>& fifo,
+                   std::span<Word> data_ram, Read read, Emit emit, Word* last_pc,
+                   const FastAccess& fast) {
         State state;
         // Direct zero loop avoids MSVC STL's non-inlined _Is_all_bits_zero/memset under /Ob1.
         for (Word& r : state.regs) {
@@ -142,10 +184,10 @@ public:
         state.end_next = state.stopped = state.cancel_end = 0;
         state.start = start;
         state.steps = 1000000;
-        state.params = parameters.data();
-        state.params_size = static_cast<Word>(parameters.size());
+        state.params = initial_params.data();
+        state.params_size = static_cast<Word>(initial_params.size());
         state.dram = data_ram.data();
-        state.fifo = &parameters;
+        state.fifo = &fifo;
         state.fast_regs = fast.regs;
         state.fast_shadow = fast.shadow;
         state.fast_skip_mask = fast.skip_mask;
@@ -173,13 +215,13 @@ private:
         Emit& emit;
         static bool CallEmit(State* state, Word method, Word value) {
             auto result = static_cast<Thunks*>(state->user)->emit(method, value);
-            if (method == state->control_method) {
+            if (method == state->control_method) [[unlikely]] {
                 // Shadow RAM control changed mid-macro: fall back to C++ for remaining emits.
                 state->fast_skip_mask = nullptr;
                 state->fast_shadow = nullptr;
             }
             if constexpr (std::is_same_v<decltype(result), EmitResult>) {
-                if (result != EmitResult::FifoChanged) {
+                if (result != EmitResult::FifoChanged) [[likely]] {
                     return result == EmitResult::Accepted;
                 }
             }

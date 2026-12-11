@@ -37,3 +37,21 @@ TEST_CASE("Renaming a missing guest file returns path not found across directori
     }
     CHECK(target->GetFiles().empty());
 }
+
+TEST_CASE("Deleting a guest directory that still has entries returns directory not empty",
+          "[core][filesystem_rename]") {
+    auto root = std::make_shared<FileSys::VectorVfsDirectory>();
+    auto full = std::make_shared<FileSys::VectorVfsDirectory>(
+        std::vector<FileSys::VirtualFile>{}, std::vector<FileSys::VirtualDir>{}, "full");
+    full->AddFile(std::make_shared<FileSys::VectorVfsFile>(std::vector<u8>{1}, "entry"));
+    auto empty = std::make_shared<FileSys::VectorVfsDirectory>(
+        std::vector<FileSys::VirtualFile>{}, std::vector<FileSys::VirtualDir>{}, "empty");
+    root->AddDirectory(full);
+    root->AddDirectory(empty);
+    Service::FileSystem::VfsDirectoryServiceWrapper filesystem{root};
+
+    CHECK(filesystem.DeleteDirectory("/full") == FileSys::ResultDirectoryNotEmpty);
+    CHECK(root->GetSubdirectory("full") == full);
+    CHECK(filesystem.DeleteDirectory("/empty") == ResultSuccess);
+    CHECK(root->GetSubdirectory("empty") == nullptr);
+}

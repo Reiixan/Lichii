@@ -574,6 +574,16 @@ bool IsMemoryLoad(IR::Opcode opcode) {
     }
 }
 
+bool IsCbufLoad(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::GetCbufU8: case IR::Opcode::GetCbufS8: case IR::Opcode::GetCbufU16:
+    case IR::Opcode::GetCbufS16: case IR::Opcode::GetCbufU32: case IR::Opcode::GetCbufU32x2:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool IsFloatValue(const IR::Inst& inst) {
     constexpr IR::Type floats{IR::Type::F16 | IR::Type::F32 | IR::Type::F64 | IR::Type::F16x2 |
                               IR::Type::F16x3 | IR::Type::F16x4 | IR::Type::F32x2 |
@@ -598,7 +608,7 @@ bool ReachesOutsideLoads(const IR::Value& value, const IR::Inst* target, const I
         if (inst == target) {
             return true;
         }
-        if (IsMemoryLoad(inst->GetOpcode())) {
+        if (IsMemoryLoad(inst->GetOpcode()) || IsCbufLoad(inst->GetOpcode())) {
             continue;
         }
         for (size_t arg = inst->NumArgs(); arg--;) {
@@ -647,7 +657,7 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
             (ReadsCbufAtDynamicOffset(inst->Arg(0)) || ReadsCbufAtDynamicOffset(inst->Arg(1)))) {
             return std::nullopt;
         }
-        if (IsMemoryLoad(inst->GetOpcode())) {
+        if (IsMemoryLoad(inst->GetOpcode()) || IsCbufLoad(inst->GetOpcode())) {
             continue;
         }
         // Nor into a texture instruction or floating-point math: no handle is made from them,
@@ -785,6 +795,29 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         emit(op);
         return true;
     };
+    // A per-invocation U32 value scaled into a table offset: treat it as the descriptor array's
+    // element index (HandleOp::Index), one index value per program.
+    const auto capture_index = [&](const IR::Value& candidate) {
+        if (!g_handle_index_allowed || g_handle_load_depth == 0 || g_handle_scaled == 0 ||
+            candidate.IsImmediate() || candidate.Type() != IR::Type::U32) {
+            return false;
+        }
+        const IR::Inst* const candidate_inst{candidate.InstRecursive()};
+        if (!g_handle_index.IsEmpty() && g_handle_index.InstRecursive() != candidate_inst) {
+            return false;
+        }
+        g_handle_index = IR::Value{const_cast<IR::Inst*>(candidate_inst)};
+        emit(Op::Index);
+        return true;
+    };
+    const auto build_scaled_operand = [&](const IR::Value& operand) {
+        if (!g_handle_index.IsEmpty() && !operand.IsImmediate() &&
+            g_handle_index.InstRecursive() == operand.InstRecursive()) {
+            emit(Op::Index);
+            return true;
+        }
+        return BuildHandleProgram(operand, code, budget, block) || capture_index(operand);
+    };
     // A word of a constant buffer read or of a storage buffer load, at byte offset +extra.
     const auto load_word = [&](const IR::Inst* source, u32 extra) {
         const auto add_extra = [&] {
@@ -795,7 +828,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
             }
         };
         // The read's address. One for a word that gives another read's address must be
-        // computable on its own: the word is the index word otherwise (see index_word).
+        // computable on its own: the word is the index word otherwise (see capture_index).
         const auto address = [&](const IR::Value& offset) {
             const bool allowed{g_handle_index_allowed};
             const int scaled{g_handle_scaled};
@@ -808,16 +841,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
             g_handle_index_allowed = allowed;
             return built;
         };
-        // This word as the element index of a descriptor array (g_handle_index_allowed).
-        const auto index_word = [&] {
-            if (!g_handle_index_allowed || g_handle_load_depth == 0 || g_handle_scaled == 0 ||
-                (!g_handle_index.IsEmpty() && g_handle_index.InstRecursive() != inst)) {
-                return false;
-            }
-            g_handle_index = IR::Value{const_cast<IR::Inst*>(inst)};
-            emit(Op::Index);
-            return true;
-        };
+        const auto index_word = [&] { return capture_index(value); };
         switch (source->GetOpcode()) {
         case IR::Opcode::GetCbufU32:
         case IR::Opcode::GetCbufU32x2: {
@@ -916,11 +940,14 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
     case IR::Opcode::ISub32: return binary(Op::Sub);
     case IR::Opcode::IMul32:
     case IR::Opcode::ShiftLeftLogical32: {
-        // By a constant: an index scaled to a byte offset (see index_word).
+        // By a constant: an index scaled to a byte offset (see capture_index).
         const bool is_shift{inst->GetOpcode() == IR::Opcode::ShiftLeftLogical32};
         const bool scaled{inst->Arg(1).IsImmediate() || (!is_shift && inst->Arg(0).IsImmediate())};
+        const auto build_operand = [&](size_t arg) {
+            return scaled ? build_scaled_operand(inst->Arg(arg)) : build(arg);
+        };
         g_handle_scaled += scaled ? 1 : 0;
-        const bool built{build(0) && build(1)};
+        const bool built{build_operand(0) && build_operand(1)};
         g_handle_scaled -= scaled ? 1 : 0;
         if (!built) return false;
         emit(is_shift ? Op::Shl : Op::Mul);
@@ -999,7 +1026,12 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
             emit(Op::Sub);
             return true;
         };
-        if (!build(0) || !build(1)) return false;
+        // A 32-bit multiply by a stride may be split into low/high 16-bit extracts of the
+        // same per-invocation index.
+        const bool built_base{inst->Arg(1).IsImmediate() && inst->Arg(2).IsImmediate()
+                                  ? build_scaled_operand(inst->Arg(0))
+                                  : build(0)};
+        if (!built_base || !build(1)) return false;
         emit(Op::Shr);
         if (!mask()) return false;
         emit(Op::And);
@@ -1434,6 +1466,12 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             return std::nullopt;
         }
     } else if (offset_inst->GetOpcode() != IR::Opcode::ShiftLeftLogical32) {
+        return std::nullopt;
+    }
+    // A base offset past the 64 KiB hardware constant buffer (such as a negative signed
+    // displacement combined with a larger dynamic offset) cannot be bound as a static base:
+    // leave it to BuildHandleProgram to evaluate the full offset expression.
+    if (base_offset >= 0x10000U) {
         return std::nullopt;
     }
     auto const size_shift = DynamicDescriptorSizeShift(dynamic_offset);

@@ -126,6 +126,38 @@ std::vector<Asset> Release::GetPlatformAssets(std::string_view platform,
     return {};
 }
 
+static bool IsCommitSha(std::string_view text) {
+    return text.size() == 40 && std::ranges::all_of(text, [](char ch) {
+               return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+           });
+}
+
+static std::string FirstCommitSha(std::string_view text) {
+    const auto is_hex = [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    };
+    std::size_t start = 0;
+    while (start < text.size()) {
+        if (!is_hex(text[start])) {
+            ++start;
+            continue;
+        }
+        auto end = start;
+        while (end < text.size() && is_hex(text[end])) {
+            ++end;
+        }
+        const bool word_start =
+            start == 0 || !std::isalnum(static_cast<unsigned char>(text[start - 1]));
+        const bool word_end =
+            end == text.size() || !std::isalnum(static_cast<unsigned char>(text[end]));
+        if (word_start && word_end && IsCommitSha(text.substr(start, end - start))) {
+            return std::string{text.substr(start, end - start)};
+        }
+        start = end;
+    }
+    return {};
+}
+
 static inline u64 ParseIsoTimestamp(const std::string& iso) {
     if (iso.empty())
         return 0;
@@ -171,6 +203,12 @@ std::optional<Release> Release::FromJson(const nlohmann::json& json, const std::
     boost::replace_all(body, "\\r", "");
     boost::replace_all(body, "\\n", "\n");
     rel.body = body;
+
+    rel.commit = FirstCommitSha(rel.body);
+    if (const auto target = json.value("target_commitish", std::string{});
+        rel.commit.empty() && IsCommitSha(target)) {
+        rel.commit = target;
+    }
 
     rel.host = host;
 
@@ -315,6 +353,21 @@ ReleaseList GetReleases() {
                                               Common::g_build_auto_update_stable_repo),
             .ok = true,
             .status = response.status};
+}
+
+ReleaseResult GetRelease(std::string_view tag) {
+    const auto url = fmt::format("https://{}", Common::g_build_auto_update_stable_api);
+    const auto response = Fetch(url, fmt::format("/repos/{}/releases/tags/{}",
+                                                 Common::g_build_auto_update_stable_repo, tag));
+    if (!response.body) {
+        return {.status = response.status};
+    }
+    auto release = Release::FromJson(std::string_view{*response.body}, url,
+                                     Common::g_build_auto_update_stable_repo);
+    if (!release) {
+        return {.status = response.status};
+    }
+    return {.release = std::move(release), .ok = true, .status = response.status};
 }
 
 std::optional<std::string> GetReleasesBody() {

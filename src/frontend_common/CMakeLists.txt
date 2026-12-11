@@ -10,6 +10,8 @@ add_library(frontend_common STATIC
     profile_import.h
     recommended_settings.cpp
     recommended_settings.h
+    settings_transfer.cpp
+    settings_transfer.h
     content_manager.h
     firmware_manager.h
     firmware_manager.cpp

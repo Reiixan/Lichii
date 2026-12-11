@@ -117,7 +117,7 @@ class Nx2ListSlots {
     template <typename Read, typename Record>
     bool Patch(DAddr device_addr, u32 size, VkBuffer dst, u64 offset, Read&& read,
                Tegra::Nx2ListIndirect::OwedReader reader, Record&& record) {
-        if (dst == VK_NULL_HANDLE || size == 0 || owed.Empty()) {
+        if (dst == VK_NULL_HANDLE || size == 0 || !owed.OverlapsOnBack(device_addr, size)) {
             return false;
         }
         copies.clear();

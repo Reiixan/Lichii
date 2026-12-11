@@ -63,5 +63,6 @@ private:
     QDateTimeEdit* date_rtc{nullptr};
     s64 rtc_offset{0};
     bool rtc_using_global{true};
+    bool updating_rtc_time{false};
     u64 previous_time;
 };

@@ -5837,11 +5837,14 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
                     return view;
                 }
             }
-            if (!typeless_storage_view) {
+            if (!storage_views)
+                storage_views.emplace();
+            auto& view{storage_views->typeless[size_t(texture_type)]};
+            if (!view) {
                 auto info = MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format);
-                typeless_storage_view = MakeView(info.format, VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
+                view = MakeView(info.format, VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
             }
-            return *typeless_storage_view;
+            return *view;
         }
         if (!storage_views)
             storage_views.emplace();

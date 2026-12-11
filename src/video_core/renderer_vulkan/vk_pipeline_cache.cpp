@@ -26,6 +26,9 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #include "common/cityhash.h"
 #include "common/fs/file_lock.h"
 #include "common/settings.h"
@@ -111,17 +114,20 @@ using VideoCommon::GuessMissing;
 using VideoCommon::GraphicsEnvironment;
 
 constexpr u32 CACHE_VERSION = VideoCommon::VulkanPipelineCacheVersion;
-const size_t VULKAN_CACHE_FLUSH_PIPELINES = []() -> size_t {
-    if (const char* env = std::getenv("EDEN_NX2_VULKAN_CACHE_FLUSH")) {
-        const std::string_view text{env};
-        size_t value = 0;
-        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-        if (ec == std::errc{} && end == text.data() + text.size() && value > 0) {
-            return value;
+size_t VulkanCacheFlushPipelines() {
+    static const size_t pipelines = []() -> size_t {
+        if (const char* env = std::getenv("EDEN_NX2_VULKAN_CACHE_FLUSH")) {
+            const std::string_view text{env};
+            size_t value = 0;
+            const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (ec == std::errc{} && end == text.data() + text.size() && value > 0) {
+                return value;
+            }
         }
-    }
-    return 128;
-}();
+        return 128;
+    }();
+    return pipelines;
+}
 constexpr size_t VULKAN_CACHE_FLUSH_MIN_SECONDS = 30;
 constexpr auto& VULKAN_CACHE_MAGIC_NUMBER = VideoCommon::VulkanDriverPipelineCacheMagic;
 
@@ -581,12 +587,74 @@ size_t GraphicsPipelineCacheKey::Hash() const noexcept {
 }
 
 bool GraphicsPipelineCacheKey::operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    static_assert(sizeof(unique_hashes) == 48);
+    const char* const ua = reinterpret_cast<const char*>(unique_hashes.data());
+    const char* const ub = reinterpret_cast<const char*>(rhs.unique_hashes.data());
+    const __m128i u0 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub)));
+    const __m128i u1 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua + 16)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub + 16)));
+    const __m128i u2 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua + 32)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub + 32)));
+    if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(u0, u1), u2)) != 0xFFFF) {
+        return false;
+    }
+#else
     if (unique_hashes != rhs.unique_hashes) {
         return false;
     }
-    return std::memcmp(reinterpret_cast<const char*>(this) + sizeof(unique_hashes),
-                       reinterpret_cast<const char*>(&rhs) + sizeof(unique_hashes),
-                       state.Size()) == 0;
+#endif
+    const char* const a = reinterpret_cast<const char*>(this) + sizeof(unique_hashes);
+    const char* const b = reinterpret_cast<const char*>(&rhs) + sizeof(unique_hashes);
+    const size_t size = state.Size();
+    size_t offset = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    while (offset + 32 <= size) {
+        const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+        const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+        const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset + 16));
+        const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset + 16));
+        const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+        if (_mm_movemask_epi8(eq) != 0xFFFF) {
+            return false;
+        }
+        offset += 32;
+    }
+    if (offset + 16 <= size) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) != 0xFFFF) {
+            return false;
+        }
+        offset += 16;
+    }
+#endif
+    while (offset + sizeof(u64) <= size) {
+        u64 va, vb;
+        std::memcpy(&va, a + offset, sizeof(u64));
+        std::memcpy(&vb, b + offset, sizeof(u64));
+        if (va != vb) {
+            return false;
+        }
+        offset += sizeof(u64);
+    }
+    if (offset + sizeof(u32) <= size) {
+        u32 va, vb;
+        std::memcpy(&va, a + offset, sizeof(u32));
+        std::memcpy(&vb, b + offset, sizeof(u32));
+        if (va != vb) {
+            return false;
+        }
+        offset += sizeof(u32);
+    }
+    while (offset < size) {
+        if (a[offset] != b[offset]) {
+            return false;
+        }
+        ++offset;
+    }
+    return true;
 }
 
 PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
@@ -1291,6 +1359,16 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
         ++graphics_lookups;
         last_lookup_kept = false;
     }
+    if (key_unchanged && current_pipeline != nullptr && !vertex_input_lent && StagesClean() &&
+        !(maxwell3d->GetNativeMacroEngine().native_turing && maxwell3d->regs.IsMeshEnabled()))
+        [[likely]] {
+        last_lookup_kept = true;
+        current_pipeline->MarkUsed(frame_count);
+        if (current_pipeline->IsBuilt()) [[likely]] {
+            return current_pipeline;
+        }
+        return BuiltPipeline(current_pipeline);
+    }
     std::array<u64, 6> hashes;
     if (key_unchanged) {
         hashes = graphics_key.unique_hashes;
@@ -1507,7 +1585,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
         if (entry->write_schema_generation != schema_gen || entry->write_schema_addr != code_addr ||
             entry->write_schema_as != as_id) {
             VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
-                                                   entry->null_pointer_slots.empty());
+                                                   entry->null_pointer_slots);
             entry->write_schema_generation = schema_gen;
             entry->write_schema_addr = code_addr;
             entry->write_schema_as = as_id;
@@ -1551,7 +1629,7 @@ ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
         if (entry.write_schema_generation != schema_gen || entry.write_schema_addr != code_addr ||
             entry.write_schema_as != as_id) {
             VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
-                                                   entry.null_pointer_slots.empty());
+                                                   entry.null_pointer_slots);
             entry.write_schema_generation = schema_gen;
             entry.write_schema_addr = code_addr;
             entry.write_schema_as = as_id;
@@ -2654,7 +2732,7 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
         !device.CanReadPipelineCacheDuringBuilds()) {
         return;
     }
-    if (++pipelines_since_flush < VULKAN_CACHE_FLUSH_PIPELINES) {
+    if (++pipelines_since_flush < VulkanCacheFlushPipelines()) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();

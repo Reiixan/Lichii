@@ -6,8 +6,10 @@ layout (push_constant) uniform PushConstants {
     vec4 clear_color;
 };
 
-layout(location = 0) out vec4 color;
+layout(location = 0) out vec4 color[8];
 
 void main() {
-    color = clear_color;
+    for (int i = 0; i < 8; ++i) {
+        color[i] = clear_color;
+    }
 }

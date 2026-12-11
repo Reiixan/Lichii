@@ -13,6 +13,8 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/kernel_helpers.h"
+#include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
 #include "hid_core/resources/applet_resource.h"
 #include "hid_core/resources/npad/npad.h"
@@ -75,4 +77,73 @@ TEST_CASE("Newly added Joy-Cons replace the previous Npad assignment mode", "[hi
     add_controller(NpadStyleIndex::JoyconLeft, NpadStyleSet::JoyLeft, NpadJoyAssignmentMode::Single);
     add_controller(NpadStyleIndex::JoyconDual, NpadStyleSet::JoyDual, NpadJoyAssignmentMode::Dual);
     add_controller(NpadStyleIndex::JoyconRight, NpadStyleSet::JoyRight, NpadJoyAssignmentMode::Single);
+}
+
+TEST_CASE("An applet's supported styles don't outlive it for the application", "[hid][npad]") {
+    using namespace Service::HID;
+    using Core::HID::NpadIdType;
+    using Core::HID::NpadStyleIndex;
+    using Core::HID::NpadStyleSet;
+
+    ScopedSystemTestContext environment;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+
+    constexpr u64 application = 1;
+    constexpr u64 applet = 2;
+    constexpr auto player = NpadIdType::Player1;
+    Service::KernelHelpers::ServiceContext service_context{system, "npad-test"};
+    auto applet_resource = std::make_shared<AppletResource>(system);
+    std::recursive_mutex shared_mutex;
+    NPad npad{system.HIDCore(), service_context};
+    npad.SetNpadExternals(applet_resource, &shared_mutex, std::make_shared<HandheldConfig>(),
+                          nullptr, nullptr, nullptr);
+    REQUIRE(npad.Activate().IsSuccess());
+    for (const u64 aruid : {application, applet}) {
+        REQUIRE(applet_resource->RegisterAppletResourceUserId(aruid, true).IsSuccess());
+        REQUIRE(applet_resource->CreateAppletResource(aruid).IsSuccess());
+        REQUIRE(npad.RegisterAppletResourceUserId(aruid).IsSuccess());
+        REQUIRE(npad.ActivateNpadResource(aruid).IsSuccess());
+        REQUIRE(npad.Activate(aruid).IsSuccess());
+        applet_resource->EnablePadInput(aruid, true);
+    }
+
+    SharedMemoryFormat* shared_memory{};
+    REQUIRE(applet_resource->GetSharedMemoryFormat(&shared_memory, application).IsSuccess());
+    REQUIRE(shared_memory != nullptr);
+    auto& state = shared_memory->npad.npad_entry[NpadIdTypeToIndex(player)].internal_state;
+
+    auto* controller = system.HIDCore().GetEmulatedController(player);
+    controller->EnableConfiguration();
+    controller->SetNpadStyleIndex(NpadStyleIndex::Fullkey);
+    controller->Connect(true);
+    controller->DisableConfiguration();
+    REQUIRE(controller->IsConnected());
+
+    REQUIRE(npad.SetSupportedNpadStyleSet(kernel, application, NpadStyleSet::JoyDual).IsSuccess());
+    REQUIRE(controller->GetNpadStyleIndex() == NpadStyleIndex::JoyconDual);
+    REQUIRE(state.style_tag.raw == NpadStyleSet::JoyDual);
+
+    REQUIRE(npad.SetSupportedNpadStyleSet(kernel, applet,
+                                          NpadStyleSet::Fullkey | NpadStyleSet::Handheld |
+                                              NpadStyleSet::JoyDual)
+                .IsSuccess());
+    applet_resource->UnregisterAppletResourceUserId(applet);
+    npad.UnregisterAppletResourceUserId(applet);
+    npad.ReleaseSupportedNpadStyleSet(applet);
+
+    CHECK(controller->IsConnected());
+    CHECK(controller->GetNpadStyleIndex() == NpadStyleIndex::JoyconDual);
+    CHECK(state.style_tag.raw == NpadStyleSet::JoyDual);
 }

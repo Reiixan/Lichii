@@ -116,7 +116,7 @@ private:
     Texture unit_exposure;
     Texture output;
 
-    VkExtent2D render_extent{};
+    VkExtent2D max_render_extent{};
     VkExtent2D upscale_extent{};
     std::array<s32, 2> previous_render_size{};
     std::array<s32, 2> previous_upscale_size{};

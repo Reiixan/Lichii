@@ -42,8 +42,9 @@ std::unique_ptr<Loader::AppLoader> OpenGameListApplication(Core::System& system,
         opened_id != application_id) {
         return nullptr;
     }
-    if (loader->GetFileType() == Loader::FileType::NCA &&
-        Loader::AppLoader_NCA::IdentifyType(file) != Loader::FileType::NCA) {
+    const auto file_type = loader->GetFileType();
+    if ((file_type == Loader::FileType::NCA || file_type == Loader::FileType::NAX) &&
+        !Loader::IsBootableGameContainer(file, file_type)) {
         return nullptr;
     }
     return loader;

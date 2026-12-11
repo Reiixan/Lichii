@@ -799,13 +799,30 @@ void GetStarted::paintEvent(QPaintEvent*) {
     painter.drawLine(SidebarWidth - 1, 0, SidebarWidth - 1, height());
 }
 
+void GetStarted::SyncFrameEdges() {
+    if (edges == nullptr) {
+        return;
+    }
+    edges->setGeometry(rect());
+    edges->setVisible(!isMaximized() && !isFullScreen());
+    edges->raise();
+}
+
+void GetStarted::showEvent(QShowEvent* event) {
+    QDialog::showEvent(event);
+    SyncFrameEdges();
+}
+
 void GetStarted::resizeEvent(QResizeEvent* event) {
     QDialog::resizeEvent(event);
     title_bar->setGeometry(0, 0, width(), 52);
-    if (edges != nullptr) {
-        edges->setGeometry(rect());
-        edges->setVisible(!isMaximized() && !isFullScreen());
-        edges->raise();
+    SyncFrameEdges();
+}
+
+void GetStarted::changeEvent(QEvent* event) {
+    QDialog::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange) {
+        SyncFrameEdges();
     }
 }
 

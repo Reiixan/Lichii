@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 
 #include "common/common_types.h"
 #include "core/file_sys/vfs/vfs_types.h"
@@ -50,6 +51,7 @@ public:
 
 private:
     VirtualFile file;
+    std::unordered_map<u64, VirtualFile> program_romfs;
     VirtualFile packed_update_raw;
 
     VirtualFile base;

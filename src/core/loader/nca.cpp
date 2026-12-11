@@ -10,6 +10,7 @@
 #include "common/hex_util.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/nca_metadata.h"
@@ -78,6 +79,11 @@ AppLoader_NCA::LoadResult AppLoader_NCA::Load(Kernel::KProcess& process, Core::S
     }
 
     if (nca->GetType() != FileSys::NCAContentType::Program) {
+        return {ResultStatus::ErrorNCANotProgram, {}};
+    }
+
+    if (update_only_program_id == 0 && FileSys::IsApplicationTitleID(nca->GetTitleId()) &&
+        !FileSys::IsBaseApplicationTitleID(nca->GetTitleId())) {
         return {ResultStatus::ErrorNCANotProgram, {}};
     }
 

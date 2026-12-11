@@ -74,7 +74,7 @@ private:
 #ifdef HAS_FLYHIGH
     std::optional<FlyHighFrameGen> flyhigh;
     bool flyhigh_failed{};
-    bool built_protect_hud{};
+    FlyHighSettings built_flyhigh{};
 #endif
     FrameGenPacer pacer;
     FrameGenPlan plan{};

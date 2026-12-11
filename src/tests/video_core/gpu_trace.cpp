@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -17,6 +18,7 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/engines/maxwell_dma.h"
+#include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu_trace/sample.h"
 #include "video_core/gpu_trace/state.h"
 #include "video_core/gpu_trace/trace_file.h"
@@ -344,4 +346,29 @@ TEST_CASE("A format 1 trace's pusher and QMD state records restore",
     CHECK(std::memcmp(captured.data() + sizeof(address), state.data(), state.size() - 1) == 0);
     CHECK_FALSE(StateAccess::Restore(old_qmds, FormatVersion, nullptr, channel.get(), syncpoints));
     shared.CopyStates(kept);
+}
+
+TEST_CASE("The GPU trace file trigger follows a switch set after static initialization",
+          "[video_core][gpu_trace]") {
+    if (std::getenv("EDEN_NX2_GPU_TRACE") != nullptr) {
+        SKIP("EDEN_NX2_GPU_TRACE is set in this environment");
+    }
+    const auto set_switch = [](const char* value) {
+#ifdef _WIN32
+        REQUIRE(_putenv_s("EDEN_NX2_GPU_TRACE", value) == 0);
+#else
+        if (value[0] == '\0') {
+            REQUIRE(unsetenv("EDEN_NX2_GPU_TRACE") == 0);
+        } else {
+            REQUIRE(setenv("EDEN_NX2_GPU_TRACE", value, 1) == 0);
+        }
+#endif
+    };
+    // nx2_switches.txt reaches the environment in main(), after static initialization.
+    set_switch("trace-dir");
+    VideoCommon::GpuTrace::ReadSwitch();
+    CHECK(VideoCommon::GpuTrace::g_file_trigger);
+    set_switch("");
+    VideoCommon::GpuTrace::ReadSwitch();
+    CHECK_FALSE(VideoCommon::GpuTrace::g_file_trigger);
 }

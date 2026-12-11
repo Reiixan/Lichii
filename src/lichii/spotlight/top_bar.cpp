@@ -6,6 +6,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCursor>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
@@ -434,6 +435,7 @@ void WindowsWindowFrame::SetHoveredMaximize(WindowButton* button) {
 FrameEdges::FrameEdges(QWidget* parent) : QWidget(parent) {
     setAttribute(Qt::WA_NoSystemBackground);
     setMouseTracking(true);
+    setProperty("spotlightFrameEdges", true);
 }
 
 void FrameEdges::paintEvent(QPaintEvent*) {
@@ -459,8 +461,26 @@ void FrameEdges::resizeEvent(QResizeEvent*) {
     setMask(QRegion(rect()) - QRegion(rect().adjusted(Size, Size, -Size, -Size)));
 }
 
+void FrameEdges::leaveEvent(QEvent*) {
+    if (manual_resize_edges == Qt::Edges()) {
+        unsetCursor();
+    }
+}
+
 void FrameEdges::mouseMoveEvent(QMouseEvent* event) {
+    if (manual_resize_edges != Qt::Edges()) {
+        if (event->buttons() & Qt::LeftButton) {
+            ApplyManualResize(event->globalPosition().toPoint());
+            event->accept();
+            return;
+        }
+        manual_resize_edges = Qt::Edges();
+    }
     const auto edges = EdgesAt(event->pos());
+    if (edges == Qt::Edges()) {
+        unsetCursor();
+        return;
+    }
     const bool horizontal = edges & (Qt::LeftEdge | Qt::RightEdge);
     const bool vertical = edges & (Qt::TopEdge | Qt::BottomEdge);
     if (horizontal && vertical) {
@@ -473,27 +493,98 @@ void FrameEdges::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void FrameEdges::mousePressEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton && window()->windowHandle() &&
-        window()->windowHandle()->startSystemResize(EdgesAt(event->pos()))) {
-        event->accept();
-        return;
+    const auto edges = EdgesAt(event->pos());
+    if (event->button() == Qt::LeftButton && edges != Qt::Edges()) {
+        if (window()->windowHandle() && window()->windowHandle()->startSystemResize(edges)) {
+            event->accept();
+            return;
+        }
+        const QString platform = QGuiApplication::platformName();
+        const bool is_wayland =
+            platform == QStringLiteral("wayland") || platform == QStringLiteral("wayland-egl");
+        if (!is_wayland) {
+            manual_resize_edges = edges;
+            resize_origin = event->globalPosition().toPoint();
+            resize_start_geometry = window()->geometry();
+            event->accept();
+            return;
+        }
     }
     QWidget::mousePressEvent(event);
 }
 
+void FrameEdges::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && manual_resize_edges != Qt::Edges()) {
+        manual_resize_edges = Qt::Edges();
+        event->accept();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
+}
+
 Qt::Edges FrameEdges::EdgesAt(QPoint point) const {
     Qt::Edges result;
-    if (point.x() < Size) {
+    const bool on_left = point.x() < Size;
+    const bool on_right = point.x() >= width() - Size;
+    const bool on_top = point.y() < Size;
+    const bool on_bottom = point.y() >= height() - Size;
+    if (on_left) {
         result |= Qt::LeftEdge;
-    } else if (point.x() >= width() - Size) {
+    } else if (on_right) {
         result |= Qt::RightEdge;
     }
-    if (point.y() < Size) {
+    if (on_top) {
         result |= Qt::TopEdge;
-    } else if (point.y() >= height() - Size) {
+    } else if (on_bottom) {
         result |= Qt::BottomEdge;
     }
+    // Expand corner diagonal hit zones along the outer edge strip so rounded corners stay easy to
+    // grab.
+    if (on_left || on_right) {
+        if (point.y() < CornerSize) {
+            result |= Qt::TopEdge;
+        } else if (point.y() >= height() - CornerSize) {
+            result |= Qt::BottomEdge;
+        }
+    }
+    if (on_top || on_bottom) {
+        if (point.x() < CornerSize) {
+            result |= Qt::LeftEdge;
+        } else if (point.x() >= width() - CornerSize) {
+            result |= Qt::RightEdge;
+        }
+    }
     return result;
+}
+
+void FrameEdges::ApplyManualResize(QPoint global_pos) {
+    QWidget* top = window();
+    if (top == nullptr || top->isMaximized() || top->isFullScreen()) {
+        return;
+    }
+    const QPoint delta = global_pos - resize_origin;
+    const QSize min_size = top->minimumSize().expandedTo(QSize(1, 1));
+    const QSize max_size = top->maximumSize();
+    QRect geom = resize_start_geometry;
+    if (manual_resize_edges & Qt::LeftEdge) {
+        const int new_width =
+            std::clamp(resize_start_geometry.width() - delta.x(), min_size.width(), max_size.width());
+        geom.setLeft(resize_start_geometry.right() - new_width + 1);
+    } else if (manual_resize_edges & Qt::RightEdge) {
+        const int new_width =
+            std::clamp(resize_start_geometry.width() + delta.x(), min_size.width(), max_size.width());
+        geom.setWidth(new_width);
+    }
+    if (manual_resize_edges & Qt::TopEdge) {
+        const int new_height = std::clamp(resize_start_geometry.height() - delta.y(),
+                                          min_size.height(), max_size.height());
+        geom.setTop(resize_start_geometry.bottom() - new_height + 1);
+    } else if (manual_resize_edges & Qt::BottomEdge) {
+        const int new_height = std::clamp(resize_start_geometry.height() + delta.y(),
+                                          min_size.height(), max_size.height());
+        geom.setHeight(new_height);
+    }
+    top->setGeometry(geom);
 }
 
 WindowDragBar::WindowDragBar(QWidget* parent) : QWidget(parent) {}
@@ -522,6 +613,7 @@ void WindowDragBar::mousePressEvent(QMouseEvent* event) {
     if (ClientFrame() && event->button() == Qt::LeftButton) {
         drag_origin = event->position().toPoint();
         drag_pending = true;
+        manual_drag = false;
         event->accept();
         return;
     }
@@ -529,11 +621,29 @@ void WindowDragBar::mousePressEvent(QMouseEvent* event) {
 }
 
 void WindowDragBar::mouseMoveEvent(QMouseEvent* event) {
+    if (manual_drag) {
+        if (event->buttons() & Qt::LeftButton) {
+            window()->move(event->globalPosition().toPoint() - manual_drag_offset);
+            event->accept();
+            return;
+        }
+        manual_drag = false;
+    }
     if (drag_pending && (event->buttons() & Qt::LeftButton) &&
         (event->position().toPoint() - drag_origin).manhattanLength() >=
             QApplication::startDragDistance()) {
         drag_pending = false;
         if (window()->windowHandle() && window()->windowHandle()->startSystemMove()) {
+            event->accept();
+            return;
+        }
+        const QString platform = QGuiApplication::platformName();
+        const bool is_wayland =
+            platform == QStringLiteral("wayland") || platform == QStringLiteral("wayland-egl");
+        if (!is_wayland && !window()->isMaximized() && !window()->isFullScreen()) {
+            manual_drag = true;
+            manual_drag_offset =
+                event->globalPosition().toPoint() - window()->frameGeometry().topLeft();
             event->accept();
             return;
         }
@@ -544,6 +654,7 @@ void WindowDragBar::mouseMoveEvent(QMouseEvent* event) {
 void WindowDragBar::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton) {
         drag_pending = false;
+        manual_drag = false;
     }
     QWidget::mouseReleaseEvent(event);
 }
@@ -551,6 +662,7 @@ void WindowDragBar::mouseReleaseEvent(QMouseEvent* event) {
 void WindowDragBar::mouseDoubleClickEvent(QMouseEvent* event) {
     if (ClientFrame() && event->button() == Qt::LeftButton) {
         drag_pending = false;
+        manual_drag = false;
         ToggleMaximized(window());
         event->accept();
         return;
@@ -724,6 +836,13 @@ void RunningTitleBar::SetFloating(bool value) {
         frame->removeWidget(this);
         setGeometry(0, 0, parentWidget()->width(), height());
         raise();
+        for (auto* child : parentWidget()->children()) {
+            if (auto* widget = qobject_cast<QWidget*>(child);
+                widget != nullptr && widget->property("spotlightFrameEdges").toBool()) {
+                widget->raise();
+                break;
+            }
+        }
     } else {
         frame->insertWidget(0, this);
     }

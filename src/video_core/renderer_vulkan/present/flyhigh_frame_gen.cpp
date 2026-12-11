@@ -107,6 +107,7 @@ struct FlyHighFrameGen::Worker {
         FhEngine* engine{};
         FhModel* model{};
         FhStream* stream{};
+        bool gpu_priority{};
         std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
 
         ~Engine() {
@@ -118,6 +119,9 @@ struct FlyHighFrameGen::Worker {
             }
             if (engine) {
                 fh.fh_engine_destroy(engine);
+            }
+            if (gpu_priority) {
+                fh.fh_set_gpu_priority(0);
             }
         }
 
@@ -193,7 +197,7 @@ struct FlyHighFrameGen::Worker {
 };
 
 FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_allocator,
-                                 VkExtent2D extent_, VkFormat format, bool protect_hud)
+                                 VkExtent2D extent_, VkFormat format, FlyHighSettings settings)
     : extent{extent_} {
     using namespace std::chrono_literals;
 
@@ -215,9 +219,11 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
     const auto tune_dir = Common::FS::PathToUTF8String(VideoCore::FrameGen::FlyHighTuneDir());
     const auto model_dir = Common::FS::PathToUTF8String(VideoCore::FrameGen::FlyHighModelDir());
     const auto init =
-        [adapter, tune_dir, model_dir, extent = extent, protect_hud](Worker::Engine& state) {
+        [adapter, tune_dir, model_dir, extent = extent, settings](Worker::Engine& state) {
             const auto& fh = state.fh;
-            FhEngineOptions options = fh.fh_engine_options_default();
+            FhEngineOptions options{};
+            state.Check(fh.fh_engine_options_init(&options, sizeof(options)),
+                        "fh_engine_options_init");
             options.backend = 1;
             options.adapter = adapter.c_str();
             options.tune_cache = tune_dir.c_str();
@@ -225,13 +231,30 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
             if (!state.engine) {
                 Fail(fmt::format("no FlyHigh engine on {}: {}", adapter, fh.LastError()));
             }
+            if (settings.gpu_priority) {
+                const int raised = fh.fh_set_gpu_priority(1);
+                if (raised < 0) {
+                    LOG_WARNING(Render_Vulkan, "FlyHigh could not raise the GPU priority: {}",
+                                fh.LastError());
+                } else if (raised == 0) {
+                    LOG_INFO(Render_Vulkan, "FlyHigh GPU priority is only available on Windows");
+                } else {
+                    state.gpu_priority = true;
+                }
+            }
             state.model = fh.fh_model_load(model_dir.c_str());
             if (!state.model) {
                 Fail(fmt::format("the model did not load: {}", fh.LastError()));
             }
-            FhSessionOptions session = fh.fh_session_options_default(extent.width, extent.height);
-            session.keep_static = protect_hud ? 1 : 0;
-            FhStreamOptions stream = fh.fh_stream_options_default();
+            FhSessionOptions session{};
+            state.Check(fh.fh_session_options_init(&session, sizeof(session), extent.width,
+                                                   extent.height),
+                        "fh_session_options_init");
+            session.keep_static = settings.protect_hud ? 1 : 0;
+            session.precise_motion = settings.precise_motion ? 1 : 0;
+            FhStreamOptions stream{};
+            state.Check(fh.fh_stream_options_init(&stream, sizeof(stream)),
+                        "fh_stream_options_init");
             stream.outputs = static_cast<u32>(MAX_GENERATIONS);
             state.stream = fh.fh_stream_create(state.engine, state.model, &session, &stream);
             if (!state.stream) {
@@ -241,7 +264,10 @@ FlyHighFrameGen::FlyHighFrameGen(const Device& device, MemoryAllocator& memory_a
             state.Check(fh.fh_stream_warm_up(state.stream, state.engine), "fh_stream_warm_up");
             char info[512]{};
             fh.fh_engine_info(state.engine, info, sizeof(info));
-            return std::string(info);
+            u32 abi_major{};
+            u32 abi_minor{};
+            fh.fh_abi_version(&abi_major, &abi_minor);
+            return fmt::format("ABI {}.{}; {}", abi_major, abi_minor, info);
         };
 
     buffer_size = static_cast<VkDeviceSize>(extent.width) * extent.height * 4;

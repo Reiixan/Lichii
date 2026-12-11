@@ -3,6 +3,8 @@
 
 #include <utility>
 #include <QAbstractButton>
+#include <QApplication>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -235,11 +237,48 @@ void StartupPrompt::paintEvent(QPaintEvent*) {
 }
 
 void StartupPrompt::mousePressEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton && windowHandle() != nullptr &&
-        windowHandle()->startSystemMove()) {
+    if (event->button() == Qt::LeftButton && windowHandle() != nullptr) {
+        drag_origin = event->position().toPoint();
+        drag_pending = true;
+        manual_drag = false;
         return;
     }
     QDialog::mousePressEvent(event);
+}
+
+void StartupPrompt::mouseMoveEvent(QMouseEvent* event) {
+    if (manual_drag) {
+        if (event->buttons() & Qt::LeftButton) {
+            move(event->globalPosition().toPoint() - manual_drag_offset);
+            return;
+        }
+        manual_drag = false;
+    }
+    if (drag_pending && (event->buttons() & Qt::LeftButton) &&
+        (event->position().toPoint() - drag_origin).manhattanLength() >=
+            QApplication::startDragDistance()) {
+        drag_pending = false;
+        if (windowHandle()->startSystemMove()) {
+            return;
+        }
+        const QString platform = QGuiApplication::platformName();
+        const bool is_wayland =
+            platform == QStringLiteral("wayland") || platform == QStringLiteral("wayland-egl");
+        if (!is_wayland && !isMaximized() && !isFullScreen()) {
+            manual_drag = true;
+            manual_drag_offset = event->globalPosition().toPoint() - frameGeometry().topLeft();
+            return;
+        }
+    }
+    QDialog::mouseMoveEvent(event);
+}
+
+void StartupPrompt::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        drag_pending = false;
+        manual_drag = false;
+    }
+    QDialog::mouseReleaseEvent(event);
 }
 
 void StartupPrompt::keyPressEvent(QKeyEvent* event) {

@@ -168,9 +168,14 @@ Buffer::Buffer(Buffer&& other) noexcept
       arena{other.arena}, buffer{std::move(other.buffer)}, views{std::move(other.views)},
       tracker{std::move(other.tracker)}, prev_tracker{std::move(other.prev_tracker)},
       device_address{other.device_address}, last_usage_tick{other.last_usage_tick},
-      prev_usage_tick{other.prev_usage_tick}, usage_prev{other.usage_prev},
-      usage_next{other.usage_next}, is_null{other.is_null},
-      sparse_compatible{other.sparse_compatible}, has_usage_tracking{other.has_usage_tracking} {
+      prev_usage_tick{other.prev_usage_tick}, prev_not_free_gpu_tick{other.prev_not_free_gpu_tick},
+      last_tracked_offset{other.last_tracked_offset}, last_tracked_size{other.last_tracked_size},
+      usage_prev{other.usage_prev},
+      usage_next{other.usage_next}, last_upload_tick{other.last_upload_tick},
+      is_null{other.is_null}, sparse_compatible{other.sparse_compatible},
+      has_usage_tracking{other.has_usage_tracking}, curr_whole_used{other.curr_whole_used},
+      prev_whole_used{other.prev_whole_used}, tracker_dirty{other.tracker_dirty},
+      prev_tracker_dirty{other.prev_tracker_dirty} {
     if (has_usage_tracking && runtime != nullptr) {
         runtime->RelinkUsageTracked(other, *this);
     }
@@ -198,11 +203,19 @@ Buffer& Buffer::operator=(Buffer&& other) noexcept {
     device_address = other.device_address;
     last_usage_tick = other.last_usage_tick;
     prev_usage_tick = other.prev_usage_tick;
+    prev_not_free_gpu_tick = other.prev_not_free_gpu_tick;
+    last_tracked_offset = other.last_tracked_offset;
+    last_tracked_size = other.last_tracked_size;
     usage_prev = other.usage_prev;
     usage_next = other.usage_next;
+    last_upload_tick = other.last_upload_tick;
     is_null = other.is_null;
     sparse_compatible = other.sparse_compatible;
     has_usage_tracking = other.has_usage_tracking;
+    curr_whole_used = other.curr_whole_used;
+    prev_whole_used = other.prev_whole_used;
+    tracker_dirty = other.tracker_dirty;
+    prev_tracker_dirty = other.prev_tracker_dirty;
     if (has_usage_tracking && runtime != nullptr) {
         runtime->RelinkUsageTracked(other, *this);
     }
@@ -213,30 +226,136 @@ Buffer& Buffer::operator=(Buffer&& other) noexcept {
     return *this;
 }
 
-void Buffer::MarkUsage(u64 offset, u64 size) noexcept {
-    const u64 now = arena->Now();
+void Buffer::MarkUsageWhole(u64 now) noexcept {
     if (last_usage_tick != 0 && last_usage_tick != now) {
-        if (arena->IsFree(last_usage_tick)) {
-            tracker.Reset();
-            if (prev_usage_tick != 0) {
-                prev_tracker.Reset();
-                prev_usage_tick = 0;
+        const u64 mapped = arena->MappedFast(now);
+        if (last_usage_tick <= mapped || (prev_usage_tick != 0 && prev_usage_tick <= mapped)) {
+            if (arena->IsFreeFast(last_usage_tick, now)) {
+                if (tracker_dirty) {
+                    tracker.Reset();
+                    tracker_dirty = false;
+                }
+                curr_whole_used = false;
+                last_tracked_offset[0] = ~u64{0};
+                last_tracked_offset[1] = ~u64{0};
+                last_tracked_size[0] = 0;
+                last_tracked_size[1] = 0;
+                if (prev_usage_tick != 0) {
+                    if (prev_tracker_dirty) {
+                        prev_tracker.Reset();
+                        prev_tracker_dirty = false;
+                    }
+                    prev_whole_used = false;
+                    prev_usage_tick = 0;
+                    prev_not_free_gpu_tick = ~u64{0};
+                }
+            } else {
+                if (prev_usage_tick != 0) {
+                    if (arena->IsFreeFast(prev_usage_tick, now)) {
+                        if (prev_tracker_dirty) {
+                            prev_tracker.Reset();
+                            prev_tracker_dirty = false;
+                        }
+                        prev_whole_used = false;
+                        prev_usage_tick = 0;
+                        prev_not_free_gpu_tick = ~u64{0};
+                    } else {
+                        prev_not_free_gpu_tick = arena->GpuTickFast();
+                    }
+                }
+                if (prev_usage_tick == 0) {
+                    if (tracker_dirty) {
+                        prev_tracker.EnsureSize((std::max<size_t>)(SizeBytes(), 4096));
+                        std::swap(tracker, prev_tracker);
+                        prev_tracker_dirty = true;
+                        tracker_dirty = false;
+                    }
+                    prev_whole_used = curr_whole_used;
+                    curr_whole_used = false;
+                    last_tracked_offset[0] = ~u64{0};
+                    last_tracked_offset[1] = ~u64{0};
+                    last_tracked_size[0] = 0;
+                    last_tracked_size[1] = 0;
+                    prev_usage_tick = last_usage_tick;
+                    prev_not_free_gpu_tick = arena->GpuTickFast();
+                }
             }
-        } else {
-            if (prev_usage_tick != 0 && arena->IsFree(prev_usage_tick)) {
-                prev_tracker.Reset();
-                prev_usage_tick = 0;
-            }
-            if (prev_usage_tick == 0) {
-                prev_tracker.EnsureSize((std::max<size_t>)(SizeBytes(), 4096));
-                std::swap(tracker, prev_tracker);
-                prev_usage_tick = last_usage_tick;
+        }
+    }
+    curr_whole_used = true;
+    last_usage_tick = now;
+    if (!has_usage_tracking) [[unlikely]] {
+        has_usage_tracking = true;
+        if (runtime != nullptr) {
+            runtime->LinkUsageTracked(*this);
+        }
+    }
+}
+
+void Buffer::MarkUsageSlow(u64 offset, u64 size, u64 now) noexcept {
+    if (last_usage_tick != 0 && last_usage_tick != now) {
+        const u64 mapped = arena->MappedFast(now);
+        if (last_usage_tick <= mapped || (prev_usage_tick != 0 && prev_usage_tick <= mapped)) {
+            if (arena->IsFreeFast(last_usage_tick, now)) {
+                if (tracker_dirty) {
+                    tracker.Reset();
+                    tracker_dirty = false;
+                }
+                curr_whole_used = false;
+                last_tracked_offset[0] = ~u64{0};
+                last_tracked_offset[1] = ~u64{0};
+                last_tracked_size[0] = 0;
+                last_tracked_size[1] = 0;
+                if (prev_usage_tick != 0) {
+                    if (prev_tracker_dirty) {
+                        prev_tracker.Reset();
+                        prev_tracker_dirty = false;
+                    }
+                    prev_whole_used = false;
+                    prev_usage_tick = 0;
+                    prev_not_free_gpu_tick = ~u64{0};
+                }
+            } else {
+                if (prev_usage_tick != 0) {
+                    if (arena->IsFreeFast(prev_usage_tick, now)) {
+                        if (prev_tracker_dirty) {
+                            prev_tracker.Reset();
+                            prev_tracker_dirty = false;
+                        }
+                        prev_whole_used = false;
+                        prev_usage_tick = 0;
+                        prev_not_free_gpu_tick = ~u64{0};
+                    } else {
+                        prev_not_free_gpu_tick = arena->GpuTickFast();
+                    }
+                }
+                if (prev_usage_tick == 0) {
+                    if (tracker_dirty) {
+                        prev_tracker.EnsureSize((std::max<size_t>)(SizeBytes(), 4096));
+                        std::swap(tracker, prev_tracker);
+                        prev_tracker_dirty = true;
+                        tracker_dirty = false;
+                    }
+                    prev_whole_used = curr_whole_used;
+                    curr_whole_used = false;
+                    last_tracked_offset[0] = ~u64{0};
+                    last_tracked_offset[1] = ~u64{0};
+                    last_tracked_size[0] = 0;
+                    last_tracked_size[1] = 0;
+                    prev_usage_tick = last_usage_tick;
+                    prev_not_free_gpu_tick = arena->GpuTickFast();
+                }
             }
         }
     }
     tracker.Track(offset, size);
+    tracker_dirty = true;
+    last_tracked_offset[1] = last_tracked_offset[0];
+    last_tracked_size[1] = last_tracked_size[0];
+    last_tracked_offset[0] = offset;
+    last_tracked_size[0] = size;
     last_usage_tick = now;
-    if (!has_usage_tracking) {
+    if (!has_usage_tracking) [[unlikely]] {
         has_usage_tracking = true;
         if (runtime != nullptr) {
             runtime->LinkUsageTracked(*this);
@@ -245,10 +364,23 @@ void Buffer::MarkUsage(u64 offset, u64 size) noexcept {
 }
 
 void Buffer::ResetUsageTracking() noexcept {
-    tracker.Reset();
-    prev_tracker.Reset();
+    if (tracker_dirty) {
+        tracker.Reset();
+        tracker_dirty = false;
+    }
+    if (prev_tracker_dirty) {
+        prev_tracker.Reset();
+        prev_tracker_dirty = false;
+    }
+    curr_whole_used = false;
+    prev_whole_used = false;
     last_usage_tick = 0;
     prev_usage_tick = 0;
+    prev_not_free_gpu_tick = ~u64{0};
+    last_tracked_offset[0] = ~u64{0};
+    last_tracked_offset[1] = ~u64{0};
+    last_tracked_size[0] = 0;
+    last_tracked_size[1] = 0;
     if (has_usage_tracking) {
         if (runtime != nullptr) {
             runtime->UnlinkUsageTracked(*this);
@@ -497,7 +629,10 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
                                        GuestDescriptorQueue& guest_descriptor_queue_,
                                        ComputePassDescriptorQueue& compute_pass_descriptor_queue,
                                        DescriptorPool& descriptor_pool)
-    : device{device_}, memory_allocator{memory_allocator_}, scheduler{scheduler_},
+    : device{device_},
+      uniform_buffer_alignment{static_cast<u32>(device_.GetUniformBufferAlignment())},
+      storage_buffer_alignment{static_cast<u32>(device_.GetStorageBufferAlignment())},
+      memory_allocator{memory_allocator_}, scheduler{scheduler_},
       master_semaphore{scheduler_.GetMasterSemaphore()}, staging_pool{staging_pool_},
       guest_descriptor_queue{&guest_descriptor_queue_}, arena{device_, scheduler_},
       quad_index_pass(device, scheduler, descriptor_pool, staging_pool,
@@ -531,6 +666,9 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
     if (scheduler.BufferArenaEnabled()) {
         upload_pool = std::make_unique<StagingBufferPool>(device, memory_allocator, scheduler,
                                                           arena.Clock(), 2);
+        render_uniform_pool = std::make_unique<StagingBufferPool>(device, memory_allocator,
+                                                                  scheduler, nullptr, 4, true);
+        render_inline_ring = std::make_unique<u8[]>(RenderInlineRingBytes);
     }
     quad_array_index_buffer = std::make_shared<QuadArrayIndexBuffer>(
         device_, memory_allocator_, scheduler_, staging_pool_, arena);
@@ -583,11 +721,16 @@ void BufferCacheRuntime::RelinkUsageTracked(Buffer& old_buffer, Buffer& new_buff
     }
 }
 
+u32 BufferCacheRuntime::ComputeVertexRepackMask(const Tegra::Engines::Maxwell3D::Regs& regs,
+                                                bool dynamic_input) const {
+    const bool input_supported = VertexRepackInputSupported(dynamic_input, static_vertex_repack);
+    return vertex_repack_pass && input_supported ? VertexRepackMask(regs) : 0;
+}
+
 u32 BufferCacheRuntime::SetVertexRepackLayout(const Tegra::Engines::Maxwell3D::Regs& regs,
                                             bool dynamic_input) {
     const u32 old_mask = vertex_repack_mask;
-    const bool input_supported = VertexRepackInputSupported(dynamic_input, static_vertex_repack);
-    vertex_repack_mask = vertex_repack_pass && input_supported ? VertexRepackMask(regs) : 0;
+    vertex_repack_mask = ComputeVertexRepackMask(regs, dynamic_input);
     if (vertex_repack_mask != old_mask) {
         LOG_DEBUG(Render_Vulkan, "Vertex repack selection: mask={:#x}, dynamic_input={}",
                   vertex_repack_mask, dynamic_input);
@@ -678,14 +821,6 @@ u64 BufferCacheRuntime::GetBufferAllocationTail() const {
     return device.IsMoltenVK() ? MOLTENVK_BUFFER_TAIL : 0;
 }
 
-u32 BufferCacheRuntime::GetUniformBufferAlignment() const {
-    return static_cast<u32>(device.GetUniformBufferAlignment());
-}
-
-u32 BufferCacheRuntime::GetStorageBufferAlignment() const {
-    return static_cast<u32>(device.GetStorageBufferAlignment());
-}
-
 u64 BufferCacheRuntime::GetMaxStorageBufferRange() const {
     return device.GetMaxStorageBufferRange();
 }
@@ -716,6 +851,194 @@ void BufferCacheRuntime::TickFrame([[maybe_unused]] Common::SlotVector<Buffer>& 
             current->ResetUsageTracking();
         }
         current = next;
+    }
+}
+
+void BufferCacheRuntime::TickFrameRender() {
+    if (render_uniform_pool) {
+        render_uniform_pool->TickFrame();
+    }
+}
+
+void BufferCacheRuntime::ExtendRenderUniformsTick(u64 from_tick) noexcept {
+    if (render_uniform_pool) {
+        render_uniform_pool->ExtendTick(from_tick);
+    }
+}
+
+void BufferCacheRuntime::ResolveDeferredUniforms(
+    size_t channel_id, std::span<const VideoCommon::DeferredStreamUniform> uniforms,
+    std::span<DescriptorUpdateEntry> entries, bool use_descriptor_buffer,
+    Tegra::MaxwellDeviceMemoryManager& device_memory, std::span<const u8> inline_data) {
+    struct RenderUniformRuntime {
+        using StreamUniformRef = BufferCacheRuntime::StreamUniformRef;
+        StagingBufferPool& pool;
+        const MasterSemaphore& master_semaphore;
+        bool use_descriptor_buffer;
+        DescriptorUpdateEntry* target_entry{};
+        StreamUniformRef last_ref{};
+
+        [[nodiscard]] u64 CurrentTick() const noexcept {
+            return master_semaphore.CurrentTick();
+        }
+        [[nodiscard]] bool IsStreamUniformAlive(const StreamUniformRef& ref) const noexcept {
+            if (ref.stream_epoch0 != 0) [[likely]] {
+                return pool.IsStreamRangeReusable(ref.offset, ref.alloc_size, ref.stream_epoch0,
+                                                  ref.stream_epoch1);
+            }
+            return false;
+        }
+        [[nodiscard]] StreamUniformRef LastStreamUniformRef() const noexcept {
+            return last_ref;
+        }
+        void WriteEntry(const StreamUniformRef& ref, u32 size) noexcept {
+            if (!use_descriptor_buffer) {
+                *target_entry = VkDescriptorBufferInfo{
+                    .buffer = ref.buffer,
+                    .offset = ref.offset,
+                    .range = size,
+                };
+            } else {
+                *target_entry = DescriptorAddress{
+                    .address = ref.device_address == 0 ? 0 : ref.device_address + ref.offset,
+                    .range = ref.device_address == 0 ? VK_WHOLE_SIZE : size,
+                    .format = VK_FORMAT_UNDEFINED,
+                };
+            }
+        }
+        std::span<u8> BindMappedUniformBuffer(size_t, u32, u32 size) {
+            const StagingBufferRef ref = pool.Request(size, MemoryUsage::Upload);
+            last_ref = StreamUniformRef{
+                .buffer = ref.buffer,
+                .device_address = ref.device_address,
+                .offset = static_cast<u32>(ref.offset),
+                .alloc_size = size,
+                .stream_epoch0 = ref.stream_epoch0,
+                .stream_epoch1 = ref.stream_epoch1,
+            };
+            WriteEntry(last_ref, size);
+            return ref.mapped_span;
+        }
+        void RebindStreamUniform(const StreamUniformRef& ref, u32 size) {
+            if (ref.stream_epoch0 != 0) [[likely]] {
+                pool.TouchStreamRange(ref.offset, ref.alloc_size);
+            }
+            WriteEntry(ref, size);
+        }
+    };
+
+    StagingBufferPool& pool = *render_uniform_pool;
+    RenderUniformRuntime render_runtime{pool, master_semaphore, use_descriptor_buffer};
+    if (VideoCommon::UniformStreamReuseEnabled()) [[likely]] {
+        RenderUniformReuse* reuse = last_render_reuse;
+        if (channel_id != last_render_reuse_channel || reuse == nullptr) [[unlikely]] {
+            auto& ptr = render_uniform_reuse[channel_id];
+            if (!ptr) {
+                ptr = std::make_unique<RenderUniformReuse>();
+            }
+            reuse = ptr.get();
+            last_render_reuse_channel = channel_id;
+            last_render_reuse = reuse;
+        }
+        for (const auto& u : uniforms) {
+            render_runtime.target_entry = &entries[u.entry_index];
+            if ((u.device_addr >> 63) != 0) {
+                const u8* const src =
+                    inline_data.data() + static_cast<size_t>(u.device_addr & 0x7FFFFFFFULL);
+                if (u.size > RenderUniformReuse::MaxBytes || u.stage >= VideoCommon::NUM_STAGES) {
+                    const std::span<u8> span =
+                        render_runtime.BindMappedUniformBuffer(0, 0, u.size);
+                    std::memcpy(span.data(), src, u.size);
+                    continue;
+                }
+                auto& slot = reuse->slots[u.stage][u.slot];
+                if (slot.direct > 0) {
+                    --slot.direct;
+                    const std::span<u8> span =
+                        render_runtime.BindMappedUniformBuffer(u.stage, 0, u.size);
+                    std::memcpy(span.data(), src, u.size);
+                    if (slot.direct == 0) {
+                        std::memcpy(slot.bytes.data(), src, u.size);
+                        slot.ref = render_runtime.LastStreamUniformRef();
+                        slot.tick = render_runtime.CurrentTick();
+                        slot.device_addr = u.device_addr;
+                        slot.size = u.size;
+                    }
+                    continue;
+                }
+                if (slot.size == u.size &&
+                    VideoCommon::uniform_reuse_detail::StreamUniformSlotAlive(
+                        render_runtime, slot.ref, slot.tick) &&
+                    std::memcmp(slot.bytes.data(), src, u.size) == 0) {
+                    slot.misses = 0;
+                    slot.direct_cap = RenderUniformReuse::DirectBinds;
+                    render_runtime.RebindStreamUniform(slot.ref, u.size);
+                    continue;
+                }
+                const std::span<u8> span =
+                    render_runtime.BindMappedUniformBuffer(u.stage, 0, u.size);
+                std::memcpy(span.data(), src, u.size);
+                if (++slot.misses >= RenderUniformReuse::MissStreak) {
+                    slot.direct = slot.direct_cap;
+                    slot.direct_cap = (std::min<u16>)(
+                        static_cast<u16>(slot.direct_cap * 2), RenderUniformReuse::DirectBindsMax);
+                    slot.misses = 0;
+                    slot.size = 0;
+                } else {
+                    std::memcpy(slot.bytes.data(), src, u.size);
+                    slot.ref = render_runtime.LastStreamUniformRef();
+                    slot.tick = render_runtime.CurrentTick();
+                    slot.device_addr = u.device_addr;
+                    slot.size = u.size;
+                }
+                continue;
+            }
+            if (u.size <= RenderUniformReuse::MaxBytes) [[likely]] {
+                (void)VideoCommon::BindSmallUniformReusing(*reuse, render_runtime, device_memory,
+                                                           u.stage, u.slot, 0, u.device_addr,
+                                                           u.size, false, nullptr, 0);
+                continue;
+            }
+            const u8* src = VideoCommon::uniform_reuse_detail::DirectUniformPointer(
+                device_memory, u.device_addr, u.size);
+            if (src == nullptr) {
+                if (render_large_scratch.size() < u.size) {
+                    render_large_scratch.resize(u.size);
+                }
+                device_memory.ReadBlockUnsafe(u.device_addr, render_large_scratch.data(), u.size);
+                src = render_large_scratch.data();
+            }
+            const size_t lidx = static_cast<size_t>(((u.device_addr >> 10) ^ (u.device_addr >> 16)) &
+                                                    (RenderLargeUniformSlots - 1));
+            auto& lslot = render_large_uniforms[lidx];
+            if (lslot.device_addr == u.device_addr && lslot.size == u.size &&
+                VideoCommon::uniform_reuse_detail::StreamUniformSlotAlive(
+                    render_runtime, lslot.ref, lslot.tick) &&
+                std::memcmp(lslot.bytes.data(), src, u.size) == 0) {
+                render_runtime.RebindStreamUniform(lslot.ref, u.size);
+                continue;
+            }
+            const std::span<u8> span = render_runtime.BindMappedUniformBuffer(u.stage, 0, u.size);
+            std::memcpy(span.data(), src, u.size);
+            lslot.bytes.resize(u.size);
+            std::memcpy(lslot.bytes.data(), src, u.size);
+            lslot.ref = render_runtime.LastStreamUniformRef();
+            lslot.tick = render_runtime.CurrentTick();
+            lslot.device_addr = u.device_addr;
+            lslot.size = u.size;
+        }
+    } else {
+        for (const auto& u : uniforms) {
+            render_runtime.target_entry = &entries[u.entry_index];
+            const std::span<u8> span = render_runtime.BindMappedUniformBuffer(u.stage, 0, u.size);
+            if ((u.device_addr >> 63) != 0) {
+                const u8* const src =
+                    inline_data.data() + static_cast<size_t>(u.device_addr & 0x7FFFFFFFULL);
+                std::memcpy(span.data(), src, u.size);
+            } else {
+                device_memory.ReadBlockUnsafe(u.device_addr, span.data(), u.size);
+            }
+        }
     }
 }
 
@@ -888,6 +1211,7 @@ bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
     if (Settings::values.disable_buffer_reorder) {
         return false;
     }
+    buffer.NoteUpload();
     // Reordering to the upload command buffer only avoids ending an active render pass.
     // Outside a render pass, keeping uploads in the in-order batch avoids splitting batches,
     // opening the upload command buffer, and polling timeline semaphores.

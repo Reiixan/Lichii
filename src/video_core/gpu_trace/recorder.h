@@ -31,7 +31,13 @@ inline std::atomic<bool> g_requested{false};
 /// While a recording runs (from its snapshot): the Note* hooks record.
 inline std::atomic<bool> g_recording{false};
 /// EDEN_NX2_GPU_TRACE=<dir>: a recording starts when <dir>/record.now appears.
-inline const bool g_file_trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+inline bool g_file_trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+
+/// Called by VideoCore::CreateGPU: static initialization runs before the frontend loads
+/// nx2_switches.txt, so a switch set only there takes effect from that point on.
+inline void ReadSwitch() {
+    g_file_trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+}
 
 struct RecordOptions {
     std::filesystem::path path;

@@ -215,6 +215,14 @@ QGroupBox[binding="true"]::title {
 QGroupBox[binding="true"]::title:disabled {
     color: @textDisabled@;
 }
+QGroupBox[binding="true"] QPushButton {
+    background: transparent;
+    border: 0;
+    border-radius: 10px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0;
+}
 QGroupBox[bare="true"]::indicator {
     width: 0;
     height: 0;
@@ -604,7 +612,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
     ui->spinboxLStickRange->setFont(range_font);
     ui->spinboxRStickRange->setFont(range_font);
     for (auto* column : {ui->bottomLeft, ui->bottomRight}) {
-        column->setFixedWidth(214);
+        column->setFixedWidth(218);
     }
     for (const auto& [slider, label] : {std::pair{ui->sliderZLThreshold, ui->labelZLThreshold},
                                         std::pair{ui->sliderZRThreshold, ui->labelZRThreshold}}) {

@@ -15,7 +15,8 @@ FileType IdentifyTypeImpl(const FileSys::NAX& nax) {
     }
 
     const auto nca = nax.AsNCA();
-    if (nca == nullptr || nca->GetStatus() != ResultStatus::Success) {
+    if (nca == nullptr || nca->GetStatus() != ResultStatus::Success ||
+        nca->GetType() != FileSys::NCAContentType::Program) {
         return FileType::Error;
     }
 

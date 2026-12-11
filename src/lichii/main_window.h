@@ -281,6 +281,8 @@ private:
 
     void SetDefaultUIGeometry();
     void RestoreUIState();
+    /// Checks the window and view actions as UISettings says and applies them.
+    void SyncUIActions();
 
     void ConnectWidgetEvents();
     void ConnectMenuEvents();
@@ -429,6 +431,11 @@ private slots:
     void OnApplyRecommendedSettings();
     void OnRestorePreviousSettings();
     void OnDataDialog();
+    void OnExportSettings();
+    void OnImportSettings();
+    void OnUndoSettingsImport();
+    /// Writes the settings files with replace and loads them again in the running launcher.
+    bool ReplaceSettingsFiles(const std::function<bool()>& replace);
     void OnFocusLibrarySearch();
     void OnToggleStatusBar();
     void OnTogglePerfOverlay();
@@ -480,6 +487,9 @@ private slots:
     // A manual check reports every outcome and ignores the skipped release and remind-later time.
     void CheckForUpdates(bool manual);
     void OnEmulatorUpdateAvailable();
+    // Sets an unset update channel to the running build's own; returns whether it did.
+    bool ResolveUpdateChannel();
+    static UpdateChecker::Channel SelectedUpdateChannel();
 #endif
     void KeepNextendoSessionAlive();
     // When a game boots with online play on: says why nextendo.network refuses it, if it does.
@@ -582,6 +592,7 @@ private:
     QFutureWatcher<UpdateChecker::CheckResult> update_watcher;
     bool update_check_running{};
     bool update_check_manual{};
+    UpdateChecker::Channel update_check_channel{};
 #endif
 
     MultiplayerState* multiplayer_state = nullptr;

@@ -135,7 +135,7 @@ enum class AcquireCheck {
 // (GpuSplit::SettledWordAt), and where the front can't tell that, or it doesn't meet it, it
 // drains as before.
 AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
-                               u64& release) {
+                               u64& release, bool resumed_poll = false) {
     auto& split = VideoCommon::GpuSplit::Get();
     auto& stats = VideoCommon::g_acquire_stats;
     if (!split.Active() || !split.FrontMacros() || !ReleasesLandAtOnce()) {
@@ -160,8 +160,13 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
     }
     if (!acquire.WaitsToReach()) {
         VideoCommon::AcquireUnsettled why{};
+        std::optional<u32> cache_only_value;
+        std::optional<u32> current_word;
+        bool fenced_ran = false;
+        u64 unsettled_target = 0;
         const auto settled =
-            split.SettledWordAt(dma_pusher.memory_manager, acquire.address, *device, why);
+            split.SettledWordAt(dma_pusher.memory_manager, acquire.address, *device, why,
+                                &cache_only_value, &fenced_ran, &unsettled_target, &current_word);
         if (settled) {
             if (acquire.Matches(settled->value)) {
                 if (!settled->release) {
@@ -173,6 +178,41 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
             // The word is settled (no queued write can change it) and does not match yet: wait
             // without draining, using the 1 ms safety valve as WaitsToReach does.
             return AcquireCheck::NotMet;
+        }
+        if (resumed_poll && why == VideoCommon::AcquireUnsettled::Fenced) {
+            if (!fenced_ran) {
+                split.Publish();
+            }
+            // Wait via the 1 ms valve and wake on Latched without draining newer work.
+            return AcquireCheck::NotMet;
+        }
+        if (why == VideoCommon::AcquireUnsettled::Writes) {
+            if (cache_only_value && !acquire.Matches(*cache_only_value)) {
+                // Only shader-cache stores (Writes::Caches) are unsettled and the current word
+                // does not match: waiting without draining never passes early, and the 1 ms
+                // safety valve drains if a shader store was actually supposed to meet it.
+                return AcquireCheck::NotMet;
+            }
+            if (split.SoftReleasesEnabled() && unsettled_target != 0 &&
+                !Nx2MayBeGpuWritten(*device, sizeof(u32))) {
+                // Wait only for the unsettled write target on GPUBack (no BackQuiet, no wait for
+                // newer work or unrelated GPURender packets) and re-check without draining.
+                split.WaitUntilOnEngine(unsettled_target, VideoCommon::DrainSite::Acquire);
+                if (!Nx2MayBeGpuWritten(*device, sizeof(u32))) {
+                    VideoCommon::AcquireUnsettled re_why{};
+                    if (const auto re_settled = split.SettledWordAt(
+                            dma_pusher.memory_manager, acquire.address, *device, re_why)) {
+                        if (acquire.Matches(re_settled->value)) {
+                            if (!re_settled->release) {
+                                return AcquireCheck::Met;
+                            }
+                            release = *re_settled->release;
+                            return AcquireCheck::MetByQueued;
+                        }
+                        return AcquireCheck::NotMet;
+                    }
+                }
+            }
         }
         VideoCommon::Count(stats.drain_operation);
         VideoCommon::Count(stats.unsettled[static_cast<size_t>(why)]);
@@ -206,16 +246,33 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
             return AcquireCheck::MetByQueued;
         }
         if (diverted && queued->fenced) {
+            if (!acquire.Matches(read_current())) {
+                if (queued->known && !queued->at_least) {
+                    if (!split.Ran(queued->position)) {
+                        split.Publish();
+                    }
+                    return AcquireCheck::NotMet;
+                }
+                if (resumed_poll && split.Ran(queued->position)) {
+                    return AcquireCheck::NotMet;
+                }
+            }
             VideoCommon::Count(stats.drain_queued);
             return AcquireCheck::Drain;
         }
         // Else a fenced release the back ran whose fence has yet to run decides nothing: memory
         // does, as once it landed.
         if (!split.Ran(queued->position)) {
-            if (queued->known && !queued->at_least) {
-                // The word will hold the value, which falls short. Waiting without a drain never
-                // passes it early; the 1 ms valve drains for writes the front did not note.
-                return AcquireCheck::NotMet;
+            if (queued->known) {
+                if (!queued->at_least) {
+                    // The word will hold the value, which falls short. Waiting without a drain
+                    // never passes it early; the 1 ms valve drains for writes the front did not
+                    // note.
+                    return AcquireCheck::NotMet;
+                }
+                if (split.SoftReleasesEnabled() && acquire.Matches(read_current())) {
+                    return AcquireCheck::Met;
+                }
             }
             VideoCommon::Count(stats.drain_queued);
             if (VideoCommon::g_acquire_counting && !queued->known) {
@@ -297,7 +354,8 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
         return true;
     }
     u64 release = 0;
-    switch (const AcquireCheck check = CheckWithoutDrain(dma_pusher, *pending_acquire, release);
+    bool valve = false;
+    switch (const AcquireCheck check = CheckWithoutDrain(dma_pusher, *pending_acquire, release, true);
             check) {
     case AcquireCheck::MetByQueued:
         // What the front reads after the acquire waits for the work sent before the release.
@@ -324,7 +382,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
             VerifyWithoutDrain(dma_pusher, *pending_acquire, check);
             return false;
         }
-        pending_acquire->last_drain = now;
+        valve = true;
         VideoCommon::Count(stats.valve_drains);
         break;
     }
@@ -381,6 +439,10 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
                     dma_pusher.memory_manager.Read<u32>((pending_acquire->address & ~GPUVAddr{0xf}) + 4),
                     dma_pusher.memory_manager.Read<u32>((pending_acquire->address & ~GPUVAddr{0xf}) + 8),
                     dma_pusher.memory_manager.Read<u32>((pending_acquire->address & ~GPUVAddr{0xf}) + 12));
+    }
+    if (valve) {
+        // From the end of the drain and fences: a back slower than 1 ms drained on every poll.
+        pending_acquire->last_drain = std::chrono::steady_clock::now();
     }
     return false;
 }
@@ -610,6 +672,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             ReleaseFences(dma_pusher);
         }
         if (!waiters.Latched(this) && !acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
+            // The valve counts from the end of this drain and its fences (CanResumeAcquire).
+            acquire.last_drain = std::chrono::steady_clock::now();
             pending_acquire = acquire;
             dma_pusher.suspensions.fetch_add(1, std::memory_order_release);
             VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireWaits, 1);

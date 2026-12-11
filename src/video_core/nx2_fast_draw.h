@@ -434,6 +434,38 @@ inline void NoteBind(size_t stage, u32 slot) {
     }
 }
 
+/// Monotonic counter + 64-entry ring of inline constant-buffer device writes.
+struct DeviceWriteRingEntry {
+    DAddr begin{};
+    DAddr end{};
+};
+static constexpr size_t DeviceWriteRingSize = 64;
+inline std::array<DeviceWriteRingEntry, DeviceWriteRingSize> g_device_write_ring{};
+inline u64 g_device_write_serial{1};
+
+[[nodiscard]] inline u64 DeviceWriteSerial() noexcept {
+    return g_device_write_serial;
+}
+
+[[nodiscard]] inline bool DeviceWritesCleanSince(u64 saved_serial, DAddr begin,
+                                                 DAddr end) noexcept {
+    const u64 cur = g_device_write_serial;
+    if (saved_serial == cur) [[likely]] {
+        return true;
+    }
+    const u64 diff = cur - saved_serial;
+    if (diff > DeviceWriteRingSize) {
+        return false;
+    }
+    for (u64 s = saved_serial; s < cur; ++s) {
+        const auto& w = g_device_write_ring[s & (DeviceWriteRingSize - 1)];
+        if (w.begin < end && begin < w.end) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Inline constant buffer data written to GPU addresses [begin, end).
 inline void NoteConstantData(GPUVAddr begin, GPUVAddr end) {
     if (Enabled()) {
@@ -445,6 +477,8 @@ inline void NoteConstantData(GPUVAddr begin, GPUVAddr end) {
 
 /// The device addresses [begin, end) that inline constant buffer data landed on.
 inline void NoteDeviceDataUnchecked(DAddr begin, DAddr end) {
+    const u64 s = g_device_write_serial++;
+    g_device_write_ring[s & (DeviceWriteRingSize - 1)] = {begin, end};
     Delta& delta = g_delta;
     delta.no_uniform_keeps |= AppendRange(delta.device_begin, delta.device_end,
                                           delta.num_device_writes, begin, end);

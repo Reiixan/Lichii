@@ -157,6 +157,18 @@ public:
         return tick && tick_done(*tick);
     }
 
+    [[nodiscard]] u64 Mapped() const noexcept {
+        return mapped.load(std::memory_order_acquire);
+    }
+
+    /// Reads the tick for a stamp known to be <= `last_mapped` (from a prior Mapped() snapshot).
+    [[nodiscard]] u64 TickAt(u64 stamp, u64 last_mapped) const noexcept {
+        if (last_mapped - stamp > Window - 2) {
+            stamp = last_mapped - (Window - 2);
+        }
+        return ticks[stamp % Window].load(std::memory_order_relaxed);
+    }
+
     /// The tick a stamp went in, or a later one; nullopt while it is not mapped.
     [[nodiscard]] std::optional<u64> TickOf(u64 stamp) const {
         const u64 last = mapped.load(std::memory_order_acquire);

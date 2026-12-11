@@ -24,4 +24,8 @@ private:
     QComboBox* multiplier;
     QSpinBox* target_rate;
     Spotlight::ToggleSwitch* protect_hud;
+    Spotlight::ToggleSwitch* precise_motion;
+#ifdef _WIN32
+    Spotlight::ToggleSwitch* gpu_priority;
+#endif
 };

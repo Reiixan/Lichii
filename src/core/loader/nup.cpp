@@ -141,14 +141,26 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
         return;
     }
 
-    const auto program_index = base_index && nup->GetExeFSDir(*base_index) != nullptr
-                                   ? *base_index
-                                   : selected->package_index;
-    const auto& program = nup->GetPackages()[program_index];
-    base_title_id = selected->program_id;
-    if (selected->embedded_program_id) {
-        embedded_program_package = selected->package_index;
+    const auto& packages = nup->GetPackages();
+    const bool boot_is_base = packages[selected->package_index].kind == NupContainer::PackageKind::Base;
+    if (boot_is_base) {
+        boot_base_package = selected->package_index;
+    } else if (const auto matching_base =
+                   nup->FindPackage(NupContainer::PackageKind::Base, selected->program_id)) {
+        boot_base_package = *matching_base;
+    } else {
+        boot_base_package = base_index;
     }
+
+    const auto program_index = boot_is_base
+                                   ? selected->package_index
+                                   : (base_index && nup->GetExeFSDir(*base_index) != nullptr
+                                          ? *base_index
+                                          : selected->package_index);
+    const auto& program = packages[program_index];
+    base_title_id = selected->program_id;
+    boot_program_package = selected->package_index;
+    embedded_program_path = selected->embedded_program_path;
 
     const auto* raw_control = &program.nacp;
     NupContainer::PackageInfo meta;
@@ -287,17 +299,31 @@ ResultStatus AppLoader_NUP::VerifyIntegrity(
 }
 
 ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
-    const auto base_index = nup->FindBasePackage();
-    const auto base_romfs = base_index ? nup->GetRomFSDir(*base_index) : FileSys::VirtualDir{};
-    const auto update_index = nup->FindBestUpdatePackage();
+    const auto base_romfs =
+        boot_base_package ? nup->GetRomFSDir(*boot_base_package) : FileSys::VirtualDir{};
+    auto update_index = nup->FindBestUpdatePackage();
+    if (update_index && boot_base_package && *update_index != boot_program_package) {
+        const auto& packages = nup->GetPackages();
+        const u64 update_tid = packages[*update_index].title_id;
+        if (update_tid != base_title_id) {
+            for (std::size_t i = 0; i < packages.size(); ++i) {
+                if (i != *boot_base_package && packages[i].kind == NupContainer::PackageKind::Base &&
+                    packages[i].title_id == update_tid) {
+                    update_index.reset();
+                    break;
+                }
+            }
+        }
+    }
     const auto update_romfs =
         update_index ? nup->GetRomFSDir(*update_index) : FileSys::VirtualDir{};
     // A standalone update carries the complete merged tree; a base+update pair
     // overlays the update onto the base (SPEC §4.1.4).
     const auto native_romfs =
-        embedded_program_package
-            ? nup->GetPackageSubdirectory(*embedded_program_package, "program1/romfs")
-            : FileSys::VirtualDir{};
+        embedded_program_path.empty()
+            ? FileSys::VirtualDir{}
+            : nup->GetPackageSubdirectory(boot_program_package,
+                                          fmt::format("{}/romfs", embedded_program_path));
     auto merged = FileSys::NupContainer::MergeShadowDirs(base_romfs, update_romfs);
     const auto dlc_disabled = [](u64 id) {
         const auto& disabled = Settings::values.disabled_addons;
@@ -307,10 +333,9 @@ ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
     if (upgrade_program_id != 0 && !dlc_disabled(base_title_id) &&
         !dlc_disabled(upgrade_program_id) &&
         !dlc_disabled(FileSys::GetBaseTitleID(upgrade_program_id))) {
-        if (const auto pack = nup->FindUpgradePack(upgrade_program_id);
-            pack && (merged || native_romfs)) {
+        if (const auto pack = nup->FindUpgradePack(upgrade_program_id)) {
             merged = FileSys::NupContainer::MergeShadowDirs(merged, nup->GetRomFSDir(*pack));
-            LOG_INFO(Loader, "NUP upgrade pack {:016X} layered over the program RomFS",
+            LOG_INFO(Loader, "NUP upgrade pack {:016X} included in the program RomFS",
                      nup->GetPackages()[*pack].title_id);
         }
     }
@@ -323,6 +348,66 @@ ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
         return ResultStatus::ErrorNoRomFS;
     }
     return ResultStatus::Success;
+}
+
+ResultStatus AppLoader_NUP::ReadProgramRomFS(
+    std::unordered_map<u64, FileSys::VirtualFile>& out_files) {
+    if (!has_program) {
+        return ResultStatus::ErrorNotInitialized;
+    }
+
+    const u64 app_base = FileSys::GetBaseTitleID(base_title_id);
+    const u64 switch1_base = FileSys::GetSwitch1ApplicationID(app_base);
+    const auto& packages = nup->GetPackages();
+
+    for (std::size_t i = 0; i < packages.size(); ++i) {
+        if (i == boot_program_package || (boot_base_package && i == *boot_base_package)) {
+            continue;
+        }
+        const auto& pkg = packages[i];
+        if (pkg.kind != NupContainer::PackageKind::Base) {
+            continue;
+        }
+        const u64 pkg_base = FileSys::GetBaseTitleID(pkg.title_id);
+        if (pkg_base != app_base && pkg_base != switch1_base) {
+            continue;
+        }
+        const u64 program_offset = pkg.title_id - pkg_base;
+        if (program_offset > 0xFF) {
+            continue;
+        }
+        const u64 mapped_title_id =
+            FileSys::GetBaseTitleIDWithProgramIndex(base_title_id, program_offset);
+        if (mapped_title_id == base_title_id || out_files.contains(mapped_title_id)) {
+            continue;
+        }
+
+        auto romfs_dir = nup->GetRomFSDir(i);
+        std::optional<std::size_t> sibling_update;
+        for (std::size_t u = 0; u < packages.size(); ++u) {
+            if (u == boot_program_package ||
+                packages[u].kind != NupContainer::PackageKind::Update) {
+                continue;
+            }
+            if (packages[u].title_id != pkg.title_id && packages[u].title_id != mapped_title_id) {
+                continue;
+            }
+            if (!sibling_update || packages[u].version > packages[*sibling_update].version) {
+                sibling_update = u;
+            }
+        }
+        if (sibling_update) {
+            romfs_dir = NupContainer::MergeShadowDirs(romfs_dir, nup->GetRomFSDir(*sibling_update));
+        }
+        if (romfs_dir == nullptr) {
+            continue;
+        }
+        if (auto romfs = FileSys::CreateRomFS(romfs_dir)) {
+            out_files.emplace(mapped_title_id, std::move(romfs));
+        }
+    }
+
+    return out_files.empty() ? ResultStatus::ErrorNoRomFS : ResultStatus::Success;
 }
 
 bool AppLoader_NUP::IsRomFSUpdatable() const {

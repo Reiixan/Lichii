@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <filesystem>
-#include <QTimer>
-#include <QEventLoop>
+#include <QAbstractTextDocumentLayout>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
@@ -19,14 +19,15 @@
 #include <QRadioButton>
 #include <QSaveFile>
 #include <QStandardPaths>
-#include <QAbstractTextDocumentLayout>
 #include <QTextBlock>
 #include <QTextCursor>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QtMath>
 #include <qdesktopservices.h>
 #include "common/logging.h"
 #include "common/scm_rev.h"
+#include "frontend_common/update_checker.h"
 #include "frontend_common/update_installer.h"
 #include "qt_common/abstract/frontend.h"
 #ifdef _WIN32
@@ -89,6 +90,12 @@ public:
         percent->setText(QStringLiteral("%1%").arg(value));
     }
 
+    // For a step that reports no progress.
+    void SetBusy() {
+        bar->setRange(0, 0);
+        percent->clear();
+    }
+
     bool WasCanceled() const {
         return canceled;
     }
@@ -110,15 +117,34 @@ QString FileName(const QString& path) {
 
 } // namespace
 
-UpdateDialog::UpdateDialog(const Common::Net::Release& release, QWidget* parent)
-    : Spotlight::Dialog(parent), ui(new Ui::UpdateDialog) {
+UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_switch,
+                           const QString& running, QWidget* parent)
+    : Spotlight::Dialog(parent), ui(new Ui::UpdateDialog), m_tag(release.tag) {
     ui->setupUi(this);
     SetIcon(u"cloud-arrow-down", Spotlight::Color::Accent());
     setFixedWidth(702);
     resize(width(), 0);
 
-    QString subtitle =
-        tr("%1 is available for download.").arg(QString::fromStdString(release.title));
+    const auto title = QString::fromStdString(release.title);
+    const bool to_nightly = release.tag == UpdateChecker::NightlyTag;
+    QString subtitle = tr("%1 is available for download.").arg(title);
+    if (channel_switch && to_nightly) {
+        setWindowTitle(tr("Switch to Nightly"));
+        subtitle = tr("You run %1. %2 is the newest nightly: an untested build of nx2 that can "
+                      "break games or settings. Use Stable again to go back.")
+                       .arg(running, title);
+        ui->question->setText(tr("Install the nightly build?"));
+    } else if (channel_switch) {
+        setWindowTitle(tr("Switch to Stable"));
+        subtitle = tr("You run %1. %2 is the newest stable release. It can be older than your "
+                      "build, so installing it may remove fixes and features you have now.")
+                       .arg(running, title);
+        ui->question->setText(tr("Install %1 even if it is older?").arg(title));
+    } else if (to_nightly) {
+        subtitle = tr("%1 is available. Nightly builds are untested.").arg(title);
+    }
+    // A switch is only offered when asked for, so there is no later release to skip it for.
+    ui->skip->setVisible(!channel_switch);
     ui->url->setText(
         tr("<a href=\"%1\" style=\"color: #8fb5ff; text-decoration: none\">View on GitHub</a>")
             .arg(QString::fromStdString(release.html_url)));
@@ -165,7 +191,8 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, QWidget* parent)
                 ui->body->setFixedHeight(qMin(qCeil(size.height()), 280));
             });
 
-    ui->buttonBox->button(QDialogButtonBox::No)->setText(tr("Remind Me Later"));
+    ui->buttonBox->button(QDialogButtonBox::No)
+        ->setText(channel_switch ? tr("Cancel") : tr("Remind Me Later"));
     ui->buttonBox->button(QDialogButtonBox::Yes)->setDefault(true);
     connect(ui->skip, &QPushButton::clicked, this, [this] { done(SkipVersion); });
 
@@ -311,6 +338,16 @@ void UpdateDialog::Download() {
             return;
         }
     }
+    if (Common::Net::CurrentLinuxPackage() == Common::Net::LinuxPackage::Archive &&
+        m_asset.filename.ends_with(".tar.gz")) {
+        const auto root = UpdateInstaller::PackageRoot(
+            std::filesystem::path{QCoreApplication::applicationFilePath().toStdString()});
+        if (!root.empty() && UpdateInstaller::CanWriteFolder(root) &&
+            UpdateInstaller::CanWriteFolder(root / "usr" / "bin")) {
+            InstallPackage(root);
+            return;
+        }
+    }
 #endif
 
     // The application folder is read-only inside an AppImage and is the app bundle on macOS.
@@ -374,6 +411,102 @@ void UpdateDialog::InstallInPlace(const std::filesystem::path& target) {
         Restart(parentWidget(), QString::fromStdString(target.string()));
     }
 }
+
+#ifdef __linux__
+void UpdateDialog::InstallPackage(const std::filesystem::path& root) {
+    const UpdateInstaller::Lock lock{UpdateInstaller::LockPath(root / UpdateInstaller::BackupName)};
+    if (!lock.Held()) {
+        QtCommon::Frontend::Critical(tr("Failed to install the update"),
+                                     tr("Another Lichii window is already updating this "
+                                        "installation."));
+        return;
+    }
+
+    const auto staging = root / ".update-staging";
+    const auto archive = root / ".update-download.tar.gz";
+    const auto cleanup = [&] {
+        std::error_code ec;
+        std::filesystem::remove_all(staging, ec);
+        std::filesystem::remove(archive, ec);
+    };
+    const auto fail = [&](const QString& text) {
+        cleanup();
+        QtCommon::Frontend::Critical(tr("Failed to install the update"), text);
+    };
+
+    cleanup();
+    std::error_code ec;
+    std::filesystem::create_directories(staging, ec);
+    if (ec) {
+        fail(tr("Could not create a folder for the update."));
+        return;
+    }
+    if (!DownloadTo(QString::fromStdString(archive.string()))) {
+        cleanup();
+        return;
+    }
+
+    TransferProgress progress(tr("Unpacking..."), parentWidget());
+    progress.SetBusy();
+    progress.show();
+    QProcess tar;
+    QEventLoop wait;
+    connect(&tar, &QProcess::finished, &wait, &QEventLoop::quit);
+    connect(&tar, &QProcess::errorOccurred, &wait, &QEventLoop::quit);
+    connect(&progress, &QDialog::rejected, &wait, &QEventLoop::quit);
+    tar.start(QStringLiteral("tar"),
+              {QStringLiteral("-xzf"), QString::fromStdString(archive.string()),
+               QStringLiteral("-C"), QString::fromStdString(staging.string())});
+    if (tar.state() != QProcess::NotRunning) {
+        wait.exec();
+    }
+    // Closing the dialog rejects it, so the cancel is read first.
+    const bool canceled = progress.WasCanceled();
+    progress.close();
+    if (canceled) {
+        tar.kill();
+        tar.waitForFinished();
+        cleanup();
+        return;
+    }
+    if (tar.exitStatus() != QProcess::NormalExit || tar.exitCode() != 0 ||
+        tar.error() == QProcess::FailedToStart) {
+        LOG_ERROR(Frontend, "tar could not unpack {}: {}", archive.string(),
+                  tar.readAllStandardError().trimmed().toStdString());
+        fail(tr("Could not unpack the update."));
+        return;
+    }
+    std::filesystem::remove(archive, ec);
+
+    const auto package = UpdateInstaller::UnpackedRoot(staging);
+    if (!std::filesystem::is_regular_file(package / "usr" / "bin" / "lichii", ec)) {
+        fail(tr("The download does not hold a Lichii package."));
+        return;
+    }
+    if (!UpdateInstaller::Install(package, root, ec)) {
+        LOG_ERROR(Frontend, "Could not install the update over {}: {}", root.string(),
+                  ec.message());
+        fail(tr("Could not replace the files in %1. Your installation was not changed.")
+                 .arg(QString::fromStdString(root.string())));
+        return;
+    }
+    cleanup();
+
+    LOG_INFO(Frontend, "Installed {} over {}", m_asset.filename, root.string());
+    // Stable builds before this one cannot restore an unpacked package from the Help menu.
+    const auto text =
+        m_tag == UpdateChecker::NightlyTag
+            ? tr("The new version is installed. Help › Restore Previous Version brings back this "
+                 "one. Restart now?")
+            : tr("The new version is installed. The previous one is kept in %1. Restart now?")
+                  .arg(QString::fromStdString((root / UpdateInstaller::BackupName).string()));
+    const auto button = QtCommon::Frontend::Success(
+        tr("Update Installed"), text, QtCommon::Frontend::Yes | QtCommon::Frontend::No);
+    if (button == QtCommon::Frontend::Yes) {
+        Restart(parentWidget(), QCoreApplication::applicationFilePath());
+    }
+}
+#endif
 
 #ifdef _WIN32
 void UpdateDialog::InstallOnRestart(const std::filesystem::path& exe) {
@@ -555,9 +688,22 @@ bool UpdateDialog::DownloadTo(const QString& filename) {
         !m_asset.sha256.empty() &&
         hash.result().toHex() != QByteArray::fromStdString(m_asset.sha256);
     if (wrong_size || wrong_hash) {
+        file.cancelWriting();
+        // A newer nightly can replace the file between the check and the download: get that one.
+        if (m_tag == UpdateChecker::NightlyTag && !std::exchange(m_refreshed, true)) {
+            if (const auto latest = Common::Net::GetRelease(m_tag); latest.release) {
+                for (const auto& asset : latest.release->GetPlatformAssets()) {
+                    if (asset.filename == m_asset.filename && asset.sha256 != m_asset.sha256) {
+                        LOG_INFO(Frontend, "{} was replaced by a newer nightly, downloading it",
+                                 m_asset.filename);
+                        m_asset = asset;
+                        return DownloadTo(filename);
+                    }
+                }
+            }
+        }
         LOG_ERROR(Frontend, "Downloaded {} does not match the published size or SHA-256",
                   m_asset.filename);
-        file.cancelWriting();
         QtCommon::Frontend::Critical(
             tr("Download failed verification"),
             tr("The file does not match the checksum GitHub published for it, so it was not "

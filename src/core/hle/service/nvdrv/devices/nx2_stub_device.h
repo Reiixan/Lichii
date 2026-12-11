@@ -234,6 +234,7 @@ public:
         {
             std::scoped_lock lk{mutex};
             sparse_regions.erase(gpu_address);
+            TrimMappings(gpu_address, size);
             Collect(notification, &Listeners::sparse, gpu_address, size, false);
             Seal(notification);
         }
@@ -288,17 +289,17 @@ public:
             // Registered before the replay runs, so RemoveListener (which erases under the same
             // mutex and waits for in-flight calls) also protects the new owner during it.
             const auto& registered = listeners.at(owner);
-            if (registered.map) {
-                for (const auto& m : mappings) {
-                    replay.calls.push_back([fn = registered.map, m] {
-                        fn(m.gpu_address, m.cpu_address, m.size);
-                    });
-                }
-            }
             if (registered.sparse) {
                 for (const auto& [gpu_address, size] : sparse_regions) {
                     replay.calls.push_back([fn = registered.sparse, gpu_address, size] {
                         fn(gpu_address, size, true);
+                    });
+                }
+            }
+            if (registered.map) {
+                for (const auto& m : mappings) {
+                    replay.calls.push_back([fn = registered.map, m] {
+                        fn(m.gpu_address, m.cpu_address, m.size);
                     });
                 }
             }

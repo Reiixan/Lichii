@@ -9,6 +9,7 @@
 #include <atomic>
 #include <mutex>
 #include <span>
+#include <vector>
 
 #include "common/common_types.h"
 #include "hid_core/hid_types.h"
@@ -127,6 +128,8 @@ public:
 
     Result RegisterAppletResourceUserId(u64 aruid);
     void UnregisterAppletResourceUserId(u64 aruid);
+    // Gives HIDCore back the supported style set of the aruid that set one before this aruid.
+    void ReleaseSupportedNpadStyleSet(u64 aruid);
     void SetNpadExternals(std::shared_ptr<AppletResource> resource,
                           std::recursive_mutex* shared_mutex,
                           std::shared_ptr<HandheldConfig> handheld_config,
@@ -216,6 +219,8 @@ private:
     s32 ref_counter{};
     mutable std::mutex mutex;
     NPadResource npad_resource;
+    // The aruids that set a supported style set, the one HIDCore applies last.
+    std::vector<u64> style_set_aruids;
     AppletResourceHolder applet_resource_holder{};
     std::array<AbstractPad, MaxSupportedNpadIdTypes> abstracted_pads;
     NpadVibration vibration_handler{};

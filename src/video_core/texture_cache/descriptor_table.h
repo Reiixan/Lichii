@@ -258,6 +258,10 @@ public:
         cached_host_serial = 0;
     }
 
+    [[nodiscard]] bool HasRead(u32 index) const noexcept {
+        return (read_descriptors[index / 64] & (1ULL << (index % 64))) != 0;
+    }
+
     std::vector<u64> read_descriptors;
     std::vector<T> descriptors;
     std::vector<Id> bound_ids;
@@ -269,10 +273,6 @@ public:
     u64 changes{};
 
 private:
-    [[nodiscard]] bool HasRead(u32 index) const noexcept {
-        return (read_descriptors[index / 64] & (1ULL << (index % 64))) != 0;
-    }
-
     static const u8* UnresolvedPage() noexcept {
         return reinterpret_cast<const u8*>(uintptr_t{1});
     }

@@ -36,7 +36,6 @@
 namespace Spotlight {
 namespace {
 
-constexpr auto PollInterval = std::chrono::seconds{60};
 // A window coming back or taking focus asks again only when the last request is this old.
 constexpr qint64 StaleMs = 55'000;
 
@@ -515,24 +514,11 @@ NextendoLive& NextendoLive::Instance() {
 }
 
 NextendoLive::NextendoLive() : QObject(qApp) {
-    timer.setInterval(PollInterval);
-    connect(&timer, &QTimer::timeout, this, &NextendoLive::Poll);
     connect(&watcher, &QFutureWatcher<Answer>::finished, this, [this] { Apply(watcher.result()); });
-    // Back from minimized, or the settings dialog closed: catch up without waiting a minute.
-    connect(qApp, &QGuiApplication::focusWindowChanged, this, &NextendoLive::Poll);
-    connect(qApp, &QGuiApplication::applicationStateChanged, this, &NextendoLive::Poll);
-    timer.start();
-    QTimer::singleShot(0, this, &NextendoLive::Poll);
 }
 
 void NextendoLive::Poll() {
-    const bool now_connected = Connected();
-    // Clear() and Apply() signal changes of the games only; the Switch 2 hero line shows without
-    // them, so it also needs to hear when airplane mode or the provider changes.
-    if (std::exchange(connected, now_connected) != now_connected && games.empty()) {
-        emit Changed();
-    }
-    if (!now_connected) {
+    if (!Connected()) {
         since_request.invalidate();
         Clear();
         return;

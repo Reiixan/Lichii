@@ -324,12 +324,16 @@ Result ResourceManager::RegisterAppletResourceUserId(u64 aruid, bool bool_value)
 }
 
 void ResourceManager::UnregisterAppletResourceUserId(u64 aruid) {
-    std::scoped_lock lock{shared_mutex};
-    nmouse->Finalize(aruid);
-    jcms->Finalize(aruid);
-    applet_resource->UnregisterAppletResourceUserId(aruid);
-    npad->UnregisterAppletResourceUserId(aruid);
-    // palma->UnregisterAppletResourceUserId(aruid);
+    {
+        std::scoped_lock lock{shared_mutex};
+        nmouse->Finalize(aruid);
+        jcms->Finalize(aruid);
+        applet_resource->UnregisterAppletResourceUserId(aruid);
+        npad->UnregisterAppletResourceUserId(aruid);
+        // palma->UnregisterAppletResourceUserId(aruid);
+    }
+    // NPad takes its own lock before the shared one, so this runs without the shared lock.
+    npad->ReleaseSupportedNpadStyleSet(aruid);
 }
 
 Result ResourceManager::GetSharedMemoryHandle(Kernel::KSharedMemory** out_handle, u64 aruid) {

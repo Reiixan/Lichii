@@ -97,12 +97,14 @@ std::string UtcStamp(std::time_t time) {
                        utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
 }
 
-/// The release tag (build-177), or dev-<sha> for a build without one.
+/// The release tag (build-177), nightly-<sha> for a nightly build, or dev-<sha> for a build
+/// without one.
 std::string BuildTag() {
     const std::string_view tag{Common::g_build_release_tag};
-    std::string out = !tag.empty() && !tag.starts_with('@')
-                          ? std::string{tag}
-                          : fmt::format("dev-{}", std::string_view{Common::g_scm_rev}.substr(0, 10));
+    const auto commit = std::string_view{Common::g_scm_rev}.substr(0, 10);
+    std::string out = tag == "nightly"                        ? fmt::format("nightly-{}", commit)
+                      : !tag.empty() && !tag.starts_with('@') ? std::string{tag}
+                                                              : fmt::format("dev-{}", commit);
     std::ranges::replace_if(
         out, [](char c) { return !std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '.'; },
         '_');

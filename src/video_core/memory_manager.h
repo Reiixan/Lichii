@@ -94,6 +94,11 @@ public:
 
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr, std::size_t size) const;
 
+    /// Translates `addr` and returns the contiguous mapped step (up to `max_size`, stepping by
+    /// big_page_size on big-page mappings).
+    [[nodiscard]] std::pair<std::optional<DAddr>, u64> GpuToCpuSpan(GPUVAddr addr,
+                                                                    u64 max_size) const;
+
     template <typename T>
     [[nodiscard]] T Read(GPUVAddr addr) const;
 
@@ -157,6 +162,19 @@ public:
     /// InvalidateConstantBufferData instead of InnerInvalidation.
     void WriteConstantBufferData(DAddr device_addr, const void* data, std::size_t size,
                                  u8* single_page_ptr = nullptr);
+    /// Records [device_addr, +size) in constant_buffer_writes (caller already stamped & copied).
+    void RecordConstantBufferWrite(DAddr device_addr, std::size_t size) {
+        if (!constant_buffer_writes.empty()) [[likely]] {
+            auto& [last, last_size] = constant_buffer_writes.back();
+            if (device_addr <= last + last_size && last <= device_addr + size) [[likely]] {
+                const DAddr end = (std::max)(last + last_size, device_addr + size);
+                last = (std::min)(last, device_addr);
+                last_size = end - last;
+                return;
+            }
+        }
+        constant_buffer_writes.emplace_back(device_addr, size);
+    }
     /// Direct host pointer for a single device page, or nullptr if unmapped.
     [[nodiscard]] u8* GetDevicePointer(DAddr device_addr) const {
         return memory.GetPointer<u8>(device_addr);
@@ -258,12 +276,16 @@ public:
     /// GetMemoryLayoutSize from the kind map under its lock (the answer with Nx2Perf off).
     size_t GetMemoryLayoutSizeUncached(GPUVAddr gpu_addr) const;
 
+    [[nodiscard]] bool HasCachedWrites() const noexcept {
+        return !accumulator.Empty() || !inline_accumulator.Empty() ||
+               !constant_buffer_writes.empty();
+    }
     void FlushCaching();
 
-    /// Leaves the caches' invalidation of a range already written for the next FlushCaching
-    /// (before every draw, dispatch, clear and copy), merged with neighbouring ranges.
+    /// Leaves the caches' invalidation of a deferred inline-to-memory write for the next
+    /// FlushCaching (before every draw, dispatch, clear and copy), merged with neighbouring ranges.
     void AccumulateInvalidation(GPUVAddr gpu_addr, std::size_t size) {
-        accumulator.Add(gpu_addr, size);
+        inline_accumulator.Add(gpu_addr, size);
     }
 
     const u8* GetSpan(const GPUVAddr src_addr, const std::size_t size) const;
@@ -387,6 +409,7 @@ private:
     static constexpr size_t continuous_bits = 64;
 
     alignas(64) VideoCommon::InvalidationAccumulator accumulator;
+    VideoCommon::InvalidationAccumulator inline_accumulator;
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> constant_buffer_writes;
 
     static std::atomic<size_t> unique_identifier_generator;

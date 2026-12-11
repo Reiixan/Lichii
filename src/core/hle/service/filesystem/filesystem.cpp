@@ -140,7 +140,7 @@ Result VfsDirectoryServiceWrapper::DeleteDirectory(const std::string& path_) con
         return FileSys::ResultPathNotFound;
     }
     if (!target->GetFiles().empty() || !target->GetSubdirectories().empty()) {
-        return ResultUnknown;
+        return FileSys::ResultDirectoryNotEmpty;
     }
     if (!dir->DeleteSubdirectory(dirname)) {
         // TODO(DarkLordZach): Find a better error code for this

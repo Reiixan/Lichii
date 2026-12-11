@@ -180,19 +180,25 @@ const std::string& Nx2VideoDecoder::Name() const {
     return impl->name;
 }
 
-void Nx2VideoDecoder::Decode(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>& pictures) {
+void Nx2VideoDecoder::Decode(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>& pictures,
+                             std::span<const u8> prefix) {
     if (!impl->open || data.empty()) {
         return;
     }
-    impl->packet.assign(data.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-    std::memcpy(impl->packet.data(), data.data(), data.size());
+    const std::size_t total_size = prefix.size() + data.size();
+    impl->packet.assign(total_size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+    if (!prefix.empty()) {
+        std::memcpy(impl->packet.data(), prefix.data(), prefix.size());
+    }
+    std::memcpy(impl->packet.data() + prefix.size(), data.data(), data.size());
 
     // Convert MP4/avcC length-prefixed NALUs to Annex-B start codes for FFmpeg if needed.
+    // Inspect only `data` so an Annex-B config prefix cannot mask length-prefixed samples.
     if (impl->name.find("avc") != std::string::npos || impl->name.find("264") != std::string::npos) {
-        impl->h264_packets.Convert(std::span<u8>{impl->packet.data(), data.size()});
+        impl->h264_packets.Convert(std::span<u8>{impl->packet.data() + prefix.size(), data.size()});
     }
 
-    FFmpeg::Packet packet{std::span<const u8>{impl->packet.data(), data.size()}};
+    FFmpeg::Packet packet{std::span<const u8>{impl->packet.data(), total_size}};
     packet.GetPacket()->pts = static_cast<s64>(pts);
     // Hidden VP9 frames never come out: keep the set from growing over a long movie.
     if (impl->pending_pts.size() >= 64) {

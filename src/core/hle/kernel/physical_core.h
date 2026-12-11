@@ -80,6 +80,11 @@ private:
     bool m_is_sleeping_on_cv{};
     bool m_is_single_core{};
 
+    mutable const KThread* m_loaded_thread{};
+    mutable const KProcess* m_loaded_process{};
+    mutable u64 m_loaded_thread_id{};
+    mutable u64 m_loaded_context_gen{};
+
     std::chrono::nanoseconds m_idle_poll{};
     // EDEN_NX2_IDLE_STATS: when Interrupt last ran, and this core's idle periods since m_stats_start.
     std::atomic<std::chrono::steady_clock::rep> m_interrupt_time{};

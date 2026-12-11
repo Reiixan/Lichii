@@ -729,3 +729,44 @@ TEST_CASE("Precompile All Shaders sets only that game's precache to Always", "[c
     }
     Settings::RestoreGlobalState(false);
 }
+
+TEST_CASE("render_thread defaults to true and migrates older disabled configs once", "[config]") {
+    ConfigDirectory directory;
+
+    SECTION("Fresh install enables render_thread by default") {
+        FileConfig config{std::string{"qt-config"}};
+        CHECK(Settings::values.render_thread.GetValue());
+    }
+
+    SECTION("Older global config with render_thread=false is upgraded once, later opt-out sticks") {
+        directory.Write("qt-config.ini",
+                        "[Renderer]\nrender_thread=false\nrender_thread\\default=false\n");
+        {
+            FileConfig config{std::string{"qt-config"}};
+            CHECK(Settings::values.render_thread.GetValue());
+            // Deliberate opt-out after migration persists.
+            Settings::values.render_thread.SetValue(false);
+            config.SaveValues();
+        }
+        Settings::values.render_thread.SetValue(true);
+        {
+            FileConfig config{std::string{"qt-config"}};
+            CHECK_FALSE(Settings::values.render_thread.GetValue());
+        }
+    }
+
+    SECTION("Older per-game config with render_thread=false is upgraded once") {
+        directory.Write("custom/0400C3F00006E000.ini",
+                        "[Renderer]\nrender_thread\\use_global=false\n"
+                        "render_thread\\default=false\nrender_thread=false\n");
+        {
+            FileConfig game{std::string{"0400C3F00006E000"}, Config::ConfigType::PerGameConfig};
+            CHECK_FALSE(Settings::values.render_thread.UsingGlobal());
+            CHECK(Settings::values.render_thread.GetValue());
+        }
+        Settings::RestoreGlobalState(false);
+    }
+
+    Settings::values.render_thread.SetValue(true);
+    Settings::RestoreGlobalState(false);
+}

@@ -167,6 +167,10 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             }
             // Perform call.
             Svc::Call(system, interface->GetSvcNumber());
+            if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
+                &kernel.CurrentPhysicalCore() == this) {
+                continue;
+            }
             return;
         }
 
@@ -186,9 +190,19 @@ void PhysicalCore::LoadContext(const KThread* thread) {
 
     auto* interface = process->GetArmInterface(m_core_index);
     if (interface) {
+        const u64 thread_id = thread->GetThreadId();
+        const u64 context_gen = thread->GetContextGen();
+        if (m_loaded_thread == thread && m_loaded_process == process &&
+            m_loaded_thread_id == thread_id && m_loaded_context_gen == context_gen) {
+            return;
+        }
         interface->SetContext(thread->GetContext());
         interface->SetTpidrroEl0(GetInteger(thread->GetTlsAddress()));
         interface->SetWatchpointArray(&process->GetWatchpoints());
+        m_loaded_thread = thread;
+        m_loaded_process = process;
+        m_loaded_thread_id = thread_id;
+        m_loaded_context_gen = context_gen;
     }
 }
 
@@ -206,6 +220,10 @@ void PhysicalCore::SaveContext(KThread* thread) const {
     auto* interface = process->GetArmInterface(m_core_index);
     if (interface) {
         interface->GetContext(thread->GetContext());
+        m_loaded_thread = thread;
+        m_loaded_process = process;
+        m_loaded_thread_id = thread->GetThreadId();
+        m_loaded_context_gen = thread->GetContextGen();
     }
 }
 

@@ -41,6 +41,10 @@ struct OverlapResult {
 
 [[nodiscard]] u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept;
 
+/// Whether every guest byte of a single-level, single-layer 2D image is one of its pixels (no
+/// tiling padding past its width or height): a whole-surface zero clear zeroes its whole range.
+[[nodiscard]] bool GuestBytesArePixels(const ImageInfo& info) noexcept;
+
 [[nodiscard]] u32 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept;
 
 [[nodiscard]] u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;

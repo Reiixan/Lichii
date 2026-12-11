@@ -61,6 +61,7 @@
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/nextendo.h"
+#include "common/nextendo_game_catalog.h"
 #include "common/settings_enums.h"
 #include "common/settings_input.h"
 #include "common/string_util.h"
@@ -888,9 +889,6 @@ void ConfigurePerGame::BuildSettings() {
         QStringLiteral("use_asynchronous_gpu_emulation"),
         QStringLiteral("bg_button"),
         QStringLiteral("native_compute_write_mark"),
-        QStringLiteral("native_pipeline_wait_ms"),
-        QStringLiteral("skip_unbuilt_mesh_draws"),
-        QStringLiteral("frame_pacing_mode"),
         QStringLiteral("use_disk_shader_cache"),
         QStringLiteral("use_vulkan_driver_pipeline_cache"),
         QStringLiteral("barrier_feedback_loops"),
@@ -905,6 +903,9 @@ void ConfigurePerGame::BuildSettings() {
     if (!is_switch_2) {
         graphics_removed.append(QStringLiteral("nx2_frame_rate_limit"));
     }
+#ifndef _WIN32
+    graphics_removed.append(QStringLiteral("frame_gen_flyhigh_gpu_priority"));
+#endif
     struct TitleSection {
         u64 program_id;
         QString name;
@@ -941,6 +942,8 @@ void ConfigurePerGame::BuildSettings() {
          {row("fps_limit", tr("Max FPS"), tr("Auto follows the game")),
           row("nx2_frame_rate_limit", tr("Display refresh rate"),
               tr("The refresh rate games are told the screen runs at (Switch 2)")),
+          row("frame_pacing_mode", tr("Frame pacing override"),
+              tr("Overrides Max FPS on the host presenter; Auto follows Max FPS")),
           row("use_vsync", tr("VSync"))},
          graphics_chip},
         {tr("API settings"),
@@ -966,7 +969,10 @@ void ConfigurePerGame::BuildSettings() {
           row(">frame_gen_flow_scale_auto", tr("Auto flow scale")),
           row(">frame_gen_flow_scale", tr("Flow scale")),
           row(">frame_gen_queue_target", tr("Queue target")),
-          row(">frame_gen_flyhigh_protect_hud", tr("Keep the HUD still"), tr("FlyHigh only"))},
+          row(">frame_gen_flyhigh_protect_hud", tr("Keep the HUD still"), tr("FlyHigh only")),
+          row(">frame_gen_flyhigh_precise_motion", tr("Precise motion"), tr("FlyHigh only")),
+          row(">frame_gen_flyhigh_gpu_priority", tr("GPU priority"),
+              tr("FlyHigh only. Windows only"))},
          graphics_chip},
         {tr("HDR"),
          {},
@@ -1005,7 +1011,9 @@ void ConfigurePerGame::BuildSettings() {
          0,
          {row("precache_shaders", tr("Precache shaders before a game starts")),
           row("build_all_cached_shaders", tr("Build all cached shaders first")),
-          row("native_async_draws", tr("Switch 2 draws with unbuilt shaders"))},
+          row("native_async_draws", tr("Switch 2 draws with unbuilt shaders")),
+          row(">native_pipeline_wait_ms", tr("Wait per frame")),
+          row(">skip_unbuilt_mesh_draws", tr("Skip Switch 2 mesh draws with unbuilt shaders"))},
          advanced_chip},
         {tr("Textures and memory"),
          {},
@@ -1033,7 +1041,8 @@ void ConfigurePerGame::BuildSettings() {
          {},
          1,
          {row("force_max_clock", tr("Force maximum GPU clocks"), tr("Vulkan")),
-          row("render_thread", tr("Render thread"), tr("Experimental"))},
+          row("render_thread", tr("Render thread"),
+              tr("Splits Vulkan recording onto a separate core"))},
          advanced_chip},
         {tr("Hacks"),
          tr("Changing these from their default may cause issues"),
@@ -1108,7 +1117,12 @@ void ConfigurePerGame::BuildSettings() {
               QStringLiteral("nextendo_sync_core_note")},
              tr("System")},
         });
-    if (Common::Nextendo::OnlinePlayActive()) {
+    // As at boot: without a catalogue a Switch 1 title stays locked until the download decides.
+    const auto nextendo_catalog = Common::Nextendo::LoadCachedGameCatalog();
+    if (Common::Nextendo::OnlinePlayActive() &&
+        ((!nextendo_catalog && (title_id >> 56) != 0x04) ||
+         Common::Nextendo::IsTitleSupported(
+             nextendo_catalog.value_or(Common::Nextendo::GameCatalog{}), title_id))) {
         const auto note = ConfigureNetwork::ClockOverrideNote();
         settings_page->AddAdvancedNote(system_category, QStringLiteral("nextendo_cpu_clock_note"),
                                        note);

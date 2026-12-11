@@ -45,6 +45,7 @@ add_library(qt_common STATIC
     discord/discord.h
     render/context.h
     render/emu_thread.h render/emu_thread.cpp)
+set_target_properties(qt_common PROPERTIES AUTOGEN_ORIGIN_DEPENDS OFF)
 
 if (LICHII_TESTS)
     add_executable(game_list_patch_cache_tests

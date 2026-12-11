@@ -17,14 +17,16 @@ namespace VideoCore::FrameGen {
 
 #define FLYHIGH_FUNCTIONS(X)                                                                       \
     X(fh_last_error)                                                                               \
-    X(fh_engine_options_default)                                                                   \
+    X(fh_abi_version)                                                                              \
+    X(fh_set_gpu_priority)                                                                         \
+    X(fh_engine_options_init)                                                                      \
     X(fh_engine_create)                                                                            \
     X(fh_engine_destroy)                                                                           \
     X(fh_engine_info)                                                                              \
     X(fh_model_load)                                                                               \
     X(fh_model_destroy)                                                                            \
-    X(fh_session_options_default)                                                                  \
-    X(fh_stream_options_default)                                                                   \
+    X(fh_session_options_init)                                                                     \
+    X(fh_stream_options_init)                                                                      \
     X(fh_stream_create)                                                                            \
     X(fh_stream_destroy)                                                                           \
     X(fh_stream_next_input)                                                                        \

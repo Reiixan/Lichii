@@ -615,15 +615,20 @@ FileSys::VirtualFile LoaderMetadataFixture(const fs::path& path,
     return file;
 }
 
-// Applies `patch` to a valid archive, fixes up the TOC hash and opens the result.
+// Applies `patch` to a valid archive and fixes up the TOC hash.
 template <typename Patch>
-Loader::ResultStatus StatusAfterPatch(std::string nup, Patch&& patch) {
+FileSys::VirtualFile PatchArchive(std::string nup, Patch&& patch) {
     const u64 toc = Le(nup, 0x08, 8);
     patch(nup, toc);
     const auto hash = Sha256(std::string_view{nup}.substr(toc, Le(nup, 0x10, 8)));
     std::copy(hash.begin(), hash.end(), nup.begin() + 0x18);
     const auto data = std::vector<u8>(nup.begin(), nup.end());
-    return NupContainer{std::make_shared<FileSys::VectorVfsFile>(data, "bad.nup")}.GetStatus();
+    return std::make_shared<FileSys::VectorVfsFile>(data, "fixture.nup");
+}
+
+template <typename Patch>
+Loader::ResultStatus StatusAfterPatch(std::string nup, Patch&& patch) {
+    return NupContainer{PatchArchive(std::move(nup), std::forward<Patch>(patch))}.GetStatus();
 }
 
 } // namespace
@@ -1727,6 +1732,7 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
     bool embedded_switch2 = true;
     bool have_embedded_romfs = true;
     bool have_marked_pack = false;
+    bool have_case_collision = false;
     char expected_build = 'B';
 
     SECTION("legacy update program 0 does not replace native program 1") {}
@@ -1763,10 +1769,36 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
         have_base = false;
         expected_build = 'U';
     }
+    SECTION("a direct native standalone update boots with its own RomFS") {
+        have_base = false;
+        update_switch2 = true;
+        expected_build = 'U';
+    }
     SECTION("a legacy standalone update uses its exact native sibling") {
         have_base = false;
         embedded_id = edition_program;
         expected_build = 'E';
+    }
+    SECTION("an exact indexed path wins over another path differing only by case") {
+        have_base = false;
+        embedded_id = edition_program;
+        expected_build = 'E';
+        have_case_collision = true;
+    }
+    SECTION("a legacy base with a matching native sibling boots the Edition") {
+        base_switch2 = false;
+        embedded_id = edition_program;
+        expected_build = 'E';
+    }
+    SECTION("a legacy base ignores an unrelated native sibling") {
+        base_switch2 = false;
+        embedded_id = edition_program + 0x2000;
+        expected_build = 'U';
+    }
+    SECTION("an exact direct native update still takes precedence over a nested executable") {
+        update_switch2 = true;
+        embedded_id = edition_program;
+        expected_build = 'U';
     }
     SECTION("an embedded native program can share the standalone update's RomFS") {
         have_base = false;
@@ -1812,6 +1844,9 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
             Put(root / "updates/65536/program1/romfs/update.bin", "edition");
         }
     }
+    if (have_case_collision) {
+        write_exefs(root / "updates/65536/program0/exefs", edition_program + 0x2000, true, 'F');
+    }
     Put(root / "updates/65536/romfs/update.bin", "update");
     Put(root / "updates/65536/romfs/shared.bin", "shared");
     if (have_marked_pack) {
@@ -1824,7 +1859,15 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
     REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
 
     FileSys::RealVfsFilesystem vfs;
-    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    const auto file = have_case_collision
+                          ? PatchArchive(ReadAll(archive),
+                                         [](std::string& bytes, u64 toc) {
+                                             const auto pool = toc + Le(bytes, toc + 0x18, 8);
+                                             const auto name = bytes.find("program0", pool);
+                                             REQUIRE(name != std::string::npos);
+                                             bytes.replace(name, 8, "Program1");
+                                         })
+                          : vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
     const auto switch2_id = Core::FindSwitch2Program(file, 0, 0);
     Loader::AppLoader_NUP loader{file};
     u64 program_id{};
@@ -1856,6 +1899,10 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
     REQUIRE(loader.ReadRomFS(romfs) == Loader::ResultStatus::Success);
     const auto tree = FileSys::ExtractRomFS(romfs);
     REQUIRE(tree != nullptr);
+    if (have_base) {
+        REQUIRE(tree->GetFile("base.bin") != nullptr);
+        CHECK(Read(tree->GetFile("base.bin")) == "base");
+    }
     REQUIRE(tree->GetFile("update.bin") != nullptr);
     const auto expected_data = expected_build == 'E' && have_embedded_romfs ? "edition" : "update";
     CHECK(Read(tree->GetFile("update.bin")) == expected_data);
@@ -1873,6 +1920,153 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
         CHECK(Read(own_tree->GetFile("update.bin")) == expected_data);
         CHECK_FALSE(factory.OpenPatchedRomFSWithProgramIndex(edition_program, 2, type));
     }
+}
+
+TEST_CASE("NUP packs and boots an update with only the indexed Edition program",
+          "[nup][boot-inputs]") {
+    constexpr u64 LegacyId = 0x0100ABCD00010000ULL;
+    constexpr u64 EditionId = TitleId + 1;
+    TempDir t;
+    const auto root = t.path / "Game";
+    auto update = root / "updates/65536/program1";
+    bool include_base = false;
+    auto legacy_npdm = BootNpdm(LegacyId, false);
+    SECTION("standalone") {}
+    SECTION("beside a legacy exefs and romfs at the root") {
+        include_base = true;
+    }
+    SECTION("wrapped program index") {
+        update = root / "updates/65536/Program/1";
+    }
+    SECTION("wrapped program name") {
+        update = root / "updates/65536/program/program1";
+    }
+    SECTION("a foreign alias cannot claim the native update's package ID") {
+        include_base = true;
+        update = root / "updates/65536/program/1";
+        const auto foreign = root / "updates/65536/program1/exefs";
+        Put(foreign / "main", "foreign main");
+        Put(foreign / "main.npdm", BootNpdm(EditionId + 0x2000, true));
+    }
+    SECTION("a signature's ACI0-like bytes cannot claim the base package ID") {
+        include_base = true;
+        legacy_npdm.replace(0x120, 4, "ACI0");
+        SetLe(legacy_npdm, 0x130, LegacyId + 0x2000, 8);
+    }
+    if (include_base) {
+        Put(root / "exefs/main", "legacy main");
+        Put(root / "exefs/main.npdm", legacy_npdm);
+        Put(root / "romfs/base.bin", "base data");
+    }
+    Put(update / "ExeFS/main", "edition main");
+    Put(update / "ExeFS/main.npdm", BootNpdm(EditionId, true));
+    Put(update / "RomFS/edition.bin", "edition data");
+    CHECK(FileSys::Nup::IsLooseDump(root));
+    CHECK(FileSys::Nup::DumpRootFromMain(update / "ExeFS/main") == root);
+
+    const auto archive = t.path / "Game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    const auto base = nup.FindBasePackage();
+    REQUIRE(base.has_value() == include_base);
+    if (base) {
+        CHECK(nup.GetPackages()[*base].title_id == LegacyId);
+    }
+    const auto index = nup.FindBestUpdatePackage();
+    REQUIRE(index);
+    CHECK(nup.GetPackages()[*index].standalone_update == !include_base);
+    CHECK(nup.GetPackages()[*index].title_id == EditionId);
+    CHECK(Core::FindSwitch2Program(file, 0, 0) == EditionId);
+    Loader::AppLoader_NUP loader{file};
+    u64 id{};
+    REQUIRE(loader.ReadProgramId(id) == Loader::ResultStatus::Success);
+    CHECK(id == EditionId);
+    FileSys::VirtualFile romfs;
+    REQUIRE(loader.ReadRomFS(romfs) == Loader::ResultStatus::Success);
+    const auto tree = PackedTree(FileSys::ExtractRomFS(romfs));
+    REQUIRE(tree.contains("edition.bin"));
+    CHECK(tree.at("edition.bin") == "edition data");
+    if (include_base) {
+        REQUIRE(tree.contains("base.bin"));
+        CHECK(tree.at("base.bin") == "base data");
+    }
+}
+
+TEST_CASE("A marked NUP Edition upgrade can supply the only program RomFS",
+          "[nup][nup-content][nup-upgrade]") {
+    constexpr u64 EditionId = TitleId + 1;
+    constexpr u64 LegacyId = 0x0100ABCD00010000ULL;
+    TempDir t;
+    const auto root = t.path / "Game";
+    auto addon = root / "dlc/0100ABCD00011001/0/romfs";
+    auto program = root / "base/exefs";
+    bool native = true;
+    bool marker = true;
+    bool should_mount = false;
+
+    const auto previous_disabled = Settings::values.disabled_addons;
+    SCOPE_EXIT {
+        Settings::values.disabled_addons = previous_disabled;
+    };
+    Settings::values.disabled_addons.erase(EditionId);
+    Settings::values.disabled_addons.erase(TitleId);
+    SECTION("matching native program and marked data") {
+        should_mount = true;
+    }
+    SECTION("standalone native update and marked data") {
+        program = root / "updates/196608/exefs";
+        should_mount = true;
+    }
+    SECTION("ordinary add-on") {
+        marker = false;
+    }
+    SECTION("foreign marked add-on") {
+        addon = root / "dlc/0100ABCD00021001/0/romfs";
+    }
+    SECTION("disabled matching upgrade") {
+        Settings::values.disabled_addons[EditionId] = {"DLC"};
+    }
+    SECTION("legacy program") {
+        native = false;
+    }
+    Put(program / "main", "main");
+    Put(program / "main.npdm", BootNpdm(native ? EditionId : LegacyId, native));
+    fs::create_directories(program.parent_path() / "romfs");
+    Put(addon / "data.bin", "edition data");
+    if (marker) {
+        Put(addon / "System/AoCUpgradeVersion.txt", "120");
+    }
+
+    const auto archive = t.path / "Game.nup";
+    std::string error;
+    const auto result = FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, &error);
+    INFO(error);
+    REQUIRE(result == FileSys::Nup::PackResult::Success);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    const auto selection = nup.SelectProgram();
+    REQUIRE(selection);
+    REQUIRE_FALSE(nup.GetRomFSDir(selection->package_index));
+    Loader::AppLoader_NUP loader{file};
+    if (!should_mount) {
+        FileSys::VirtualFile romfs;
+        CHECK(loader.ReadRomFS(romfs) == Loader::ResultStatus::ErrorNoRomFS);
+        return;
+    }
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
+    FileSys::RomFSFactory factory{loader, system.GetContentProvider(),
+                                  system.GetFileSystemController()};
+    const auto tree = FileSys::ExtractRomFS(factory.OpenCurrentProcess(EditionId));
+    REQUIRE(tree);
+    REQUIRE(tree->GetFile("data.bin"));
+    CHECK(Read(tree->GetFile("data.bin")) == "edition data");
 }
 
 TEST_CASE("A native update boots over a base packed without an executable", "[nup][boot-inputs]") {
@@ -2183,4 +2377,144 @@ TEST_CASE("NUP removes temporary files that earlier runs left behind", "[nup]") 
     REQUIRE_FALSE(fs::exists(dir / "0123456789abcdef-8.tmp"));
     REQUIRE(fs::exists(dir / "fedcba9876543210-8.tmp"));
     REQUIRE(fs::exists(dir / "notes.txt"));
+}
+
+TEST_CASE("NUP mounts sibling program/1/romfs when exefs_dir already points to program/1/exefs",
+          "[nup][boot-inputs]") {
+    constexpr u64 EditionId = 0x040074F013262001ULL;
+    TempDir t;
+    const auto root = t.path / "Game";
+    const auto edition = root / "updates/65536/program/1";
+    std::string main(0x100, '\0');
+    main.replace(0, 4, "NSO0");
+    main[0x40] = 'X';
+    Put(edition / "exefs/main", main);
+    Put(edition / "exefs/main.npdm", BootNpdm(EditionId, true));
+    Put(edition / "romfs/dummy.bin", "dummy");
+
+    const auto archive = t.path / "XC3.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    // Point PackageRecord[0].exefs_dir directly at program/1/exefs while leaving romfs_dir unset,
+    // matching Switch 2 Edition NUPs packed with an indexed ExeFS pointer and no top-level RomFS.
+    FileSys::RealVfsFilesystem vfs;
+    FileSys::NupContainer packed{vfs.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    REQUIRE(packed.GetStatus() == Loader::ResultStatus::Success);
+    const auto exefs_index = packed.FindPackageSubdirectoryIndex(0, "program/1/exefs");
+    REQUIRE(exefs_index.has_value());
+
+    const auto patched = PatchArchive(ReadAll(archive), [&](std::string& bytes, u64 toc) {
+        const auto pkg0 = toc + 0x30;
+        SetLe(bytes, pkg0 + 0x0C, *exefs_index, 4);
+        SetLe(bytes, pkg0 + 0x10, 0xFFFFFFFFULL, 4);
+    });
+
+    FileSys::NupContainer container{patched};
+    REQUIRE(container.GetStatus() == Loader::ResultStatus::Success);
+    const auto selected = container.SelectProgram();
+    REQUIRE(selected.has_value());
+    CHECK(selected->program_id == EditionId);
+    CHECK(selected->embedded_program_path == "program/1");
+
+    Loader::AppLoader_NUP loader{patched};
+    u64 program_id{};
+    REQUIRE(loader.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == EditionId);
+
+    FileSys::VirtualFile romfs;
+    REQUIRE(loader.ReadRomFS(romfs) == Loader::ResultStatus::Success);
+    const auto tree = FileSys::ExtractRomFS(romfs);
+    REQUIRE(tree != nullptr);
+    REQUIRE(tree->GetFile("dummy.bin") != nullptr);
+    CHECK(Read(tree->GetFile("dummy.bin")) == "dummy");
+}
+
+TEST_CASE("Multi-program Switch 2 Edition NUP mounts distinct RomFS per program index",
+          "[nup][boot-inputs]") {
+    constexpr u64 Switch1Id = 0x010019A01E2F2000ULL;
+    constexpr u64 Program0Id = 0x040019A01E2F2000ULL;
+    constexpr u64 EditionId = 0x040019A01E2F2001ULL;
+
+    bool edition_first = true;
+    u64 program0_pkg_id = Program0Id;
+    SECTION("Switch 2 Edition base package first (0400...001, 0400...000)") {}
+    SECTION("Program 0 base package first (0400...000, 0400...001)") {
+        edition_first = false;
+    }
+    SECTION("Program 0 base package with Switch 1 ID first (0100...000, 0400...001)") {
+        edition_first = false;
+        program0_pkg_id = Switch1Id;
+    }
+
+    TempDir t;
+    const auto root = t.path / "MP4";
+    const auto write_exefs = [&](const fs::path& dir, u64 id, bool switch2, char build) {
+        std::string main(0x100, '\0');
+        main.replace(0, 4, "NSO0");
+        main[0x40] = build;
+        Put(dir / "main", main);
+        Put(dir / "main.npdm", BootNpdm(id, switch2));
+    };
+    write_exefs(root / "base/exefs", Switch1Id, false, '0');
+    Put(root / "base/romfs/StartupUI.pak", "base-rom");
+    write_exefs(root / "updates/65536/exefs", EditionId, true, '1');
+    Put(root / "updates/65536/romfs/Ounce.ndsr", "s2e-rom");
+
+    const auto archive = t.path / "MP4.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    // Convert the packed Base+Update pair into two Base packages (matching multi-program Switch 2
+    // Edition NUPs) in the requested package order.
+    const auto patched = PatchArchive(ReadAll(archive), [&](std::string& bytes, u64 toc) {
+        const auto pkg0 = toc + 0x30;
+        const auto pkg1 = pkg0 + 0x40;
+        SetLe(bytes, pkg0 + 0x00, program0_pkg_id, 8);
+        SetLe(bytes, pkg0 + 0x14, 0, 4);
+        bytes[pkg0 + 0x18] = 0; // PackageKind::Base
+        SetLe(bytes, pkg1 + 0x00, EditionId, 8);
+        SetLe(bytes, pkg1 + 0x14, 0, 4);
+        bytes[pkg1 + 0x18] = 0; // PackageKind::Base
+        if (edition_first) {
+            std::string first = bytes.substr(pkg0, 0x40);
+            std::string second = bytes.substr(pkg1, 0x40);
+            bytes.replace(pkg0, 0x40, second);
+            bytes.replace(pkg1, 0x40, first);
+        }
+    });
+
+    CHECK(Core::FindSwitch2Program(patched, 0, 0) == EditionId);
+
+    Loader::AppLoader_NUP loader{patched};
+    u64 program_id{};
+    REQUIRE(loader.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == EditionId);
+
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    system.SetFilesystem(std::make_shared<FileSys::RealVfsFilesystem>());
+    system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
+    std::array<u8, 0x20> build_id{};
+    REQUIRE(loader.ReadMainBuildId(system, build_id) == Loader::ResultStatus::Success);
+    CHECK(build_id.front() == '1');
+
+    FileSys::RomFSFactory factory{loader, system.GetContentProvider(),
+                                  system.GetFileSystemController()};
+    constexpr auto type = FileSys::ContentRecordType::Program;
+
+    const auto rom0 = factory.OpenPatchedRomFSWithProgramIndex(EditionId, 0, type);
+    REQUIRE(rom0 != nullptr);
+    const auto tree0 = FileSys::ExtractRomFS(rom0);
+    REQUIRE(tree0 != nullptr);
+    REQUIRE(tree0->GetFile("StartupUI.pak") != nullptr);
+    CHECK(Read(tree0->GetFile("StartupUI.pak")) == "base-rom");
+    CHECK(tree0->GetFile("Ounce.ndsr") == nullptr);
+
+    const auto rom1 = factory.OpenPatchedRomFSWithProgramIndex(EditionId, 1, type);
+    REQUIRE(rom1 != nullptr);
+    const auto tree1 = FileSys::ExtractRomFS(rom1);
+    REQUIRE(tree1 != nullptr);
+    REQUIRE(tree1->GetFile("Ounce.ndsr") != nullptr);
+    CHECK(Read(tree1->GetFile("Ounce.ndsr")) == "s2e-rom");
+    CHECK(tree1->GetFile("StartupUI.pak") == nullptr);
+
+    CHECK_FALSE(factory.OpenPatchedRomFSWithProgramIndex(EditionId, 2, type));
 }

@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "video_core/engines/fermi_2d.h"
 
 namespace Tegra {
@@ -15,7 +17,8 @@ public:
     explicit SoftwareBlitEngine(MemoryManager& memory_manager_);
     ~SoftwareBlitEngine();
 
-    bool Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst, Fermi2D::Config& copy_config);
+    bool Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst, Fermi2D::Config& copy_config,
+              std::pair<GPUVAddr, size_t>* written_native_range = nullptr);
 
 private:
     MemoryManager& memory_manager;

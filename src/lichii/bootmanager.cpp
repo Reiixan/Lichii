@@ -996,8 +996,10 @@ void GRenderWindow::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
 
     // The top-level window's handle is not initialized until it is shown, so we connect it here.
-    connect(window()->windowHandle(), &QWindow::screenChanged, this,
-            &GRenderWindow::OnFramebufferSizeChanged, Qt::UniqueConnection);
+    if (auto* top_window = window(); top_window != nullptr && top_window->windowHandle() != nullptr) {
+        connect(top_window->windowHandle(), &QWindow::screenChanged, this,
+                &GRenderWindow::OnFramebufferSizeChanged, Qt::UniqueConnection);
+    }
 }
 
 bool GRenderWindow::eventFilter(QObject* object, QEvent* event) {

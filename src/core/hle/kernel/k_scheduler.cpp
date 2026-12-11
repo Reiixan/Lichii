@@ -445,13 +445,26 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
         // We're starting to try to do the context switch.
         // Check if the highest priority thread is null.
         if (!highest_priority_thread) {
-            // The next thread is nullptr!
-
-            // Switch to the idle thread. Note: HOS treats idling as a special case for
-            // performance. This is not *required* for Lichii's purposes, and for singlecore
-            // compatibility, we can just move the logic that would go here into the execution
-            // of the idle thread. If we ever remove singlecore, we should implement this
-            // accurately to HOS.
+            // In multicore mode, idle directly on the per-core switch fiber instead of yielding to
+            // m_idle_thread's fiber and back on every idle/wake cycle.
+            if (kernel.IsMulticore() && !m_state.interrupt_task_runnable) {
+                SwitchThread(kernel, m_idle_thread);
+                auto& physical_core = kernel.PhysicalCore(m_core_id);
+                while (!m_state.needs_scheduling.load(std::memory_order_acquire)) {
+                    if (!physical_core.IsInterrupted()) {
+                        physical_core.Idle(kernel);
+                    }
+                    physical_core.ClearInterrupt();
+                    if (m_state.highest_priority_thread != nullptr ||
+                        m_state.interrupt_task_runnable) {
+                        break;
+                    }
+                }
+                if (physical_core.IsInterrupted()) {
+                    physical_core.ClearInterrupt();
+                }
+                goto retry;
+            }
             highest_priority_thread = m_idle_thread;
         }
 

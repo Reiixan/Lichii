@@ -21,6 +21,26 @@
 
 namespace VideoCommon {
 
+/// Bound constant buffer range passed to handle program evaluators.
+struct CbufBinding {
+    GPUVAddr address{};
+    u32 size{};
+};
+
+template <typename CbufAddress>
+GPUVAddr ResolveCbufWordAddress(CbufAddress&& cbuf_address, u32 index, u32 offset,
+                                u32 word_size = sizeof(u32)) {
+    const auto binding{cbuf_address(index)};
+    if constexpr (std::is_same_v<std::decay_t<decltype(binding)>, CbufBinding>) {
+        if (binding.address == 0 || offset > binding.size || binding.size - offset < word_size) {
+            return 0;
+        }
+        return binding.address + offset;
+    } else {
+        return binding != 0 ? binding + offset : GPUVAddr{};
+    }
+}
+
 /// The address of storage buffer `binding` of a shader as its descriptor in a constant buffer gives
 /// it; 0 when it has none. storage_alignment is the host storage buffer offset alignment: storage
 /// offsets in a handle program are relative to the buffer address aligned down to it
@@ -32,11 +52,12 @@ GPUVAddr StorageBufferBase(const Shader::Info& info, u32 binding, Memory& gpu_me
         return 0;
     }
     const auto& descriptor{info.storage_buffers_descriptors[binding]};
-    const GPUVAddr cbuf{cbuf_address(descriptor.cbuf_index)};
-    if (cbuf == 0) {
+    const GPUVAddr descriptor_addr{ResolveCbufWordAddress(
+        cbuf_address, descriptor.cbuf_index, descriptor.cbuf_offset, sizeof(u64))};
+    if (descriptor_addr == 0) {
         return 0;
     }
-    GPUVAddr base{gpu_memory.template Read<u64>(cbuf + descriptor.cbuf_offset)};
+    GPUVAddr base{gpu_memory.template Read<u64>(descriptor_addr)};
     if (base != 0 && descriptor.indirect_offset != ~0U) {
         // The table entry is read at its exact address. Only the buffer address it holds is
         // aligned down, as the shader does.
@@ -56,8 +77,8 @@ u32 EvaluateTextureHandle(const Shader::Info& info, u32 program, Memory& gpu_mem
     return Shader::EvaluateHandleProgram(
                info.handle_programs[program],
                [&](u32 index, u32 offset) -> u32 {
-                   const GPUVAddr base{cbuf_address(index)};
-                   return base != 0 ? gpu_memory.template Read<u32>(base + offset) : 0U;
+                   const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
+                   return addr != 0 ? gpu_memory.template Read<u32>(addr) : 0U;
                },
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{StorageBufferBase(info, binding, gpu_memory, cbuf_address,
@@ -93,8 +114,8 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
                 return words[word].value;
             }
         }
-        const GPUVAddr base{cbuf_address(index)};
-        const u32 value{base != 0 ? gpu_memory.template Read<u32>(base + offset) : 0U};
+        const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
+        const u32 value{addr != 0 ? gpu_memory.template Read<u32>(addr) : 0U};
         if (num_words < words.size()) {
             words[num_words++] = {index, offset, value};
         }
@@ -118,6 +139,69 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
     }
 }
 
+/// Faster variants of EvaluateTextureHandle(s) that read memory through caller-provided page-cached
+/// ReadU32 and pre-resolved StorageBase(binding) callbacks.
+template <typename CbufAddress, typename ReadU32, typename StorageBase>
+u32 EvaluateTextureHandleCached(const Shader::Info& info, u32 program, CbufAddress&& cbuf_address,
+                                ReadU32&& read_u32, StorageBase&& storage_base, u32 element = 0) {
+    return Shader::EvaluateHandleProgram(
+               info.handle_programs[program],
+               [&](u32 index, u32 offset) -> u32 {
+                   const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
+                   return addr != 0 ? read_u32(addr) : 0U;
+               },
+               [&](u32 binding, u32 offset) -> u32 {
+                   const GPUVAddr base{storage_base(binding)};
+                   return base != 0 ? read_u32(base + offset) : 0U;
+               },
+               element)
+        .value_or(0U);
+}
+
+template <typename CbufAddress, typename ReadU32, typename StorageBase, typename Output>
+void EvaluateTextureHandlesCached(const Shader::Info& info, u32 program, CbufAddress&& cbuf_address,
+                                  ReadU32&& read_u32, StorageBase&& storage_base, u32 count,
+                                  Output&& output) {
+    struct CbufWord {
+        u32 index;
+        u32 offset;
+        u32 value;
+    };
+    std::array<CbufWord, 16> words;
+    size_t num_words{};
+    std::array<GPUVAddr, Shader::Info::MAX_SSBOS> bases;
+    static_assert(Shader::Info::MAX_SSBOS <= 64);
+    u64 known_bases{};
+    const auto read_cbuf = [&](u32 index, u32 offset) -> u32 {
+        for (size_t word = 0; word < num_words; ++word) {
+            if (words[word].index == index && words[word].offset == offset) {
+                return words[word].value;
+            }
+        }
+        const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
+        const u32 value{addr != 0 ? read_u32(addr) : 0U};
+        if (num_words < words.size()) {
+            words[num_words++] = {index, offset, value};
+        }
+        return value;
+    };
+    const auto read_storage = [&](u32 binding, u32 offset) -> u32 {
+        if (binding >= bases.size()) {
+            return 0U;
+        }
+        if ((known_bases & (u64{1} << binding)) == 0) {
+            bases[binding] = storage_base(binding);
+            known_bases |= u64{1} << binding;
+        }
+        return bases[binding] != 0 ? read_u32(bases[binding] + offset) : 0U;
+    };
+    for (u32 element = 0; element < count; ++element) {
+        output(element, Shader::EvaluateHandleProgram(info.handle_programs[program], read_cbuf,
+                                                      read_storage, element)
+                            .value_or(0U));
+    }
+}
+
 /// Logs what the elements of a descriptor array of handle program results (a table of per-light
 /// shadow maps, say) hold, whenever that changes, for the first lines: how many distinct textures
 /// and which, by TIC index with the first element holding each. Off unless
@@ -125,6 +209,7 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
 class HandleTableNotes {
 public:
     [[nodiscard]] static bool Wanted() noexcept {
+        static const bool enabled = std::getenv("EDEN_NX2_HANDLE_TABLE_NOTES") != nullptr;
         return enabled && lines.load(std::memory_order_relaxed) < MAX_LINES;
     }
 
@@ -161,7 +246,6 @@ public:
 
 private:
     static constexpr int MAX_LINES = 64;
-    inline static const bool enabled{std::getenv("EDEN_NX2_HANDLE_TABLE_NOTES") != nullptr};
     inline static std::atomic<int> lines{};
     inline static std::mutex mutex;
     inline static std::unordered_map<u64, std::vector<u32>> seen;

@@ -298,8 +298,8 @@ void BufferArena::BindTransformFeedback(u32 first, std::span<const VkBuffer> buf
     Submit(Op::BindTransformFeedback, BindFeedbackBody{first}, std::span<const VertexBinding>{bindings});
 }
 
-u64 BufferArena::Now() const noexcept {
-    return enabled ? clock.Now() : scheduler.CurrentTick();
+u64 BufferArena::NowSlow() const noexcept {
+    return scheduler.CurrentTick();
 }
 
 bool BufferArena::IsFree(u64 stamp) const noexcept {
@@ -307,6 +307,19 @@ bool BufferArena::IsFree(u64 stamp) const noexcept {
         return scheduler.IsFree(stamp);
     }
     return clock.IsFree(stamp, [this](u64 tick) { return scheduler.IsFree(tick); });
+}
+
+bool BufferArena::IsFreeFastSlow(u64 stamp, u64 now) const noexcept {
+    if (!enabled) {
+        return scheduler.IsFree(stamp);
+    }
+    back_clock_stamp = now >> 6;
+    back_mapped_cache = clock.Mapped();
+    back_gpu_tick_cache = scheduler.KnownGpuTick();
+    if (stamp > back_mapped_cache) [[likely]] {
+        return false;
+    }
+    return clock.TickAt(stamp, back_mapped_cache) <= back_gpu_tick_cache;
 }
 
 std::optional<u64> BufferArena::TickOf(u64 stamp) const noexcept {

@@ -5,6 +5,7 @@
 #include <thread>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <fmt/format.h>
 #include "common/httplib.h"
 #include "common/net/net.h"
 #include "frontend_common/update_checker.h"
@@ -276,4 +277,111 @@ TEST_CASE("Release requests handle HTTP failures without throwing", "[updater]")
     const auto response =
         Common::Net::MakeRequest("http://127.0.0.1:" + std::to_string(port), "/releases");
     CHECK(response.has_value() == (status == 200));
+}
+
+namespace {
+
+constexpr std::string_view NightlyCommit = "1111111111111111111111111111111111111111";
+constexpr std::string_view OtherCommit = "2222222222222222222222222222222222222222";
+
+Common::Net::Release MakeNightly(std::string_view commit,
+                                 std::string filename = "lichii-windows-x86_64.zip") {
+    const nlohmann::json json{
+        {"tag_name", "nightly"},
+        {"name", "Lichii nightly"},
+        {"prerelease", true},
+        {"body", fmt::format("Nightly build of `nx2` at {}.", commit)},
+        {"assets",
+         {{{"browser_download_url",
+            "https://github.com/zortos293/Lichii/releases/download/nightly/" + filename}}}},
+    };
+    return Common::Net::Release::FromJson(json, "https://api.github.com", "zortos293/Lichii")
+        .value();
+}
+
+} // namespace
+
+TEST_CASE("Build-N tags are Stable and the nightly tag is Nightly", "[updater]") {
+    CHECK(UpdateChecker::ChannelOfTag("build-71") == UpdateChecker::Channel::Stable);
+    CHECK(UpdateChecker::ChannelOfTag("nightly") == UpdateChecker::Channel::Nightly);
+    CHECK_FALSE(UpdateChecker::ChannelOfTag("Nightly"));
+    CHECK_FALSE(UpdateChecker::ChannelOfTag("nightly-1"));
+    CHECK(UpdateChecker::IsReleaseBuild("nightly", "linux-x86_64"));
+    CHECK_FALSE(UpdateChecker::IsReleaseBuild("nightly", ""));
+    CHECK(UpdateChecker::IsChannelSwitch("nightly", "build-596"));
+    CHECK(UpdateChecker::IsChannelSwitch("build-596", "nightly"));
+    CHECK_FALSE(UpdateChecker::IsChannelSwitch("build-596", "build-597"));
+    CHECK_FALSE(UpdateChecker::IsChannelSwitch("nightly", "nightly"));
+}
+
+TEST_CASE("A release's commit comes from its notes, else from a SHA target", "[updater]") {
+    CHECK(MakeNightly(NightlyCommit).commit == NightlyCommit);
+
+    nlohmann::json json{{"tag_name", "build-596"},
+                        {"target_commitish", std::string{OtherCommit}},
+                        {"body", "Automatic build of `nx2` at " + std::string{NightlyCommit}}};
+    const auto from_notes = Common::Net::Release::FromJson(json, "https://api.github.com", "r");
+    REQUIRE(from_notes);
+    CHECK(from_notes->commit == NightlyCommit);
+
+    json["body"] = "Notes without a commit; a longer hex run " + std::string{NightlyCommit} + "a";
+    const auto from_target = Common::Net::Release::FromJson(json, "https://api.github.com", "r");
+    REQUIRE(from_target);
+    CHECK(from_target->commit == OtherCommit);
+
+    json["target_commitish"] = "nx2";
+    const auto unknown = Common::Net::Release::FromJson(json, "https://api.github.com", "r");
+    REQUIRE(unknown);
+    CHECK(unknown->commit.empty());
+}
+
+TEST_CASE("A nightly build is offered the nightly of another commit", "[updater]") {
+    const auto nightly = MakeNightly(NightlyCommit);
+    const auto update =
+        UpdateChecker::SelectNightly(nightly, "nightly", OtherCommit, "windows-x86_64");
+    REQUIRE(update);
+    CHECK(update->tag == "nightly");
+    CHECK_FALSE(UpdateChecker::IsChannelSwitch("nightly", update->tag));
+    CHECK_FALSE(UpdateChecker::SelectNightly(nightly, "nightly", NightlyCommit, "windows-x86_64"));
+    CHECK_FALSE(UpdateChecker::SelectNightly(nightly, "nightly", OtherCommit, "macos-arm64"));
+    CHECK_FALSE(UpdateChecker::SelectNightly(MakeNightly("unknown"), "nightly", OtherCommit,
+                                             "windows-x86_64"));
+    CHECK_FALSE(UpdateChecker::SelectNightly(nightly, "", OtherCommit, "windows-x86_64"));
+    auto other_tag = nightly;
+    other_tag.tag = "build-700";
+    CHECK_FALSE(UpdateChecker::SelectNightly(other_tag, "nightly", OtherCommit, "windows-x86_64"));
+}
+
+TEST_CASE("Switching channels offers the other channel's newest build as a switch", "[updater]") {
+    const auto nightly = MakeNightly(NightlyCommit, "lichii-linux-x86_64.tar.gz");
+    const auto to_nightly = UpdateChecker::SelectNightly(
+        nightly, "build-596", OtherCommit, "linux-x86_64", Common::Net::LinuxPackage::Archive);
+    REQUIRE(to_nightly);
+    CHECK(UpdateChecker::IsChannelSwitch("build-596", to_nightly->tag));
+    CHECK_FALSE(UpdateChecker::SelectNightly(nightly, "build-596", NightlyCommit, "linux-x86_64",
+                                             Common::Net::LinuxPackage::Archive));
+
+    // Stable never offers the nightly, and a nightly build gets the newest stable release even
+    // when its number is lower than the run that built the nightly.
+    const auto releases = std::array{
+        MakeRelease("build-596", "lichii-linux-x86_64.tar.gz"),
+        MakeRelease("build-457", "lichii-linux-x86_64.tar.gz"),
+        nightly,
+    };
+    const auto stable = UpdateChecker::SelectUpdate(releases, "nightly", "linux-x86_64",
+                                                    Common::Net::LinuxPackage::Archive);
+    REQUIRE(stable);
+    CHECK(stable->tag == "build-596");
+    CHECK(UpdateChecker::IsChannelSwitch("nightly", stable->tag));
+    CHECK_FALSE(UpdateChecker::SelectUpdate(releases, "build-596", "linux-x86_64",
+                                            Common::Net::LinuxPackage::Archive));
+}
+
+TEST_CASE("Skipping a nightly skips only that commit", "[updater]") {
+    CHECK(UpdateChecker::SkipKey(MakeNightly(NightlyCommit)) ==
+          "nightly@" + std::string{NightlyCommit});
+    CHECK(UpdateChecker::SkipKey(MakeNightly(OtherCommit)) !=
+          UpdateChecker::SkipKey(MakeNightly(NightlyCommit)));
+    CHECK(UpdateChecker::SkipKey(MakeRelease("build-596", "lichii-windows-x86_64.zip")) ==
+          "build-596");
 }

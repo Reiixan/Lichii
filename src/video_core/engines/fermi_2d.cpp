@@ -9,6 +9,7 @@
 #include "common/assert.h"
 #include "common/logging.h"
 #include "video_core/engines/fermi_2d.h"
+#include "video_core/engines/maxwell_dma.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/memory_manager.h"
 #include "video_core/rasterizer_interface.h"
@@ -163,7 +164,12 @@ void Fermi2D::Blit() {
 
     memory_manager.FlushCaching();
     if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config)) {
-        sw_blitter->Blit(src, regs.dst, config);
+        std::pair<GPUVAddr, size_t> written_native{};
+        if (sw_blitter->Blit(src, regs.dst, config, &written_native) && written_native.second > 0) {
+            memory_manager.FlushCaching();
+            rasterizer->AccessAccelerateDMA().MarkNativeLayout(written_native.first,
+                                                               written_native.second);
+        }
     }
 }
 

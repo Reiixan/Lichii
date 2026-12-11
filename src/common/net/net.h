@@ -44,6 +44,10 @@ struct Release {
     std::vector<std::string> assets;
     std::unordered_map<std::string, AssetInfo> asset_info;
 
+    // The commit the release was built from: the first full commit SHA in its notes ("Automatic
+    // build of `nx2` at <sha>."), else its target_commitish when that is one. Empty when neither.
+    std::string commit;
+
     u64 id;
     u64 published;
     bool prerelease;
@@ -81,6 +85,16 @@ struct ReleaseList {
 
 // Get the latest releases, including prereleases.
 ReleaseList GetReleases();
+
+struct ReleaseResult {
+    std::optional<Release> release;
+    // False when the request failed; status is then the HTTP status, or 0 without a response.
+    bool ok{};
+    int status{};
+};
+
+// Get the release of one tag.
+ReleaseResult GetRelease(std::string_view tag);
 
 // Get the latest releases as text.
 std::optional<std::string> GetReleasesBody();

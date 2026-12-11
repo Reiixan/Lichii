@@ -37,11 +37,12 @@
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/string_util.h"
 #include "common/swap.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
-#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/control_metadata.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 
 namespace FileSys {
@@ -1004,11 +1005,41 @@ std::optional<std::size_t> NupContainer::FindBestUpdatePackage() const {
     return best;
 }
 
+std::optional<u64> NupContainer::GetEditionProgramId(u64 title_id) {
+    const auto platform = title_id >> 56;
+    if (platform != 0x01 && platform != 0x04) {
+        return std::nullopt;
+    }
+    return 0x0400000000000000ULL |
+           (GetBaseTitleIDWithProgramIndex(title_id, 1) & 0x00FFFFFFFFFFFFFFULL);
+}
+
 std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram() {
     if (status != Loader::ResultStatus::Success) {
         return std::nullopt;
     }
-    const auto base = FindBasePackage();
+    std::optional<std::size_t> base = FindBasePackage();
+    if (base) {
+        const auto base_exefs_probe = GetExeFSDir(*base);
+        const bool base_is_switch2 =
+            base_exefs_probe && IsDirectoryExeFS(base_exefs_probe) &&
+            ProgramMetadata::ReadSwitch2ProgramId(base_exefs_probe).has_value();
+        if (!base_is_switch2) {
+            if (const auto expected_id = GetEditionProgramId(packages[*base].title_id)) {
+                for (std::size_t i = 0; i < packages.size(); ++i) {
+                    if (i == *base || packages[i].kind != PackageKind::Base) {
+                        continue;
+                    }
+                    auto exefs = GetExeFSDir(i);
+                    if (exefs && IsDirectoryExeFS(exefs) &&
+                        ProgramMetadata::ReadSwitch2ProgramId(exefs) == expected_id) {
+                        base = i;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     const auto update = FindBestUpdatePackage();
     auto base_exefs = base ? GetExeFSDir(*base) : nullptr;
     auto update_exefs = update ? GetExeFSDir(*update) : nullptr;
@@ -1018,62 +1049,82 @@ std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram() {
         }
         return ProgramSelection{*base, std::move(base_exefs), packages[*base].title_id};
     };
-    if (!update_exefs) {
+    if (!update) {
         return select_base();
     }
 
     const auto update_id = packages[*update].title_id;
-    if (!base_exefs && (update_id >> 56) == 0x01) {
-        if (auto embedded = GetPackageSubdirectory(*update, "program1/exefs");
-            embedded && IsDirectoryExeFS(embedded)) {
-            ProgramMetadata metadata;
-            const auto expected_id =
-                0x0400000000000000ULL |
-                (GetBaseTitleIDWithProgramIndex(update_id, 1) & 0x00FFFFFFFFFFFFFFULL);
-            if (metadata.Load(embedded->GetFile("main.npdm")) == Loader::ResultStatus::Success &&
-                metadata.IsSwitch2() && metadata.GetTitleID() == expected_id) {
-                return ProgramSelection{*update, std::move(embedded), expected_id, expected_id};
+    const auto base_npdm = base_exefs ? base_exefs->GetFile("main.npdm") : nullptr;
+    ProgramMetadata base_metadata;
+    const bool have_base_metadata =
+        base_npdm && base_metadata.Load(base_npdm) == Loader::ResultStatus::Success;
+    const auto base_id = have_base_metadata ? base_metadata.GetTitleID()
+                         : base             ? packages[*base].title_id
+                                            : 0;
+
+    const bool have_update_exefs = update_exefs && IsDirectoryExeFS(update_exefs);
+    ProgramMetadata update_metadata;
+    const bool have_update_metadata =
+        have_update_exefs &&
+        update_metadata.Load(update_exefs->GetFile("main.npdm")) == Loader::ResultStatus::Success;
+    if (const auto expected_id = GetEditionProgramId(update_id);
+        expected_id && (!have_update_metadata || !update_metadata.IsSwitch2())) {
+        const auto legacy_id = GetBaseTitleID(GetSwitch1ApplicationID(*expected_id));
+        const bool compatible_base =
+            (!base_exefs && base_id == 0) || base_id == expected_id ||
+            (base_id == legacy_id && (!have_base_metadata || !base_metadata.IsSwitch2()));
+        const bool compatible_update =
+            !have_update_metadata || update_metadata.GetTitleID() == legacy_id;
+        if (compatible_base && compatible_update) {
+            for (const auto path : EditionProgramPaths) {
+                auto embedded = GetPackageSubdirectory(*update, fmt::format("{}/exefs", path));
+                if (embedded && IsDirectoryExeFS(embedded) &&
+                    ProgramMetadata::ReadSwitch2ProgramId(embedded) == expected_id) {
+                    return ProgramSelection{*update, std::move(embedded), *expected_id, path};
+                }
             }
         }
     }
 
-    if (!IsDirectoryExeFS(update_exefs)) {
+    if (!update_exefs) {
+        return select_base();
+    }
+    if (!have_update_exefs) {
         return std::nullopt;
     }
 
     auto program_id = base_exefs ? packages[*base].title_id : update_id;
-    if (base) {
-        ProgramMetadata base_metadata;
-        ProgramMetadata update_metadata;
-        const auto base_npdm = base_exefs ? base_exefs->GetFile("main.npdm") : nullptr;
-        const bool have_base_metadata =
-            base_npdm && base_metadata.Load(base_npdm) == Loader::ResultStatus::Success;
-        const auto base_id =
-            have_base_metadata ? base_metadata.GetTitleID() : packages[*base].title_id;
-        if (update_metadata.Load(update_exefs->GetFile("main.npdm")) ==
-            Loader::ResultStatus::Success) {
-            const auto executable_id = update_metadata.GetTitleID();
-            if (have_base_metadata && base_metadata.IsSwitch2() && !update_metadata.IsSwitch2() &&
-                (executable_id >> 56) == 0x01 && executable_id == GetBaseTitleID(executable_id) &&
-                GetSwitch1ApplicationID(base_id) == executable_id + 1) {
-                return select_base();
+    if (have_update_metadata) {
+        const auto executable_id = update_metadata.GetTitleID();
+        if (have_base_metadata && base_metadata.IsSwitch2() && !update_metadata.IsSwitch2() &&
+            (executable_id >> 56) == 0x01 && executable_id == GetBaseTitleID(executable_id) &&
+            GetSwitch1ApplicationID(base_id) == executable_id + 1) {
+            return select_base();
+        }
+        if (update_metadata.IsSwitch2()) {
+            const bool matching_edition =
+                (!have_base_metadata || !base_metadata.IsSwitch2()) && (base_id >> 56) == 0x01 &&
+                base_id == GetBaseTitleID(base_id) && (executable_id >> 56) == 0x04 &&
+                GetSwitch1ApplicationID(executable_id) == base_id + 1;
+            // A base packed without an ExeFS or NPDM has title ID 0 and claims no program.
+            const bool base_claims_no_program = !base_exefs && base_id == 0;
+            if (base && !base_claims_no_program && executable_id != base_id && !matching_edition) {
+                return std::nullopt;
             }
-            if (update_metadata.IsSwitch2()) {
-                const bool matching_edition =
-                    (!have_base_metadata || !base_metadata.IsSwitch2()) &&
-                    (base_id >> 56) == 0x01 && base_id == GetBaseTitleID(base_id) &&
-                    (executable_id >> 56) == 0x04 &&
-                    GetSwitch1ApplicationID(executable_id) == base_id + 1;
-                // A base packed without an ExeFS or NPDM has title ID 0 and claims no program.
-                const bool base_claims_no_program = !base_exefs && base_id == 0;
-                if (!base_claims_no_program && executable_id != base_id && !matching_edition) {
-                    return std::nullopt;
-                }
-                program_id = executable_id;
+            program_id = executable_id;
+        }
+    }
+    std::string_view embedded_path{};
+    if (packages[*update].romfs_dir == NoDir && packages[*update].exefs_dir != NoDir) {
+        for (const auto path : EditionProgramPaths) {
+            if (FindPackageSubdirectoryIndex(*update, fmt::format("{}/exefs", path)) ==
+                packages[*update].exefs_dir) {
+                embedded_path = path;
+                break;
             }
         }
     }
-    return ProgramSelection{*update, std::move(update_exefs), program_id};
+    return ProgramSelection{*update, std::move(update_exefs), program_id, embedded_path};
 }
 
 std::optional<std::size_t> NupContainer::FindUpgradePack(u64 program_id) {
@@ -1303,9 +1354,10 @@ VirtualDir NupContainer::GetPackageDir(std::size_t package_index) {
     return BuildPackageDir(packages[package_index].root_dir, false);
 }
 
-VirtualDir NupContainer::GetPackageSubdirectory(std::size_t package_index, std::string_view path) {
+std::optional<u32> NupContainer::FindPackageSubdirectoryIndex(std::size_t package_index,
+                                                              std::string_view path) const {
     if (status != Loader::ResultStatus::Success || package_index >= packages.size()) {
-        return nullptr;
+        return std::nullopt;
     }
     u32 index = packages[package_index].root_dir;
     while (!path.empty()) {
@@ -1314,19 +1366,33 @@ VirtualDir NupContainer::GetPackageSubdirectory(std::size_t package_index, std::
         const auto& directory = dirs[index];
         const auto child_dirs =
             std::span{children}.subspan(directory.first_child, directory.child_count);
-        const auto child = std::ranges::find_if(child_dirs, [this, name](u32 entry) {
+        auto child = std::ranges::find_if(child_dirs, [this, name](u32 entry) {
             return entry < dirs.size() && dirs[entry].name == name;
         });
         if (child == child_dirs.end()) {
-            return nullptr;
+            const auto lower = Common::ToLower(name);
+            child = std::ranges::find_if(child_dirs, [this, &lower](u32 entry) {
+                return entry < dirs.size() && Common::ToLower(dirs[entry].name) == lower;
+            });
+        }
+        if (child == child_dirs.end()) {
+            return std::nullopt;
         }
         index = *child;
         if (separator == std::string_view::npos) {
-            return BuildPackageDir(index, false);
+            return index;
         }
         path.remove_prefix(separator + 1);
     }
-    return nullptr;
+    return std::nullopt;
+}
+
+VirtualDir NupContainer::GetPackageSubdirectory(std::size_t package_index, std::string_view path) {
+    const auto index = FindPackageSubdirectoryIndex(package_index, path);
+    if (!index) {
+        return nullptr;
+    }
+    return BuildPackageDir(*index, false);
 }
 
 VirtualDir NupContainer::MergeShadowDirs(const VirtualDir& base, const VirtualDir& overlay) {

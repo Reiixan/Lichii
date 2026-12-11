@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: read
     outputs:
       build: ${{ steps.files.outputs.build }}
@@ -31,6 +32,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
         run: |
           build=true
           arm=false
@@ -40,6 +42,13 @@ jobs:
               build=false
             fi
             if printf '%s\n' "$files" | grep -qE '^(src/core/arm/|src/core/memory\.(cpp|h)$|src/tests/core/arm_cpu_guest)'; then
+              arm=true
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename')
+            # GitHub's compare API caps the returned file list at 300 entries; fall back to
+            # running ARM checks when truncated so an ARM/memory change past 300 isn't missed.
+            if [ "$(printf '%s\n' "$files" | wc -l)" -ge 300 ] || printf '%s\n' "$files" | grep -qE '^(src/core/arm/|src/core/memory\.(cpp|h)$|src/tests/core/arm_cpu_guest)'; then
               arm=true
             fi
           fi
@@ -68,32 +77,112 @@ jobs:
       - name: Test release retests against a local API fixture
         run: python3 -B tools/ci/test_release_retest.py
 
+      - name: Test the nightly check and publish scripts against a fake gh
+        run: python3 -B tools/ci/test_nightly.py
+
+      - name: Test CMake feature probe cache extractor
+        run: python3 -B tools/ci/test_cmake_probe_cache.py
+
+      - name: Restore apt packages
+        id: apt-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: apt-build-check-linux-v1-${{ github.run_id }}
+          restore-keys: |
+            apt-build-check-linux-v1-
+
       - name: Install Linux dependencies
         run: |
+          mkdir -p "$RUNNER_TEMP/apt-archives/partial"
+          echo "APT_DEBS_RESTORED=$(find "$RUNNER_TEMP/apt-archives" -maxdepth 1 -name '*.deb' | wc -l)" >> "$GITHUB_ENV"
+          echo "Dir::Cache::Archives \"$RUNNER_TEMP/apt-archives\";" |
+            sudo tee /etc/apt/apt.conf.d/90lichii-archives > /dev/null
           sudo apt-get update
+          # Qt 6.8.3 is installed separately, Boost 1.92 is bundled via CPM, and the runner image
+          # already ships CMake 4.x in /usr/local/bin.
           sudo apt-get install -y --no-install-recommends \
-            autoconf gcc-13 g++-13 git glslang-tools libglu1-mesa-dev \
+            autoconf gcc-13 g++-13 git glslang-tools libglu1-mesa-dev libegl-dev \
+            libdbus-1-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libpulse-dev libtool libudev-dev libxkbcommon-x11-0 \
-            mesa-common-dev nasm ninja-build qt6-base-private-dev \
-            qt6-charts-dev qt6-tools-dev libavfilter-dev libavcodec-dev \
-            libswscale-dev pkg-config zlib1g-dev libva-dev libvdpau-dev \
-            spirv-tools spirv-headers libusb-1.0-0-dev \
-            libboost-dev libboost-fiber-dev libboost-context-dev \
-            libopus-dev libasound2-dev ccache pipx mesa-vulkan-drivers \
+            mesa-common-dev mold nasm ninja-build \
+            libavfilter-dev libavcodec-dev libswscale-dev pkg-config zlib1g-dev \
+            libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
+            libopus-dev libasound2-dev ccache mesa-vulkan-drivers \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
-          pipx install cmake==4.4.4
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          cmake --version
+
+      - name: Drop superseded apt packages
+        if: github.ref == 'refs/heads/nx2'
+        id: apt-trim
+        run: |
+          if [ "$(find "$RUNNER_TEMP/apt-archives" -maxdepth 1 -name '*.deb' | wc -l)" = "$APT_DEBS_RESTORED" ]; then
+            echo "save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sudo apt-get autoclean
+          sudo rm -rf "$RUNNER_TEMP/apt-archives/partial" "$RUNNER_TEMP/apt-archives/lock"
+          sudo chown -R "$USER" "$RUNNER_TEMP/apt-archives"
+          echo "save=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save apt packages
+        if: steps.apt-trim.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: ${{ steps.apt-cache.outputs.cache-primary-key }}
+
+      - name: Restore Qt cache
+        id: qt-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-6.8.3-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Install Qt
+        if: steps.qt-cache.outputs.cache-hit != 'true'
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
         with:
           version: "6.8.3"
           host: linux
           target: desktop
           arch: linux_gcc_64
-          modules: qtcharts qtimageformats
-          cache: true
+          dir: ${{ runner.temp }}
+          modules: qtimageformats
+          cache: false
+
+      - name: Save Qt cache
+        if: github.ref == 'refs/heads/nx2' && steps.qt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Configure Qt environment
+        run: |
+          qt_root="$RUNNER_TEMP/Qt/6.8.3/gcc_64"
+          test -d "$qt_root/lib/cmake/Qt6"
+          {
+            echo "QT_ROOT_DIR=$qt_root"
+            echo "Qt6_DIR=$qt_root"
+            echo "QT_PLUGIN_PATH=$qt_root/plugins"
+            echo "LD_LIBRARY_PATH=$qt_root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$qt_root/bin" >> "$GITHUB_PATH"
+
+      - name: Read runner image version
+        id: runner-env
+        run: echo "image_version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CMake feature probes
+        id: probe-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/cmake-probes.cmake
+          key: cmake-probes-v1-build-check-linux-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/ci/cmake_probe_cache.py') }}
 
       # Objects are keyed by content, so nx2's newest cache always helps;
       # keying it on cpmfile.json threw the whole cache away whenever a dependency changed.
@@ -109,7 +198,11 @@ jobs:
 
       - name: Configure production and tests
         run: |
-          cmake -S . -B build -G Ninja \
+          probe_args=()
+          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
+            probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
+          fi
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc-13 \
             -DCMAKE_CXX_COMPILER=g++-13 \
@@ -128,7 +221,22 @@ jobs:
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=ON \
             -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_FASTER_LINKER=ON \
             -DUSE_CCACHE=ON
+
+      - name: Export CMake feature probes
+        if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
+        run: |
+          if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then py=python; else py=python3; fi
+          "$py" tools/ci/cmake_probe_cache.py build/CMakeCache.txt "$RUNNER_TEMP/cmake-probes.cmake"
+
+      - name: Save CMake feature probes
+        if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/cmake-probes.cmake
+          key: ${{ steps.probe-cache.outputs.cache-primary-key }}
 
       - name: Build production and tests
         run: |
@@ -184,7 +292,10 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: tools/ci/prune-caches.sh '^gcc13-qt683-${{ runner.os }}-' 'gcc13-qt683-${{ runner.os }}-${{ github.sha }}'
+        run: |
+          tools/ci/prune-caches.sh '^gcc13-qt683-${{ runner.os }}-' 'gcc13-qt683-${{ runner.os }}-${{ github.sha }}'
+          tools/ci/prune-caches.sh '^apt-build-check-linux-v[0-9]+-' '${{ steps.apt-cache.outputs.cache-primary-key }}'
+          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-build-check-linux-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
 
   linux-arm64-nce:
     name: Linux ARM64 NCE build and synthetic guests
@@ -192,6 +303,9 @@ jobs:
     if: needs.changes.outputs.build == 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'capy/nce-') || needs.changes.outputs.arm == 'true')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1G
@@ -209,11 +323,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             autoconf g++-13 git glslang-tools libpulse-dev libtool libudev-dev \
-            ninja-build libavfilter-dev libavcodec-dev libswscale-dev pkg-config \
+            mold ninja-build libavfilter-dev libavcodec-dev libswscale-dev pkg-config \
             zlib1g-dev libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
-            libboost-dev libboost-fiber-dev libboost-context-dev libopus-dev libasound2-dev ccache pipx
-          pipx install cmake==4.4.4
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            libopus-dev libasound2-dev ccache
+          cmake --version
 
       - name: Restore ARM64 dependencies and compiler objects
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
@@ -242,11 +355,16 @@ jobs:
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DVulkanHeaders_FORCE_BUNDLED=ON \
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
+            -DUSE_FASTER_LINKER=ON \
             -DUSE_CCACHE=ON
 
       - name: Build and run NCE and JIT tests
         run: |
+          ccache --zero-stats
+          start=$(date +%s)
           cmake --build build --parallel "$(nproc)" --target config_tests arm_cpu_guest_tests
+          ccache --show-stats
+          ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
           ctest --test-dir build --output-on-failure --no-tests=error -R '^config_tests$|^arm_cpu_guest_'
 
       - name: Compare native dispatch with Dynarmic
@@ -255,14 +373,23 @@ jobs:
             build/bin/arm_cpu_guest_tests "$backend" --benchmark
           done
 
+      # Only nx2 saves and prunes: saving per-PR entries filled ~3 GB of the 10 GB repo cache
+      # budget and evicted the release builds' caches.
       - name: Save ARM64 dependencies and compiler objects
-        if: ${{ !cancelled() }}
+        if: github.ref == 'refs/heads/nx2' && !cancelled()
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
             .cache/cpm
             .ccache
           key: gcc13-arm64-nce-${{ github.sha }}
+
+      - name: Delete superseded ARM64 caches
+        if: github.ref == 'refs/heads/nx2' && !cancelled()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/prune-caches.sh '^gcc13-arm64-nce-' 'gcc13-arm64-nce-${{ github.sha }}'
 
   macos-arm64-hypervisor:
     name: Apple Silicon Hypervisor build and signing
@@ -280,11 +407,13 @@ jobs:
         env:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
+          HOMEBREW_NO_ANALYTICS: 1
         run: |
           test "$(uname -m)" = arm64
-          brew install autoconf automake boost cmake ffmpeg fmt glslang hidapi libtool \
-            libusb lz4 molten-vk ninja nlohmann-json openssl pkg-config sdl3 speexdsp \
-            spirv-tools vulkan-loader zlib zstd
+          brew install boost cmake ffmpeg fmt glslang libusb lz4 ninja \
+            nlohmann-json openssl pkg-config sdl3 spirv-tools vulkan-loader zlib
 
       - name: Configure headless build and tests
         run: |
@@ -333,38 +462,105 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP
+            Set-MpPreference -DisableRealtimeMonitoring $true
+          } catch {
+            Write-Host "Skipping Defender tuning: $_"
+          }
+
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+
+      - name: Restore LLVM cache
+        id: llvm-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-win64-v1-${{ hashFiles('tools/windows/install-llvm.ps1') }}
 
       # The release job's compiler; ThinLTO is left to the release build to keep this job short.
       - name: Install LLVM
         shell: pwsh
         run: ./tools/windows/install-llvm.ps1
 
+      - name: Save LLVM cache
+        if: github.ref == 'refs/heads/nx2' && steps.llvm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
+      - name: Restore Qt cache
+        id: qt-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-6.8.3-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install Qt
+        if: steps.qt-cache.outputs.cache-hit != 'true'
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
         with:
           version: "6.8.3"
           host: windows
           target: desktop
           arch: win64_msvc2022_64
-          modules: qtcharts qtimageformats
-          cache: true
+          dir: ${{ runner.temp }}
+          modules: qtimageformats
+          cache: false
+
+      - name: Save Qt cache
+        if: github.ref == 'refs/heads/nx2' && steps.qt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Configure Qt environment
+        shell: pwsh
+        run: |
+          $qtRoot = Join-Path $env:RUNNER_TEMP 'Qt/6.8.3/msvc2022_64'
+          if (-not (Test-Path (Join-Path $qtRoot 'lib/cmake/Qt6') -PathType Container)) {
+            throw "Qt installation missing at $qtRoot"
+          }
+          $qtRootFwd = $qtRoot.Replace('\', '/')
+          "QT_ROOT_DIR=$qtRootFwd" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "Qt6_DIR=$qtRootFwd" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "QT_PLUGIN_PATH=$qtRootFwd/plugins" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          (Join-Path $qtRoot 'bin') | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - name: Install ccache
         shell: pwsh
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'ccache.zip'
-          Invoke-WebRequest -OutFile $zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download ccache" }
           if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne '6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84') {
               throw 'ccache checksum mismatch'
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
           Join-Path $env:RUNNER_TEMP 'ccache-4.14.2-windows-x86_64' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
-      - name: Install Vulkan SDK
+      - name: Install glslang
         shell: pwsh
-        run: ./tools/windows/install-vulkan-sdk.ps1
+        run: ./tools/windows/install-glslang.ps1
+
+      - name: Read runner image version
+        id: runner-env
+        run: echo "image_version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CMake feature probes
+        id: probe-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/cmake-probes.cmake
+          key: cmake-probes-v1-build-check-windows-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/windows/install-llvm.ps1', 'tools/ci/cmake_probe_cache.py') }}
 
       # Restore and save separately so a test failure still keeps the compiled objects.
       - name: Restore dependencies and compiler objects
@@ -378,28 +574,47 @@ jobs:
             clang-cl-ccache-qt683-${{ runner.os }}-
 
       - name: Configure production and tests
-        run: >-
-          cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          "-DCMAKE_C_COMPILER=$LLVM_ROOT/bin/clang-cl.exe"
-          "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe"
-          "-DCMAKE_LINKER=$LLVM_ROOT/bin/lld-link.exe"
-          "-DCMAKE_AR=$LLVM_ROOT/bin/llvm-lib.exe"
-          "-DCMAKE_C_FLAGS=-DWIN32 -D_WINDOWS -DNOMINMAX"
-          "-DCMAKE_CXX_FLAGS=-DWIN32 -D_WINDOWS -EHsc -DNOMINMAX"
-          -DENABLE_WERROR=ON
-          -DBUILD_TESTING=ON
-          -DLICHII_TESTS=ON
-          -DENABLE_QT=ON
-          -DENABLE_QT_TRANSLATION=ON
-          -DLICHII_CMD=ON
-          -DLICHII_ROOM=OFF
-          -DLICHII_ROOM_STANDALONE=OFF
-          -DLICHII_USE_BUNDLED_QT=OFF
-          -DLICHII_USE_BUNDLED_SDL3=ON
-          -DENABLE_UPDATE_CHECKER=ON
-          -DUSE_DISCORD_PRESENCE=OFF
-          -DUSE_CCACHE=ON
+        run: |
+          probe_args=()
+          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
+            probe_args=(-C "$(cygpath -m "$RUNNER_TEMP/cmake-probes.cmake")")
+          fi
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_C_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
+            "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
+            "-DCMAKE_LINKER=$LLVM_ROOT/bin/lld-link.exe" \
+            "-DCMAKE_AR=$LLVM_ROOT/bin/llvm-lib.exe" \
+            "-DCMAKE_C_FLAGS=-DWIN32 -D_WINDOWS -DNOMINMAX" \
+            "-DCMAKE_CXX_FLAGS=-DWIN32 -D_WINDOWS -EHsc -DNOMINMAX" \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
+            -DENABLE_WERROR=ON \
+            -DBUILD_TESTING=ON \
+            -DLICHII_TESTS=ON \
+            -DENABLE_QT=ON \
+            -DENABLE_QT_TRANSLATION=ON \
+            -DLICHII_CMD=ON \
+            -DLICHII_ROOM=OFF \
+            -DLICHII_ROOM_STANDALONE=OFF \
+            -DLICHII_USE_BUNDLED_QT=OFF \
+            -DLICHII_USE_BUNDLED_SDL3=ON \
+            -DENABLE_UPDATE_CHECKER=ON \
+            -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_CCACHE=ON
+
+      - name: Export CMake feature probes
+        if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
+        run: |
+          if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then py=python; else py=python3; fi
+          "$py" tools/ci/cmake_probe_cache.py build/CMakeCache.txt "$RUNNER_TEMP/cmake-probes.cmake"
+
+      - name: Save CMake feature probes
+        if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/cmake-probes.cmake
+          key: ${{ steps.probe-cache.outputs.cache-primary-key }}
 
       # The install script pins clang-cl by checksum, so it identifies the compiler without hashing
       # the binary on every call.
@@ -452,4 +667,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: tools/ci/prune-caches.sh '^clang-cl-ccache-qt683-${{ runner.os }}-' 'clang-cl-ccache-qt683-${{ runner.os }}-${{ github.sha }}'
+        run: |
+          tools/ci/prune-caches.sh '^clang-cl-ccache-qt683-${{ runner.os }}-' 'clang-cl-ccache-qt683-${{ runner.os }}-${{ github.sha }}'
+          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-build-check-windows-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          tools/ci/prune-caches.sh '^llvm-win64-v[0-9]+-' '${{ steps.llvm-cache.outputs.cache-primary-key }}'

@@ -199,6 +199,27 @@ public:
         dirty_words_mask = words_mask;
         key_dirty = key;
     }
+    /// Inline single-register accumulation for fused state-register write loops.
+    void NoteUncheckedInto(u32 index, u64& words_mask, u64& key) noexcept {
+        const u32 word = index >> 6;
+        const u64 bit = u64{1} << (index & 63);
+        const u64 masked = WatchMask[word] & bit;
+        if (masked != 0) {
+            dirty[word] |= masked;
+            words_mask |= u64{1} << word;
+            key |= key_mask[word] & bit;
+        }
+    }
+    [[nodiscard]] u64 DirtyWordsMask() const noexcept {
+        return dirty_words_mask;
+    }
+    [[nodiscard]] u64 KeyDirty() const noexcept {
+        return key_dirty;
+    }
+    void CommitNoted(u64 words_mask, u64 key) noexcept {
+        dirty_words_mask = words_mask;
+        key_dirty = key;
+    }
     void NoteBind(size_t stage, u32 slot) noexcept;
 
     /// At a draw: what the view needs to match the engine now. With `events` (unlend) the flags

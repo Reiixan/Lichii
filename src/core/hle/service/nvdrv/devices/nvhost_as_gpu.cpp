@@ -295,15 +295,37 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
 }
 
 void nvhost_as_gpu::Nx2Unmap(u64 gpu_address, u64 size) {
+    DAddr sparse_device{};
     {
         std::scoped_lock lock(mutex);
         if (!gmmu) {
             return;
         }
+        if (size != 0) {
+            auto it = nx2_sparse_ranges.upper_bound(gpu_address);
+            if (it != nx2_sparse_ranges.begin()) {
+                --it;
+                const auto& [start, range] = *it;
+                const auto& [region_size, device_address] = range;
+                if (size <= region_size && gpu_address - start <= region_size - size) {
+                    sparse_device = device_address + (gpu_address - start);
+                }
+            }
+        }
     }
     // The GPU thread may still be running command lists that use the range. Outside `mutex`, as
-    // Nx2Map's GPU-thread work.
-    system.GPU().RunInOrder([gmmu = gmmu.get(), gpu_address, size] { gmmu->Unmap(gpu_address, size); });
+    // Nx2Map's GPU-thread work. If the unmapped range lies inside an active sparse region (for
+    // example an unmapped 216 tile over a lazily-backed GPU-only region), restore the sparse
+    // region's zero-reading device mapping instead of leaving an unmapped GMMU hole.
+    if (sparse_device != 0) {
+        system.GPU().MapInOrder(
+            gpu_address, size, [gmmu = gmmu.get(), gpu_address, sparse_device, size] {
+                gmmu->Map(gpu_address, sparse_device, size, Tegra::PTEKind::PITCH, false);
+            });
+    } else {
+        system.GPU().RunInOrder(
+            [gmmu = gmmu.get(), gpu_address, size] { gmmu->Unmap(gpu_address, size); });
+    }
     LOG_DEBUG(Service_NVDRV, "Switch 2 GPU unmapping {:#x}+{:#x}", gpu_address, size);
 }
 

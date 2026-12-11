@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -306,6 +307,12 @@ public:
      * @return ResultStatus result of function
      */
     virtual ResultStatus ReadRomFS(FileSys::VirtualFile& out_file) {
+        return ResultStatus::ErrorNotImplemented;
+    }
+
+    /// Reads additional per-program RomFS images bundled in the container, keyed by program ID.
+    virtual ResultStatus ReadProgramRomFS(
+        [[maybe_unused]] std::unordered_map<u64, FileSys::VirtualFile>& out_files) {
         return ResultStatus::ErrorNotImplemented;
     }
 

@@ -372,7 +372,7 @@ void RealVfsFilesystem::CloseCachedReferenceLocked(std::unique_lock<std::mutex>&
             CloseReferenceLocked(*ref);
             return;
         }
-        const auto keep_alive = it->second.file.lock();
+        auto keep_alive = it->second.file.lock();
         if (!keep_alive) {
             CloseReferenceLocked(*ref);
             return;
@@ -385,6 +385,9 @@ void RealVfsFilesystem::CloseCachedReferenceLocked(std::unique_lock<std::mutex>&
         if (ref->file) {
             CloseReferenceLocked(*ref);
         }
+        lk.unlock();
+        keep_alive.reset();
+        lk.lock();
     }
 }
 

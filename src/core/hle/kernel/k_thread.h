@@ -254,16 +254,22 @@ public:
     /// Sets the value of the TPIDR_EL0 Read/Write system register for this thread.
     void SetTpidrEl0(u64 value) {
         m_thread_context.tpidr = value;
+        m_context_gen.fetch_add(1, std::memory_order_release);
     }
 
     void CloneFpuStatus(KernelCore& kernel);
 
     Svc::ThreadContext& GetContext() {
+        m_context_gen.fetch_add(1, std::memory_order_release);
         return m_thread_context;
     }
 
     const Svc::ThreadContext& GetContext() const {
         return m_thread_context;
+    }
+
+    u64 GetContextGen() const noexcept {
+        return m_context_gen.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<Common::Fiber>& GetHostContext();
@@ -943,6 +949,7 @@ private:
     bool m_is_kernel_address_key{};
     StackParameters m_stack_parameters{};
     std::atomic<bool> m_context_guard{false};
+    std::atomic<u64> m_context_gen{1};
 
     // For emulation
     std::shared_ptr<Common::Fiber> m_host_context{};

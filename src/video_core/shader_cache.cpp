@@ -231,7 +231,7 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
             ? (static_cast<u64>(shader_config.reserved[0] & 0xff) << 32) | shader_config.reserved[1]
             : base_addr + shader_config.offset};
         const size_t cache_idx =
-            static_cast<size_t>(((shader_addr >> 6) * 0x9E3779B97F4A7C15ULL) >> 57);
+            static_cast<size_t>(((shader_addr >> 6) * 0x9E3779B97F4A7C15ULL) >> 54);
         StageAddrEntry& cache_entry = stage_addr_cache[cache_idx];
         const ShaderInfo* shader_info =
             (cache_entry.info != nullptr && cache_entry.gpu_addr == shader_addr)

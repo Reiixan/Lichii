@@ -128,6 +128,9 @@ public:
     /// Returns the current CNTPCT tick value.
     u64 GetClockTicks() const;
 
+    /// Returns the CNTPCT tick value `ahead` from now, scaled as GetClockTicks scales it.
+    u64 GetClockTicksIn(std::chrono::nanoseconds ahead) const;
+
 #if defined(ARCHITECTURE_x86_64)
     void ConfigureInlineCntpct(bool supported);
     void RefreshInlineCntpct();

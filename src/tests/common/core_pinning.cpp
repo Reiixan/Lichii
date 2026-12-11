@@ -82,14 +82,18 @@ u32 CoreOf(const std::vector<LogicalProcessor>& processors, u32 id) {
 void CheckSkipped(const Common::GpuThreadPinning& plan) {
     CHECK(plan.front.empty());
     CHECK(plan.back.empty());
+    CHECK(plan.render.empty());
     CHECK(plan.guest.empty());
+    CHECK(!plan.render_core_dedicated);
 }
 
-// Front and back each own one whole core, and no guest processor is an SMT sibling of either.
+// Front, back, and (when dedicated) render each own one whole core, and no guest processor is an
+// SMT sibling of any of them.
 void CheckCoresAreDedicated(const std::vector<LogicalProcessor>& processors,
                             const Common::GpuThreadPinning& plan) {
     REQUIRE(!plan.front.empty());
     REQUIRE(!plan.back.empty());
+    REQUIRE(!plan.render.empty());
     const u32 front_core = CoreOf(processors, plan.front.front());
     const u32 back_core = CoreOf(processors, plan.back.front());
     CHECK(front_core != back_core);
@@ -99,9 +103,24 @@ void CheckCoresAreDedicated(const std::vector<LogicalProcessor>& processors,
     for (const u32 id : plan.back) {
         CHECK(CoreOf(processors, id) == back_core);
     }
-    for (const u32 id : plan.guest) {
-        CHECK(CoreOf(processors, id) != front_core);
-        CHECK(CoreOf(processors, id) != back_core);
+    if (plan.render_core_dedicated) {
+        const u32 render_core = CoreOf(processors, plan.render.front());
+        CHECK(render_core != front_core);
+        CHECK(render_core != back_core);
+        for (const u32 id : plan.render) {
+            CHECK(CoreOf(processors, id) == render_core);
+        }
+        for (const u32 id : plan.guest) {
+            CHECK(CoreOf(processors, id) != front_core);
+            CHECK(CoreOf(processors, id) != back_core);
+            CHECK(CoreOf(processors, id) != render_core);
+        }
+    } else {
+        CHECK(plan.render == plan.guest);
+        for (const u32 id : plan.guest) {
+            CHECK(CoreOf(processors, id) != front_core);
+            CHECK(CoreOf(processors, id) != back_core);
+        }
     }
 }
 
@@ -111,9 +130,11 @@ TEST_CASE("Core pinning: 8 cores, 16 threads", "[common][core_pinning]") {
     const auto processors = Uniform(8, 2);
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 8);
+    CHECK(plan.render_core_dedicated);
     CHECK(plan.front == Ids(2, 2));
     CHECK(plan.back == Ids(4, 2));
-    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 10)));
+    CHECK(plan.render == Ids(6, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(8, 8)));
     CheckCoresAreDedicated(processors, plan);
 }
 
@@ -121,18 +142,22 @@ TEST_CASE("Core pinning: 6 cores, 12 threads", "[common][core_pinning]") {
     const auto processors = Uniform(6, 2);
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 6);
+    CHECK(!plan.render_core_dedicated);
     CHECK(plan.front == Ids(2, 2));
     CHECK(plan.back == Ids(4, 2));
     CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 6)));
+    CHECK(plan.render == plan.guest);
     CheckCoresAreDedicated(processors, plan);
 }
 
 TEST_CASE("Core pinning: 6 cores without SMT", "[common][core_pinning]") {
     const auto processors = Uniform(6, 1);
     const auto plan = Common::PlanGpuThreadPinning(processors);
+    CHECK(!plan.render_core_dedicated);
     CHECK(plan.front == Ids(1, 1));
     CHECK(plan.back == Ids(2, 1));
     CHECK(plan.guest == Concat(Ids(0, 1), Ids(3, 3)));
+    CHECK(plan.render == plan.guest);
     CheckCoresAreDedicated(processors, plan);
 }
 
@@ -142,9 +167,11 @@ TEST_CASE("Core pinning: hybrid 8 P-cores with SMT and 16 E-cores", "[common][co
     AddCores(processors, 16, 1, 0);
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 8);
+    CHECK(plan.render_core_dedicated);
     CHECK(plan.front == Ids(2, 2));
     CHECK(plan.back == Ids(4, 2));
-    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 10)));
+    CHECK(plan.render == Ids(6, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(8, 8)));
     CheckCoresAreDedicated(processors, plan);
 }
 
@@ -155,9 +182,11 @@ TEST_CASE("Core pinning: E-cores enumerated first leave the P-cores to the pinne
     AddCores(processors, 6, 2, 1);
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 6);
+    CHECK(!plan.render_core_dedicated);
     CHECK(plan.front == Ids(6, 2));
     CHECK(plan.back == Ids(8, 2));
     CHECK(plan.guest == Concat(Ids(4, 2), Ids(10, 6)));
+    CHECK(plan.render == plan.guest);
     CheckCoresAreDedicated(processors, plan);
 }
 
@@ -177,6 +206,7 @@ TEST_CASE("Core pinning: 4 cores, 8 threads gives only the back a core", "[commo
     CHECK(plan.back_core_reserved);
     CHECK(plan.back == Ids(2, 2));
     CHECK(plan.front == Concat(Ids(0, 2), Ids(4, 4)));
+    CHECK(plan.render == plan.front);
     CHECK(plan.guest == plan.front);
     for (const u32 id : plan.guest) {
         CHECK(CoreOf(processors, id) != CoreOf(processors, plan.back.front()));
@@ -227,6 +257,7 @@ TEST_CASE("Core pinning: the enumeration order does not change the cores",
     const auto plan = Common::PlanGpuThreadPinning(reversed);
     CHECK(Sorted(plan.front) == expected.front);
     CHECK(Sorted(plan.back) == expected.back);
+    CHECK(Sorted(plan.render) == expected.render);
     CHECK(Sorted(plan.guest) == expected.guest);
 }
 
@@ -266,28 +297,33 @@ TEST_CASE("Core pinning: dual-CCD 16 cores stays within one L3 cache domain",
     CHECK(plan.performance_cores == 16);
     CHECK(plan.domain_cores == 8);
     CHECK(plan.single_cache_domain);
+    CHECK(plan.render_core_dedicated);
     CHECK(plan.front == Ids(2, 2));
     CHECK(plan.back == Ids(4, 2));
-    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 10)));
+    CHECK(plan.render == Ids(6, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(8, 8)));
     CheckCoresAreDedicated(processors, plan);
 }
 
-TEST_CASE("Core pinning: dual-CCD 12 cores stays within one L3 cache domain",
+TEST_CASE("Core pinning: dual-CCD 12 cores keeps GPU threads on CCD0 and spans guest across both",
           "[common][core_pinning]") {
     std::vector<LogicalProcessor> processors;
     AddCores(processors, 6, 2, 0, 0);
     AddCores(processors, 6, 2, 0, 12);
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 12);
-    CHECK(plan.domain_cores == 6);
-    CHECK(plan.single_cache_domain);
+    CHECK(plan.domain_cores == 12);
+    CHECK(!plan.single_cache_domain);
+    CHECK(plan.render_core_dedicated);
     CHECK(plan.front == Ids(2, 2));
     CHECK(plan.back == Ids(4, 2));
-    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 6)));
+    CHECK(plan.render == Ids(6, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(8, 16)));
     CheckCoresAreDedicated(processors, plan);
 }
 
-TEST_CASE("Core pinning: dual-CCX 4+4 cores spans both domains", "[common][core_pinning]") {
+TEST_CASE("Core pinning: dual-CCX 4+4 cores spans both domains with GPU threads on CCX0",
+          "[common][core_pinning]") {
     std::vector<LogicalProcessor> processors;
     AddCores(processors, 4, 2, 0, 0);
     AddCores(processors, 4, 2, 0, 8);
@@ -295,9 +331,11 @@ TEST_CASE("Core pinning: dual-CCX 4+4 cores spans both domains", "[common][core_
     CHECK(plan.performance_cores == 8);
     CHECK(plan.domain_cores == 8);
     CHECK(!plan.single_cache_domain);
+    CHECK(plan.render_core_dedicated);
     CHECK(plan.front == Ids(2, 2));
     CHECK(plan.back == Ids(4, 2));
-    CHECK(plan.guest == Concat(Ids(0, 2), Ids(6, 10)));
+    CHECK(plan.render == Ids(6, 2));
+    CHECK(plan.guest == Concat(Ids(0, 2), Ids(8, 8)));
     CheckCoresAreDedicated(processors, plan);
 }
 

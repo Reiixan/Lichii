@@ -168,8 +168,7 @@ public:
                 break;
             }
             if (kept.memory == memory.Id() && kept.position == target &&
-                kept.address <= address && kept.address + kept.size >= address + size &&
-                split.Ran(kept.prior)) {
+                kept.address <= address && kept.address + kept.size >= address + size) {
                 std::memcpy(out, kept.bytes.data() + (address - kept.address), size);
                 return true;
             }
@@ -764,7 +763,7 @@ private:
     /// The last inline uploads sent (NoteUpload), oldest first from uploads_count on: about as
     /// many as the back runs behind the front (one patch per dispatch), so that the walk back
     /// through a QMD's patches (ReadPatched) finds the older ones still here.
-    std::array<KeptUpload, 64> uploads{};
+    std::array<KeptUpload, 128> uploads{};
     size_t uploads_count{};
 };
 

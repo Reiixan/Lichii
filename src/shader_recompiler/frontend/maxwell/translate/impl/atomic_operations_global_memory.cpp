@@ -107,14 +107,13 @@ IR::U64 AtomOffset(TranslatorVisitor& v, u64 insn) {
     return v.ir.IAdd(address, v.ir.Imm64(addr_offset));
 }
 
-// INC, DEC for U32/S32/U64 does nothing
+// INC, DEC for S32/U64 does nothing
 // ADD, INC, DEC for S64 does nothing
 // Only ADD does something for F32
 // Only ADD, MIN and MAX does something for F16x2
 bool AtomOpNotApplicable(AtomSize size, AtomOp op) {
     // TODO: SAFEADD
     switch (size) {
-    case AtomSize::U32:
     case AtomSize::S32:
     case AtomSize::U64:
         return (op == AtomOp::INC || op == AtomOp::DEC);

@@ -445,6 +445,10 @@ void GameList::PopulateAsync(QVector<UISettings::GameDir>& game_dirs) {
     item_model->PopulateAsync(game_dirs);
 }
 
+bool GameList::IsScanEnabled() const {
+    return item_model->IsScanEnabled();
+}
+
 void GameList::SetScanEnabled(bool enabled, bool stop_worker) {
     item_model->SetScanEnabled(enabled, stop_worker);
 }

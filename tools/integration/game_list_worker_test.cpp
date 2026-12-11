@@ -172,6 +172,110 @@ int CountGames(const QStandardItem* parent) {
     return games;
 }
 
+void WriteBytes(const QString& path, const std::vector<u8>& bytes) {
+    QFile file{path};
+    Check(file.open(QIODevice::WriteOnly));
+    Check(file.write(reinterpret_cast<const char*>(bytes.data()), qint64(bytes.size())) ==
+          qint64(bytes.size()));
+}
+
+void CheckNonBootableNcaFoldersHidden(const QString& root) {
+    const QString library = root + QStringLiteral("/nca_folders");
+    const QString updates_dir = library + QStringLiteral("/switch1_updates");
+    const QString dlc_dir = library + QStringLiteral("/switch1_dlc");
+    const QString fw_dir = library + QStringLiteral("/firmware");
+    const QString base_dir = library + QStringLiteral("/standalone_base");
+    for (const auto& dir : {updates_dir, dlc_dir, fw_dir, base_dir}) {
+        Check(QDir{}.mkpath(dir));
+    }
+
+    constexpr u64 Base = 0x0100152000022000ULL;
+    constexpr u64 Update = Base | 0x800;
+    constexpr u64 Dlc = Base + 0x1001;
+    constexpr u64 SysModule = 0x0100000000000001ULL;
+    constexpr u64 QLaunch = 0x0100000000001000ULL;
+
+    const auto exefs = MakePfs0({{"main", std::vector<u8>(0x200, 1)},
+                                 {"main.npdm", std::vector<u8>(0x400, 1)}});
+    const auto data_pfs = MakePfs0({{"data.bin", std::vector<u8>(0x100, 2)}});
+
+    // Switch 1 exe-only update Program NCA (no BKTR section) + BKTR update + Meta + Control.
+    WriteBytes(updates_dir + QStringLiteral("/exe_update.nca"),
+               MakeNca(Update, NcaHeader::ContentType::Program, exefs));
+    auto bktr = MakeNca(Update, NcaHeader::ContentType::Program, exefs);
+    NcaFsHeader fs{};
+    std::memcpy(&fs, bktr.data() + sizeof(NcaHeader), sizeof(fs));
+    fs.encryption_type = NcaFsHeader::EncryptionType::AesCtrEx;
+    Put(bktr, sizeof(NcaHeader), fs);
+    WriteBytes(updates_dir + QStringLiteral("/bktr_update.nca"), bktr);
+    WriteBytes(updates_dir + QStringLiteral("/update.cnmt.nca"),
+               MakeNca(Update, NcaHeader::ContentType::Meta, data_pfs));
+    WriteBytes(updates_dir + QStringLiteral("/control.nca"),
+               MakeNca(Base, NcaHeader::ContentType::Control, data_pfs));
+
+    // Switch 1 DLC PublicData + Data + Meta + Manual NCAs.
+    WriteBytes(dlc_dir + QStringLiteral("/dlc_public.nca"),
+               MakeNca(Dlc, NcaHeader::ContentType::PublicData, data_pfs));
+    WriteBytes(dlc_dir + QStringLiteral("/dlc_data.nca"),
+               MakeNca(Dlc, NcaHeader::ContentType::Data, data_pfs));
+    WriteBytes(dlc_dir + QStringLiteral("/dlc.cnmt.nca"),
+               MakeNca(Dlc, NcaHeader::ContentType::Meta, data_pfs));
+    WriteBytes(dlc_dir + QStringLiteral("/manual.nca"),
+               MakeNca(Base, NcaHeader::ContentType::Manual, data_pfs));
+
+    // Firmware system program NCAs + Program NCA without ExeFS + corrupt NCA.
+    WriteBytes(fw_dir + QStringLiteral("/sysmodule.nca"),
+               MakeNca(SysModule, NcaHeader::ContentType::Program, exefs));
+    WriteBytes(fw_dir + QStringLiteral("/qlaunch.nca"),
+               MakeNca(QLaunch, NcaHeader::ContentType::Program, exefs));
+    WriteBytes(fw_dir + QStringLiteral("/no_exefs.nca"),
+               MakeNca(Base, NcaHeader::ContentType::Program, data_pfs));
+    WriteBytes(fw_dir + QStringLiteral("/corrupt.nca"), std::vector<u8>(0xC00, 0xA5));
+
+    // One valid standalone base Application Program NCA.
+    WriteBytes(base_dir + QStringLiteral("/valid_base_game.nca"),
+               MakeNca(Base, NcaHeader::ContentType::Program, exefs));
+
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    auto vfs = std::make_shared<RealVfsFilesystem>();
+    ManualContentProvider provider;
+    system.SetContentProvider(std::make_unique<ContentProviderUnion>());
+    system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
+    system.GetFileSystemController().CreateFactories(*vfs);
+    PlayTime::PlayTimeManager play_time;
+    GameListModel model{vfs, &provider, play_time, system};
+
+    QEventLoop loop;
+    QObject::connect(&model, &GameListModel::PopulatingCompleted, &loop, &QEventLoop::quit);
+    QTimer::singleShot(60000, &loop, [&loop] { loop.exit(1); });
+    QVector<UISettings::GameDir> dirs{{.path = library.toStdString(), .deep_scan = true}};
+    model.PopulateAsync(dirs);
+    Check(loop.exec() == 0);
+
+    // Only the single valid standalone base Application Program NCA should be listed.
+    Check(CountGames(model.invisibleRootItem()) == 1);
+    const QStandardItem* folder = nullptr;
+    for (int row = 0; row < model.invisibleRootItem()->rowCount(); ++row) {
+        const auto* item = model.invisibleRootItem()->child(row);
+        if (item->data(GameListItem::TypeRole).value<GameListItemType>() ==
+            GameListItemType::CustomDir) {
+            folder = item;
+            break;
+        }
+    }
+    Check(folder != nullptr && folder->rowCount() == 1);
+    const auto* game = folder->child(0);
+    Check(game != nullptr);
+    Check(game->data(GameListItemPath::ProgramIdRole).toULongLong() == Base);
+    Check(game->data(GameListItemPath::TitleRole).toString() == QStringLiteral("valid_base_game"));
+
+    // Non-base NCAs must not be registered as Application entries in ManualContentProvider.
+    Check(provider.HasEntry(Base, ContentRecordType::Program));
+    Check(!provider.HasEntry(Update, ContentRecordType::Program));
+    Check(!provider.HasEntry(SysModule, ContentRecordType::Program));
+    Check(!provider.HasEntry(QLaunch, ContentRecordType::Program));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -244,5 +348,7 @@ int main(int argc, char** argv) {
     }
     // The view was shown before the first row instead of after the last.
     Check(rows_ready_while_scanning);
+
+    CheckNonBootableNcaFoldersHidden(root.path());
     return 0;
 }

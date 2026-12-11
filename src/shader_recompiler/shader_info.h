@@ -572,4 +572,66 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
     return stack[0];
 }
 
+/// Visits every constant-buffer access of a handle program: calls `on_cbuf(index, begin, end)`
+/// with `[offset, offset + 4)` for static Cbuf ops and `[0, ~0U)` for CbufDynamic ops.
+template <typename OnCbuf>
+inline void ForEachHandleProgramCbuf(std::span<const u32> code, OnCbuf&& on_cbuf) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Storage:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            if (pc + 1 < code.size()) {
+                const u32 index = code[pc];
+                const u32 offset = code[pc + 1];
+                on_cbuf(index, offset, offset + 4);
+            }
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            if (pc < code.size()) {
+                on_cbuf(code[pc], 0U, ~0U);
+            }
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/// Visits every storage-buffer binding read by a handle program (`HandleOp::Storage`).
+template <typename OnStorage>
+inline void ForEachHandleProgramStorage(std::span<const u32> code, OnStorage&& on_storage) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Storage:
+            if (pc < code.size()) {
+                on_storage(code[pc]);
+            }
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 } // namespace Shader

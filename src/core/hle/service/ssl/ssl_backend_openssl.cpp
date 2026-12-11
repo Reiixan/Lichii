@@ -362,10 +362,16 @@ public:
         ASSERT(count >= 0);
         for (int i = 0; i < count; i++) {
             X509* x509 = sk_X509_value(chain, i);
-            ASSERT_OR_EXECUTE(x509 != nullptr, { continue; });
+            ASSERT(x509 != nullptr);
+            if (x509 == nullptr) {
+                continue;
+            }
             unsigned char* buf = nullptr;
             int len = i2d_X509(x509, &buf);
-            ASSERT_OR_EXECUTE(len >= 0 && buf, { continue; });
+            ASSERT(len >= 0 && buf);
+            if (len < 0 || !buf) {
+                continue;
+            }
             out_certs->emplace_back(buf, buf + len);
             OPENSSL_free(buf);
         }

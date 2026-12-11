@@ -888,10 +888,13 @@ std::variant<std::vector<AddrInfo>, GetAddrInfoError> GetAddressInfo(
     std::vector<AddrInfo> ret;
     for (auto* current = addrinfo; current; current = current->ai_next) {
         // We should only get results of the family the hints asked for.
-        ASSERT_OR_EXECUTE(current->ai_family == hints.ai_family &&
+        const bool expected = current->ai_family == hints.ai_family &&
                               current->ai_addrlen ==
-                                  (ipv6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)),
-                          continue;);
+                                  (ipv6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+        ASSERT(expected);
+        if (!expected) {
+            continue;
+        }
 
         AddrInfo& out = ret.emplace_back();
         out.family = TranslateDomainFromNative(current->ai_family);

@@ -613,12 +613,14 @@ struct GPU::Impl {
                 if (RequestSyncOperation(
                         [this, composite] {
                             if (VideoCommon::GpuSplit::LendsToRender()) {
-                                if (!VideoCore::Nx2Debug::HasRequests()) {
-                                    VideoCommon::GpuSplit::Get().PostRender(
+                                auto& split = VideoCommon::GpuSplit::Get();
+                                if (!VideoCore::Nx2Debug::HasRequests() &&
+                                    split.CanPostRenderCallback()) {
+                                    split.PostRenderCallback(
                                         [this, composite] { due_composites.Run(composite); });
                                     return;
                                 }
-                                VideoCommon::GpuSplit::Get().LendRender([this, composite] {
+                                split.LendRender([this, composite] {
                                     VideoCommon::Nx2FastDraw::Break(
                                         VideoCommon::Nx2FastDraw::Reason::TickWork);
                                     due_composites.Run(composite);

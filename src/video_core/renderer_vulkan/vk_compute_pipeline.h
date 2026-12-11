@@ -99,14 +99,21 @@ public:
         boost::container::small_vector<u32, 16> handles;
         /// Buffer descriptor entries.
         boost::container::small_vector<DescriptorUpdateEntry, 16> entries;
+        /// Deferred clean small compute uniform buffers resolved on GPURender.
+        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> stream_uniforms;
         /// The buffer commands, played on GPURender as the dispatch's stamp.
         VideoCommon::CommandArena commands;
+        size_t channel_id{};
         u64 stamp{};
+        u64 inline_ring_end{};
     };
     /// Whether the pipeline's dispatches can go unlent: built and bound, no texture or image
     /// buffers, no byte-addressed images.
     [[nodiscard]] bool CanUnlend() const noexcept {
         return unlend_ok && IsBuilt() && IsBound();
+    }
+    [[nodiscard]] bool HasStorageImages() const noexcept {
+        return !info.image_descriptors.empty();
     }
     struct HandleCbufRange {
         u32 cbuf_index;
@@ -131,9 +138,11 @@ public:
                        Tegra::MemoryManager& gpu_memory, BufferCache& buffer_cache, BackHalf& half,
                        GuestDescriptorQueue& capture);
     /// GPURender: the images, the descriptors and the binding, from `pools`.
-    bool ConfigureRender(const BackHalf& half, const VideoCommon::ComputePools& pools,
+    bool ConfigureRender(BackHalf& half, const VideoCommon::ComputePools& pools,
                          Scheduler& scheduler, TextureCache& texture_cache,
-                         BufferCacheRuntime& buffer_runtime, BindCommand* deferred_bind);
+                         BufferCacheRuntime& buffer_runtime,
+                         Tegra::MaxwellDeviceMemoryManager& device_memory,
+                         BindCommand* deferred_bind);
 
     /// Whether the bindings fit an Ocarina upscale pass: one written image, no other writes.
     [[nodiscard]] bool CanReplaceOcarinaUpscale() const;

@@ -355,226 +355,6 @@ private:
     int focused = 0;
 };
 
-Spotlight::StatusBanner::Tone BannerTone(ConfigureNetwork::NextendoTone tone) {
-    switch (tone) {
-    case ConfigureNetwork::NextendoTone::Success:
-        return Spotlight::StatusBanner::Tone::Success;
-    case ConfigureNetwork::NextendoTone::Warning:
-        return Spotlight::StatusBanner::Tone::Warning;
-    case ConfigureNetwork::NextendoTone::Error:
-        return Spotlight::StatusBanner::Tone::Error;
-    case ConfigureNetwork::NextendoTone::Info:
-        break;
-    }
-    return Spotlight::StatusBanner::Tone::Info;
-}
-
-QPixmap AvatarDot(const QColor& tint, qreal ratio) {
-    QPixmap pixmap(QSize(40, 40) * ratio);
-    pixmap.setDevicePixelRatio(ratio);
-    pixmap.fill(Qt::transparent);
-    QPainter painter(&pixmap);
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(tint);
-    painter.drawEllipse(QRectF(0, 0, 40, 40));
-    return pixmap;
-}
-
-class FriendsDialog final : public Spotlight::Dialog {
-    Q_DECLARE_TR_FUNCTIONS(FriendsDialog)
-
-public:
-    FriendsDialog(ConfigureNetwork* network_, QWidget* parent)
-        : Spotlight::Dialog(parent), network{network_} {
-        setWindowTitle(tr("Friends"));
-        SetIcon(u"users", Tints::Green());
-        setFixedWidth(560);
-        auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(14);
-        auto* add_row = new QHBoxLayout;
-        add_row->setSpacing(8);
-        code->setPlaceholderText(tr("Friend code"));
-        code->setAccessibleName(code->placeholderText());
-        code->addAction(Spotlight::Icon(u"user", Color::TextSecondary(), 16),
-                        QLineEdit::LeadingPosition);
-        code->setMinimumHeight(40);
-        add_row->addWidget(code, 1);
-        auto* add = new Spotlight::PillButton(tr("Add friend"), {},
-                                              Spotlight::PillButton::Kind::Accent, 40);
-        add_row->addWidget(add);
-        layout->addLayout(add_row);
-        layout->addWidget(message);
-        scroll->setWidgetResizable(true);
-        scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        auto* holder = new QWidget;
-        holder->setProperty("spotlightTransparent", true);
-        lists = new QVBoxLayout(holder);
-        lists->setContentsMargins(0, 0, 0, 0);
-        lists->setSpacing(8);
-        scroll->setWidget(holder);
-        scroll->viewport()->setAutoFillBackground(false);
-        holder->setAutoFillBackground(false);
-        layout->addWidget(scroll);
-        auto* footer = new QHBoxLayout;
-        footer->addWidget(signed_in, 1);
-        auto* done =
-            new Spotlight::PillButton(tr("Done"), {}, Spotlight::PillButton::Kind::Accent, 40);
-        footer->addWidget(done);
-        layout->addLayout(footer);
-        signed_in->setFont(Spotlight::Font(13, 500));
-        Spotlight::SetTextColor(signed_in, Color::TextSecondary());
-
-        const auto send = [this] {
-            network->AddNextendoFriend(code->text());
-            code->clear();
-        };
-        connect(add, &QAbstractButton::clicked, this, send);
-        connect(code, &QLineEdit::returnPressed, this, send);
-        connect(done, &QAbstractButton::clicked, this, &QDialog::accept);
-        connect(network, &ConfigureNetwork::NextendoChanged, this, [this] { Rebuild(); });
-        Rebuild();
-        network->RefreshNextendoFriends();
-    }
-
-private:
-    void Rebuild() {
-        const auto profile = network->NextendoProfile();
-        const auto account = Common::Nextendo::LoadAccount(profile);
-        SetSubtitle(
-            account && !account->friend_code.empty()
-                ? tr("Your friend code: %1").arg(QString::fromStdString(account->friend_code))
-                : QString{});
-        signed_in->setText(
-            account ? tr("Signed in as %1").arg(QString::fromStdString(account->username))
-                    : tr("Not signed in"));
-        const QString result = network->NextendoFriendsMessage();
-        message->Set(result, result == tr("Friend request sent.")
-                                 ? Spotlight::StatusBanner::Tone::Success
-                                 : Spotlight::StatusBanner::Tone::Error);
-        while (auto* item = lists->takeAt(0)) {
-            if (auto* widget = item->widget()) {
-                widget->hide();
-                widget->deleteLater();
-            }
-            delete item;
-        }
-        const auto tint = [](const Common::Nextendo::Friend& entry) {
-            return entry.status == 0 ? Color::TextFaint() : Color::FriendAvatar(entry.pid);
-        };
-        const auto group = [this](const QString& title) {
-            auto* heading = SettingsPage::Text(title, 13, 600, true);
-            heading->setContentsMargins(0, 6, 0, 0);
-            lists->addWidget(heading);
-            auto* card = new QWidget;
-            card->setObjectName(QStringLiteral("friendsCard"));
-            card->setAttribute(Qt::WA_StyledBackground);
-            card->setStyleSheet(QStringLiteral("QWidget#friendsCard { background: %1; border: 1px "
-                                               "solid %2; border-radius: 16px; }")
-                                    .arg(Spotlight::CssColor(Color::FillFaint()),
-                                         Spotlight::CssColor(Color::StrokeSubtle())));
-            auto* rows = new QVBoxLayout(card);
-            rows->setContentsMargins(1, 1, 1, 1);
-            rows->setSpacing(0);
-            lists->addWidget(card);
-            return rows;
-        };
-        const qreal ratio = devicePixelRatioF();
-        const auto list = Common::Nextendo::CachedFriends(profile);
-        if (!list.requests.empty()) {
-            auto* rows = group(tr("Requests"));
-            for (const auto& entry : list.requests) {
-                auto* control = new QWidget;
-                auto* buttons = new QHBoxLayout(control);
-                buttons->setContentsMargins(0, 0, 0, 0);
-                buttons->setSpacing(6);
-                auto* decline = new Spotlight::PillButton(tr("Decline"), {},
-                                                          Spotlight::PillButton::Kind::Control, 32);
-                auto* accept = new Spotlight::PillButton(tr("Accept"), {},
-                                                         Spotlight::PillButton::Kind::Accent, 32);
-                buttons->addWidget(decline);
-                buttons->addWidget(accept);
-                for (const auto& [button, action] :
-                     {std::pair{decline, Common::Nextendo::FriendAction::Decline},
-                      std::pair{accept, Common::Nextendo::FriendAction::Accept}}) {
-                    connect(button, &QAbstractButton::clicked, this,
-                            [this, pid = entry.pid, action] {
-                                network->AnswerNextendoFriend(pid, action, this);
-                            });
-                }
-                SettingsPage::AddRow(rows, QString::fromStdString(entry.name),
-                                     tr("Wants to be friends"), {}, {}, control, {},
-                                     AvatarDot(tint(entry), ratio));
-            }
-        }
-        if (!list.sent.empty()) {
-            auto* rows = group(tr("Sent requests"));
-            for (const auto& entry : list.sent) {
-                SettingsPage::AddRow(rows, QString::fromStdString(entry.name), tr("Request sent"),
-                                     {}, {}, nullptr, {}, AvatarDot(tint(entry), ratio));
-            }
-        }
-        const auto online = std::count_if(list.friends.cbegin(), list.friends.cend(),
-                                          [](const auto& entry) { return entry.status != 0; });
-        auto* rows =
-            group(list.friends.empty() ? tr("Friends") : tr("Friends · %1 online").arg(online));
-        if (list.friends.empty()) {
-            SettingsPage::AddRow(rows, tr("No friends yet"),
-                                 tr("Share your friend code, or add someone's above."), {}, {},
-                                 nullptr, {}, AvatarDot(Color::TextFaint(), ratio));
-        }
-        for (const auto& entry : list.friends) {
-            const QString detail =
-                entry.status == 2
-                    ? (entry.app_detail.empty()
-                           ? tr("Playing")
-                           : tr("Playing %1").arg(QString::fromStdString(entry.app_detail)))
-                : entry.status == 1 ? tr("Online")
-                                    : tr("Offline");
-            auto* control = new QWidget;
-            auto* line = new QHBoxLayout(control);
-            line->setContentsMargins(0, 0, 0, 0);
-            line->setSpacing(10);
-            if (entry.status != 0) {
-                auto* badge = SettingsPage::Text(QStringLiteral("● ") + tr("Online"), 13, 600);
-                Spotlight::SetTextColor(badge, Color::Success());
-                line->addWidget(badge);
-            }
-            auto* more = new Spotlight::CircleButton(QStringLiteral("dots-three"), 30);
-            more->setAccessibleName(tr("More for %1").arg(QString::fromStdString(entry.name)));
-            connect(more, &QAbstractButton::clicked, this, [this, more, pid = entry.pid] {
-                auto* menu = new QMenu(more);
-                menu->setAttribute(Qt::WA_DeleteOnClose);
-                menu->addAction(tr("Remove friend"), this, [this, pid] {
-                    network->AnswerNextendoFriend(pid, Common::Nextendo::FriendAction::Remove,
-                                                  this);
-                });
-                menu->popup(more->mapToGlobal(QPoint(0, more->height())));
-            });
-            line->addWidget(more);
-            SettingsPage::AddRow(rows, QString::fromStdString(entry.name), detail, {}, {}, control,
-                                 {}, AvatarDot(tint(entry), ratio));
-        }
-        int wanted = 0;
-        for (int i = 0; i < lists->count(); ++i) {
-            if (const auto* widget = lists->itemAt(i)->widget()) {
-                wanted += widget->sizeHint().height() + lists->spacing();
-            }
-        }
-        lists->addStretch();
-        scroll->setFixedHeight(std::min(380, wanted));
-    }
-
-    ConfigureNetwork* network;
-    QLineEdit* code = new QLineEdit;
-    Spotlight::StatusBanner* message = new Spotlight::StatusBanner;
-    QScrollArea* scroll = new QScrollArea;
-    QVBoxLayout* lists = nullptr;
-    QLabel* signed_in = new QLabel;
-};
-
 bool IsBuiltInFolder(const UISettings::GameDir& folder) {
     return folder.path == "SDMC" || folder.path == "UserNAND" || folder.path == "SysNAND";
 }
@@ -902,6 +682,36 @@ void ConfigureDialog::SetupGraphics(int graphics) {
     const QString main = tr("Graphics");
     const QString advanced = tr("Advanced");
     const QString extras = tr("Extras");
+    QStringList removed_settings{
+        QStringLiteral("game_dlss_network"),
+        QStringLiteral("nvidia_dlss"),
+        QStringLiteral("amd_fsr4"),
+        QStringLiteral("anti_aliasing"),
+        QStringLiteral("ocarina_fsr"),
+        QStringLiteral("oot_anti_aliasing"),
+        QStringLiteral("mkw_30fps"),
+        QStringLiteral("mkw_60fps"),
+        QStringLiteral("mkw_60fps_fallback"),
+        QStringLiteral("mkw_dynamic_fps"),
+        QStringLiteral("hyrule_dynamic_fps"),
+        QStringLiteral("hyrule_30fps"),
+        QStringLiteral("frame_gen_dump_flow"),
+        QStringLiteral("use_asynchronous_gpu_emulation"),
+        QStringLiteral("bg_button"),
+        QStringLiteral("use_disk_shader_cache"),
+        QStringLiteral("use_vulkan_driver_pipeline_cache"),
+        QStringLiteral("barrier_feedback_loops"),
+        QStringLiteral("vertex_input_dynamic_state"),
+        QStringLiteral("async_presentation"),
+        QStringLiteral("native_compute_write_mark"),
+        QStringLiteral("skip_unbuilt_mesh_draws"),
+        QStringLiteral("gpu_unswizzle_texture_size"),
+        QStringLiteral("gpu_unswizzle_stream_size"),
+        QStringLiteral("gpu_unswizzle_chunk_size"),
+        QStringLiteral("frame_pacing_mode")};
+#ifndef _WIN32
+    removed_settings.append(QStringLiteral("frame_gen_flyhigh_gpu_priority"));
+#endif
     settings_page->SetAdvancedSections(
         graphics,
         {
@@ -958,7 +768,11 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                  QStringLiteral(">frame_gen_flow_scale"),
                  QStringLiteral("frame_gen_queue_target|%1").arg(tr("Queue target")),
                  QStringLiteral("frame_gen_flyhigh_protect_hud|%1|%2")
-                     .arg(tr("Keep the HUD still"), tr("FlyHigh only"))},
+                     .arg(tr("Keep the HUD still"), tr("FlyHigh only")),
+                 QStringLiteral("frame_gen_flyhigh_precise_motion|%1|%2")
+                     .arg(tr("Precise motion"), tr("FlyHigh only. More GPU time per pair")),
+                 QStringLiteral("frame_gen_flyhigh_gpu_priority|%1|%2")
+                     .arg(tr("GPU priority"), tr("FlyHigh only. Windows only"))},
                 main},
             AdvancedSection{
                 tr("HDR"),
@@ -994,7 +808,8 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                  QStringLiteral("build_all_cached_shaders|%1|%2")
                      .arg(tr("Build all cached shaders first"), tr("Longer start, fewer hitches")),
                  QStringLiteral("native_async_draws|%1")
-                     .arg(tr("Switch 2 draws with unbuilt shaders"))},
+                     .arg(tr("Switch 2 draws with unbuilt shaders")),
+                 QStringLiteral(">native_pipeline_wait_ms|%1").arg(tr("Wait per frame"))},
                 advanced},
             AdvancedSection{tr("Textures and memory"),
                             {},
@@ -1027,7 +842,8 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                             {QStringLiteral("force_max_clock|%1|%2")
                                  .arg(tr("Force maximum GPU clocks"), tr("Uses more power")),
                              QStringLiteral("render_thread|%1|%2")
-                                 .arg(tr("Render thread"), tr("Experimental"))},
+                                 .arg(tr("Render thread"),
+                                      tr("Splits Vulkan recording onto a separate core"))},
                             advanced},
             AdvancedSection{
                 tr("Hacks"),
@@ -1054,33 +870,7 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                  QStringLiteral("sample_shading_fraction|%1").arg(tr("Sample shading"))},
                 extras},
         },
-        {QStringLiteral("game_dlss_network"),
-         QStringLiteral("nvidia_dlss"),
-         QStringLiteral("amd_fsr4"),
-         QStringLiteral("anti_aliasing"),
-         QStringLiteral("ocarina_fsr"),
-         QStringLiteral("oot_anti_aliasing"),
-         QStringLiteral("mkw_30fps"),
-         QStringLiteral("mkw_60fps"),
-         QStringLiteral("mkw_60fps_fallback"),
-         QStringLiteral("mkw_dynamic_fps"),
-         QStringLiteral("hyrule_dynamic_fps"),
-         QStringLiteral("hyrule_30fps"),
-         QStringLiteral("frame_gen_dump_flow"),
-         QStringLiteral("use_asynchronous_gpu_emulation"),
-         QStringLiteral("bg_button"),
-         QStringLiteral("use_disk_shader_cache"),
-         QStringLiteral("use_vulkan_driver_pipeline_cache"),
-         QStringLiteral("barrier_feedback_loops"),
-         QStringLiteral("vertex_input_dynamic_state"),
-         QStringLiteral("async_presentation"),
-         QStringLiteral("native_compute_write_mark"),
-         QStringLiteral("native_pipeline_wait_ms"),
-         QStringLiteral("skip_unbuilt_mesh_draws"),
-         QStringLiteral("gpu_unswizzle_texture_size"),
-         QStringLiteral("gpu_unswizzle_stream_size"),
-         QStringLiteral("gpu_unswizzle_chunk_size"),
-         QStringLiteral("frame_pacing_mode")});
+        removed_settings);
     settings_page->SetBuilder(graphics, [this, graphics] { BuildGraphics(graphics); });
     settings_page->AddPage(graphics, graphics_tab.get(), main);
     settings_page->AddPage(graphics, [this] { return graphics_advanced_tab.get(); }, advanced);
@@ -1188,7 +978,6 @@ void ConfigureDialog::BuildSystem(int system_page) {
                              QStringLiteral("rng_seed|%1").arg(tr("RNG seed")),
                              QStringLiteral("device_name|%1").arg(tr("Device name")),
                              QStringLiteral("fast_cpu_time|%1").arg(tr("CPU clocks")),
-                             QStringLiteral("nextendo_cpu_clock_note"),
                              QStringLiteral("fast_gpu_time|%1").arg(tr("GPU clocks"))},
                             system_tab_name},
             AdvancedSection{
@@ -1200,7 +989,6 @@ void ConfigureDialog::BuildSystem(int system_page) {
                  QStringLiteral("turbo_speed_limit|%1").arg(tr("Turbo speed")),
                  QStringLiteral("slow_speed_limit|%1").arg(tr("Slow speed")),
                  QStringLiteral("sync_core_speed|%1").arg(tr("Synchronise core speed")),
-                 QStringLiteral("nextendo_sync_core_note"),
                  QStringLiteral("use_multi_core|%1|%2")
                      .arg(tr("Multicore CPU emulation"), tr("Off is for diagnosing crashes")),
                  QStringLiteral("memory_layout_mode|%1|%2")
@@ -1243,19 +1031,6 @@ void ConfigureDialog::BuildSystem(int system_page) {
                              QStringLiteral(">redirect_loopback_only|%1")
                                  .arg(tr("Block all other network access"))},
                             network_tab_name},
-            AdvancedSection{
-                tr("Nextendo Network"),
-                {},
-                1,
-                {QStringLiteral("nextendo_enabled|%1|%2")
-                     .arg(tr("Play online through Nextendo"),
-                          tr("Locks game speed during online play. Stop the game to change "
-                             "this setting.")),
-                 QStringLiteral("nextendo_clock_note"),
-                 QStringLiteral("nextendo_profile"), QStringLiteral("nextendo_account"),
-                 QStringLiteral("nextendo_sync_profile|%1|%2")
-                     .arg(tr("Use my Nextendo name and picture"), tr("For the current user"))},
-                network_tab_name},
 
             AdvancedSection{tr("Storage directories"),
                             tr("Moving these does not move the files"),
@@ -1269,11 +1044,13 @@ void ConfigureDialog::BuildSystem(int system_page) {
                             0,
                             {QStringLiteral("load_path_edit|%1").arg(tr("Mod load root"))},
                             filesystem_tab_name},
-            AdvancedSection{tr("Caching"),
-                            {},
-                            1,
-                            {QStringLiteral("reset_game_list_cache")},
-                            filesystem_tab_name},
+            AdvancedSection{
+                tr("Caching"),
+                {},
+                1,
+                {QStringLiteral("cache_game_list|%1").arg(tr("Cache game list metadata")),
+                 QStringLiteral("reset_game_list_cache")},
+                filesystem_tab_name},
 
             AdvancedSection{
                 tr("Applet mode preference"),
@@ -1305,7 +1082,9 @@ void ConfigureDialog::BuildSystem(int system_page) {
          QStringLiteral("dump_path_button"),
          QStringLiteral("dump_nso"),
          QStringLiteral("dump_exefs"),
-         QStringLiteral("cache_game_list"),
+         QStringLiteral("nextendo_enabled"),
+         QStringLiteral("nextendo_profile"),
+         QStringLiteral("nextendo_sync_profile"),
          QStringLiteral("nextendo_client_id"),
          QStringLiteral("nextendo_sign_in"),
          QStringLiteral("nextendo_sign_out"),
@@ -1378,16 +1157,6 @@ void ConfigureDialog::BuildSystem(int system_page) {
             tr("Pick who plays each time a game starts"), SettingsPage::BindSetting(ask));
     }
 
-    if (const auto* toggle =
-            network_tab->findChild<QCheckBox*>(QStringLiteral("nextendo_enabled"))) {
-        const auto note = ConfigureNetwork::ClockOverrideNote();
-        for (const auto& key : {QStringLiteral("nextendo_cpu_clock_note"),
-                                QStringLiteral("nextendo_sync_core_note"),
-                                QStringLiteral("nextendo_clock_note")}) {
-            settings_page->AddAdvancedNote(system_page, key, note, toggle);
-        }
-    }
-
     if (auto* adapter = network_tab->findChild<QComboBox*>(QStringLiteral("network_interface"))) {
         auto* detail = settings_page->AddAdvancedRow(
             system_page, QStringLiteral("network_interface"), tr("Network adapter"),
@@ -1396,55 +1165,6 @@ void ConfigureDialog::BuildSystem(int system_page) {
             connect(adapter, &QComboBox::activated, detail,
                     [this, detail] { detail->setText(network_tab->NetworkInterfaceNote()); });
         }
-    }
-    auto* profile = network_tab->findChild<QComboBox*>(QStringLiteral("nextendo_profile"));
-    auto* sign_in = network_tab->findChild<QPushButton*>(QStringLiteral("nextendo_sign_in"));
-    auto* sign_out = network_tab->findChild<QPushButton*>(QStringLiteral("nextendo_sign_out"));
-    if (profile != nullptr && sign_in != nullptr && sign_out != nullptr) {
-        settings_page->AddAdvancedRow(system_page, QStringLiteral("nextendo_profile"),
-                                      tr("Profile"), tr("The local profile that signs in"),
-                                      SettingsPage::BindCombo(profile));
-        auto* state = new QWidget;
-        state->setProperty("spotlightTransparent", true);
-        auto* state_layout = new QVBoxLayout(state);
-        state_layout->setContentsMargins(14, 4, 14, 14);
-        state_layout->setSpacing(14);
-        auto* banner = new Spotlight::StatusBanner;
-        state_layout->addWidget(banner);
-        auto* actions = new QHBoxLayout;
-        actions->setSpacing(8);
-        auto* friends = new Spotlight::PillButton(tr("Friends"), QStringLiteral("users"));
-        auto* start = new Spotlight::PillButton(tr("Sign in to Nextendo"), {},
-                                                Spotlight::PillButton::Kind::Accent);
-        auto* leave = new Spotlight::PillButton(tr("Sign out"));
-        actions->addWidget(friends);
-        actions->addStretch();
-        actions->addWidget(start);
-        actions->addWidget(leave);
-        state_layout->addLayout(actions);
-        connect(start, &QAbstractButton::clicked, sign_in, &QAbstractButton::click);
-        connect(leave, &QAbstractButton::clicked, sign_out, &QAbstractButton::click);
-        connect(friends, &QAbstractButton::clicked, this, [this] {
-            FriendsDialog dialog(network_tab.get(), this);
-            dialog.exec();
-        });
-        const auto refresh = [this, banner, friends, start, leave, sign_out] {
-            auto* network = network_tab.get();
-            const bool signing_in = network->NextendoSigningIn();
-            const bool signed_in = sign_out->isEnabled() && !signing_in;
-            banner->Set(network->NextendoStatus(), BannerTone(network->NextendoStatusTone()));
-            start->setText(signing_in ? tr("Cancel sign-in") : tr("Sign in to Nextendo"));
-            start->SetKind(signing_in ? Spotlight::PillButton::Kind::Control
-                                      : Spotlight::PillButton::Kind::Accent);
-            start->setVisible(!signed_in);
-            leave->setVisible(signed_in);
-            friends->setVisible(signed_in && network->NextendoFriendsAvailable());
-        };
-        refresh();
-        connect(network_tab.get(), &ConfigureNetwork::NextendoChanged, state, refresh);
-        settings_page->AddAdvancedWidget(system_page, QStringLiteral("nextendo_account"), state,
-                                         tr("Nextendo account\nSign in to Nextendo\nSign out\n"
-                                            "Friends"));
     }
 
     if (auto* reset =
@@ -1774,6 +1494,7 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
     };
 #ifndef ENABLE_UPDATE_CHECKER
     removed.append(QStringLiteral("check_for_updates"));
+    removed.append(QStringLiteral("update_channel"));
 #endif
 #ifdef __APPLE__
     removed.append(QStringLiteral("system_title_bar"));
@@ -1802,8 +1523,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("hideInactiveMouse|%1|%2")
                      .arg(tr("Hide the mouse when idle"),
                           tr("Over the game window, after a few seconds")),
-                 QStringLiteral("check_for_updates|%1")
-                     .arg(tr("Check for updates when Lichii starts")),
                  QStringLiteral("system_title_bar|%1|%2")
                      .arg(tr("Use system title bar"),
                           tr("Your desktop draws the title bar. Restart Lichii to apply.")),
@@ -1811,6 +1530,18 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("gui_force_x11|%1|%2")
                      .arg(tr("Force X11"), tr("Linux, when Wayland misbehaves"))},
                 general_tab_name},
+#ifdef ENABLE_UPDATE_CHECKER
+            AdvancedSection{
+                tr("Updates"),
+                {},
+                0,
+                {QStringLiteral("check_for_updates|%1")
+                     .arg(tr("Check for updates when Lichii starts")),
+                 QStringLiteral("update_channel|%1|%2")
+                     .arg(tr("Update channel"),
+                          tr("Nightly: the newest nx2 build, checked every 4 hours. Untested."))},
+                general_tab_name},
+#endif
             AdvancedSection{tr("Game folders"),
                             tr("Lichii scans these for games"),
                             0,
@@ -1869,23 +1600,23 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                                  .arg(tr("Ask where to save"), tr("Windows")),
                              QStringLiteral("screenshot_height|%1").arg(tr("Height"))},
                             ui_tab_name},
-            AdvancedSection{tr("Game list"),
-                            {},
-                            1,
-                            {QStringLiteral("row_1_text_combobox|%1").arg(tr("First line")),
-                             QStringLiteral("row_2_text_combobox|%1").arg(tr("Second line")),
-                             QStringLiteral("show_add_ons|%1").arg(tr("Add-ons column")),
-                             QStringLiteral("show_size|%1").arg(tr("Size column")),
-                             QStringLiteral("show_types|%1").arg(tr("Format column")),
-                             QStringLiteral("show_play_time|%1").arg(tr("Play time column")),
-                             QStringLiteral("steamgriddb_auto_art|%1|%2")
-                                 .arg(tr("Download artwork automatically"),
-                                      tr("Banners and missing icons from SteamGridDB")),
-                             QStringLiteral("steamgriddb_api_key|%1|%2")
-                                 .arg(tr("SteamGridDB API key"),
-                                      tr("Optional: not needed for artwork")),
-                             QStringLiteral("iidb_api_key")},
-                            ui_tab_name},
+            AdvancedSection{
+                tr("Game list"),
+                {},
+                1,
+                {QStringLiteral("row_1_text_combobox|%1").arg(tr("First line")),
+                 QStringLiteral("row_2_text_combobox|%1").arg(tr("Second line")),
+                 QStringLiteral("show_add_ons|%1").arg(tr("Add-ons column")),
+                 QStringLiteral("show_size|%1").arg(tr("Size column")),
+                 QStringLiteral("show_types|%1").arg(tr("Format column")),
+                 QStringLiteral("show_play_time|%1").arg(tr("Play time column")),
+                 QStringLiteral("steamgriddb_auto_art|%1|%2")
+                     .arg(tr("Download artwork automatically"),
+                          tr("Banners and missing icons from SteamGridDB")),
+                 QStringLiteral("steamgriddb_api_key|%1|%2")
+                     .arg(tr("SteamGridDB API key"), tr("Optional: not needed for artwork")),
+                 QStringLiteral("iidb_api_key")},
+                ui_tab_name},
 
             AdvancedSection{
                 tr("Lichii Web Service"),
@@ -1948,7 +1679,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("barrier_feedback_loops"),
                  QStringLiteral("vertex_input_dynamic_state"), QStringLiteral("async_presentation"),
                  QStringLiteral("native_compute_write_mark"),
-                 QStringLiteral("native_pipeline_wait_ms"),
                  QStringLiteral("skip_unbuilt_mesh_draws"),
                  QStringLiteral("gpu_unswizzle_texture_size"),
                  QStringLiteral("gpu_unswizzle_stream_size"),
@@ -2224,8 +1954,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
              {&values.vertex_input_dynamic_state, tr("Vertex input dynamic state"), {}},
              {&values.async_presentation, tr("Asynchronous presentation"), {}},
              {&values.native_compute_write_mark, tr("Switch 2 compute write mark"), {}},
-             {&values.native_pipeline_wait_ms, tr("Pipeline wait per frame"),
-              tr("Bounded unbuilt-shader mode only")},
              {&values.skip_unbuilt_mesh_draws,
               tr("Skip Switch 2 mesh draws with unbuilt shaders"),
               {}},

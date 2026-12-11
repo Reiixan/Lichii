@@ -85,6 +85,7 @@ private:
     bool nextendo_signing_in{};
     NextendoTone nextendo_tone{NextendoTone::Info};
     bool network_interface_chosen{};
+    bool showing_nextendo_profiles{};
     // The saved adapter while it is unavailable and Automatic stands in for it.
     QString network_interface_missing;
     std::optional<Common::Nextendo::OnlineStatus> nextendo_online;

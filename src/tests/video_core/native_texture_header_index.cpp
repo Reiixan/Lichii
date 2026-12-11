@@ -98,9 +98,10 @@ TEST_CASE("Xenoblade Chronicles 2's hinted uploads take the Maxwell GOB order",
     tic.height_minus_1.Assign(679);
     tic.raw[1] |= u64{1} << 24;
 
-    // The UI atlases the reported grid comes from.
+    // The UI atlases the reported grid comes from (including ASTC in TotK Switch 2 Edition).
     for (const auto format : {TextureFormat::DXT1, TextureFormat::DXT45, TextureFormat::DXN2,
-                              TextureFormat::R8}) {
+                              TextureFormat::R8, TextureFormat::ASTC_2D_4X4,
+                              TextureFormat::ASTC_2D_8X8}) {
         tic.format.Assign(format);
         const VideoCommon::ImageInfo info{tic};
         CHECK_FALSE(info.maxwell_gob_layout);
@@ -109,7 +110,8 @@ TEST_CASE("Xenoblade Chronicles 2's hinted uploads take the Maxwell GOB order",
 
     // sRGB conversion picks a different pixel format over the same stored blocks.
     tic.srgb_conversion.Assign(1);
-    for (const auto format : {TextureFormat::DXT1, TextureFormat::DXT45}) {
+    for (const auto format : {TextureFormat::DXT1, TextureFormat::DXT45,
+                              TextureFormat::ASTC_2D_4X4, TextureFormat::ASTC_2D_8X8}) {
         tic.format.Assign(format);
         CHECK(VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{tic}, tic));
     }
@@ -128,6 +130,24 @@ TEST_CASE("Xenoblade Chronicles 2's hinted uploads take the Maxwell GOB order",
     tic.height_minus_1.Assign(15);
     tic.depth_minus_1.Assign(15);
     CHECK(VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{tic}, tic));
+
+    // XC3's title-screen cloud density volume: hinted R8 128^3, block depth 4. The CPU wrote it in
+    // the Maxwell order (a frame dump shows 16-texel runs on alternate row pairs when read native).
+    const TICEntry clouds{.raw = {0x19a000007492491dULL, 0x0007010001600083ULL,
+                                  0x807f007fe900007fULL, 0x0000000003000000ULL}};
+    const VideoCommon::ImageInfo cloud_info{clouds};
+    REQUIRE(cloud_info.type == VideoCommon::ImageType::e3D);
+    REQUIRE(cloud_info.format == VideoCore::Surface::PixelFormat::R8_UNORM);
+    CHECK(VideoCommon::IsMaxwellGobUpload(cloud_info, clouds));
+    // Other hinted R8 volumes, with no evidence of their order, stay native.
+    TICEntry small_clouds = clouds;
+    small_clouds.depth_minus_1.Assign(63);
+    CHECK_FALSE(
+        VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{small_clouds}, small_clouds));
+    TICEntry mipped_clouds = clouds;
+    mipped_clouds.max_mip_level.Assign(1);
+    CHECK_FALSE(
+        VideoCommon::IsMaxwellGobUpload(VideoCommon::ImageInfo{mipped_clouds}, mipped_clouds));
 
     // A header without the hint keeps the Switch 2 order.
     tic.format.Assign(TextureFormat::DXT45);

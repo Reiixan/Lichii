@@ -197,10 +197,16 @@ VirtualDir NCA::GetParentDirectory() const {
 }
 
 NCAContentType NCA::GetType() const {
+    if (reader == nullptr) {
+        return NCAContentType::Program;
+    }
     return static_cast<NCAContentType>(reader->GetContentType());
 }
 
 u64 NCA::GetTitleId() const {
+    if (reader == nullptr) {
+        return 0;
+    }
     if (is_update) {
         return reader->GetProgramId() | 0x800;
     }
@@ -208,16 +214,24 @@ u64 NCA::GetTitleId() const {
 }
 
 RightsId NCA::GetRightsId() const {
-    RightsId result;
-    reader->GetRightsId(result.data(), result.size());
+    RightsId result{};
+    if (reader != nullptr) {
+        reader->GetRightsId(result.data(), result.size());
+    }
     return result;
 }
 
 u32 NCA::GetSDKVersion() const {
+    if (reader == nullptr) {
+        return 0;
+    }
     return reader->GetSdkAddonVersion();
 }
 
 u8 NCA::GetKeyGeneration() const {
+    if (reader == nullptr) {
+        return 0;
+    }
     return reader->GetKeyGeneration();
 }
 

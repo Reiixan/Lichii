@@ -68,6 +68,8 @@ constexpr auto PresenceMinInterval = std::chrono::seconds{30};
 // The configured opt-in in the launcher, or the opt-in captured at game launch.
 bool OnlinePlayActive();
 bool GameOnlineEnabled();
+bool GameOnlineSupported();
+void SetGameOnlineSupported(bool supported);
 
 class GameOnlinePlay {
 public:

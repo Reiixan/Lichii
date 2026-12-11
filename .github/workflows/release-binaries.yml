@@ -1,5 +1,8 @@
 name: release-binaries
 
+# nightly.yml finds nightly runs of nx2's head by this name; test runs that don't publish differ.
+run-name: ${{ inputs.nightly && format('release-binaries nightly{0} {1}', !inputs.publish_release && ' test' || '', github.sha) || '' }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -17,6 +20,10 @@ on:
         default: false
       pgo_train:
         description: Build only the PGO entries, instrumented for training a profile (test builds only, see docs/CI.md)
+        type: boolean
+        default: false
+      nightly:
+        description: Build for the nightly channel; with publish_release, replace the rolling nightly pre-release (nx2 only)
         type: boolean
         default: false
   push:
@@ -76,8 +83,9 @@ env:
 
 # A running build is never cancelled: it finishes and publishes. A push meanwhile queues one build;
 # a later push replaces it, so the newest commit builds as soon as the running one is done.
+# Nightly runs queue apart, so a queued nightly never replaces a queued stable build.
 concurrency:
-  group: release-binaries-${{ github.ref }}
+  group: release-binaries-${{ github.ref }}${{ inputs.nightly && '-nightly' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -112,8 +120,14 @@ jobs:
           echo "pgo_train builds are instrumented for profile training; run them with publish_release=false"
           exit 1
 
+      - name: Refuse to publish a nightly from another branch
+        if: inputs.nightly && inputs.publish_release && github.ref != 'refs/heads/nx2'
+        run: |
+          echo "Only nx2 publishes the nightly pre-release; run other branches with publish_release=false"
+          exit 1
+
       - name: Prepare release tag
-        if: github.event_name == 'push' || inputs.publish_release
+        if: (github.event_name == 'push' || inputs.publish_release) && !inputs.nightly
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,7 +153,9 @@ jobs:
       contents: read
       actions: write
     env:
-      LICHII_USE_PENDING_RELEASE_NOTES: ${{ inputs.publish_release && inputs.include_whats_new && 'ON' || 'OFF' }}
+      LICHII_USE_PENDING_RELEASE_NOTES: ${{ inputs.publish_release && inputs.include_whats_new && !inputs.nightly && 'ON' || 'OFF' }}
+      # Baked into the binaries: the update checker compares release tags against it.
+      LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
@@ -167,6 +183,17 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v5
 
+      - name: Exclude build directories from Windows Defender
+        if: startsWith(matrix.platform, 'windows')
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP
+            Set-MpPreference -DisableRealtimeMonitoring $true
+          } catch {
+            Write-Host "Skipping Defender tuning: $_"
+          }
+
       # The Azure Ubuntu mirror the x86-64 runners use sometimes serves these packages at a few
       # hundred KB/s, which made this step take 20 to 40 minutes, so their .deb files are cached.
       - name: Restore apt packages
@@ -175,9 +202,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/apt-archives
-          key: apt-${{ matrix.platform }}-v1-${{ github.run_id }}
+          key: apt-${{ matrix.platform }}-v2-${{ github.run_id }}
           restore-keys: |
-            apt-${{ matrix.platform }}-v1-
+            apt-${{ matrix.platform }}-v2-
 
       - name: Install Linux dependencies
         if: startsWith(matrix.platform, 'linux')
@@ -188,33 +215,41 @@ jobs:
           echo "Dir::Cache::Archives \"$RUNNER_TEMP/apt-archives\";" |
             sudo tee /etc/apt/apt.conf.d/90lichii-archives > /dev/null
           sudo apt-get update
+          # Qt 6.8.3 is installed separately and Boost 1.92 is bundled via CPM, so skip Ubuntu's
+          # unused qt6-*-dev (which pulls in ~200 MB of LLVM 15) and libboost-*-dev packages.
           sudo apt-get install -y --no-install-recommends \
-            autoconf cmake g++ gcc git glslang-tools libglu1-mesa-dev \
+            autoconf g++ gcc git glslang-tools libglu1-mesa-dev libegl-dev \
+            libdbus-1-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libpulse-dev libtool libudev-dev libxkbcommon-x11-0 \
-            mesa-common-dev nasm ninja-build qt6-base-private-dev \
-            qt6-charts-dev qt6-tools-dev libavfilter-dev libavcodec-dev \
-            libswscale-dev pkg-config zlib1g-dev libva-dev libvdpau-dev \
-            spirv-tools spirv-headers libusb-1.0-0-dev \
-            libboost-dev libboost-fiber-dev libboost-context-dev \
-            libopus-dev libasound2-dev ccache llvm python3-zstandard \
+            mesa-common-dev mold nasm ninja-build pigz \
+            libavfilter-dev libavcodec-dev libswscale-dev pkg-config zlib1g-dev \
+            libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
+            libopus-dev libasound2-dev ccache python3-zstandard \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
             libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+          cmake --version
 
-      # The packages docs/Deps.md lists for macOS, plus ccache. The runner image can carry a
-      # freetype 2.15.0 bottle that links /usr/lib/libhvf.dylib, which macOS has only from 15.4, so
-      # the bundled copy stopped the app from starting on 15.0 to 15.3 (#892). Homebrew rebuilt the
-      # Sequoia bottle without HVF (homebrew-core 85373af); a rebuilt bottle keeps the version
-      # number, so only an updated tap and an explicit reinstall replace the image's copy.
+      # Only install the Homebrew bottles macOS builds actually link: qtbase + qttools +
+      # qtimageformats instead of the 38-formula umbrella qt@6 (which pours qtwebengine and makes
+      # macdeployqt spend minutes scanning unused plugins), and skip packages forced bundled by CPM.
+      # The runner image can carry a freetype 2.15.0 bottle that links /usr/lib/libhvf.dylib, which
+      # macOS has only from 15.4, so the bundled copy stopped the app from starting on 15.0 to 15.3
+      # (#892). Homebrew rebuilt the Sequoia bottle without HVF (homebrew-core 85373af); a rebuilt
+      # bottle keeps the version number, so only an updated tap and an explicit reinstall replace
+      # the image's copy.
       - name: Install macOS dependencies
         if: startsWith(matrix.platform, 'macos')
         shell: bash
         env:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
           HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
+          HOMEBREW_NO_ANALYTICS: 1
         run: |
-          brew install autoconf automake boost ffmpeg fmt glslang hidapi libtool libusb lz4 ninja \
-            nlohmann-json openssl pkg-config qt@6 sdl3 speexdsp zlib zstd cmake catch2 molten-vk \
-            vulkan-loader spirv-tools vulkan-utility-libraries ccache
+          brew install boost cmake ffmpeg fmt glslang libusb lz4 ninja \
+            nlohmann-json openssl pkg-config qtbase qttools qtimageformats sdl3 zlib \
+            vulkan-loader spirv-tools ccache
           freetype="$(brew --prefix freetype)/lib/libfreetype.6.dylib"
           if otool -L "$freetype" | grep -F /usr/lib/libhvf.dylib > /dev/null; then
             brew update --quiet
@@ -225,27 +260,63 @@ jobs:
             fi
           fi
 
+      # Restore Qt 6.8.3 directly before install-qt-action: install-qt-action otherwise pip-installs
+      # aqtinstall and builds inflate64 from source (~30-70 s) even on a cache hit, and keys Linux
+      # caches by kernel release (creating duplicate ~300 MB entries).
+      - name: Restore Qt cache
+        if: startsWith(matrix.platform, 'linux') || startsWith(matrix.platform, 'windows')
+        id: qt-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: qt-6.8.3-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install Qt on Linux x86_64
-        if: startsWith(matrix.platform, 'linux') && runner.arch != 'ARM64'
+        if: startsWith(matrix.platform, 'linux') && runner.arch != 'ARM64' && steps.qt-cache.outputs.cache-hit != 'true'
         uses: jurplel/install-qt-action@v4
         with:
           version: "6.8.3"
           host: linux
           target: desktop
           arch: linux_gcc_64
-          modules: qtcharts qtimageformats
-          cache: true
+          dir: ${{ runner.temp }}
+          modules: qtimageformats
+          cache: false
 
       - name: Install Qt on Linux ARM64
-        if: startsWith(matrix.platform, 'linux') && runner.arch == 'ARM64'
+        if: startsWith(matrix.platform, 'linux') && runner.arch == 'ARM64' && steps.qt-cache.outputs.cache-hit != 'true'
         uses: jurplel/install-qt-action@v4
         with:
           version: "6.8.3"
           host: linux_arm64
           target: desktop
           arch: linux_gcc_arm64
-          modules: qtcharts qtimageformats
-          cache: true
+          dir: ${{ runner.temp }}
+          modules: qtimageformats
+          cache: false
+
+      - name: Save Qt cache on Linux
+        if: startsWith(matrix.platform, 'linux') && github.ref == 'refs/heads/nx2' && (!matrix.pgo || inputs.pgo_train) && steps.qt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Configure Qt environment on Linux
+        if: startsWith(matrix.platform, 'linux')
+        shell: bash
+        run: |
+          arch_dir=$([ "${{ runner.arch }}" = "ARM64" ] && echo gcc_arm64 || echo gcc_64)
+          qt_root="$RUNNER_TEMP/Qt/6.8.3/$arch_dir"
+          test -d "$qt_root/lib/cmake/Qt6"
+          {
+            echo "QT_ROOT_DIR=$qt_root"
+            echo "Qt6_DIR=$qt_root"
+            echo "QT_PLUGIN_PATH=$qt_root/plugins"
+            echo "LD_LIBRARY_PATH=$qt_root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$qt_root/bin" >> "$GITHUB_PATH"
 
       # Ubuntu's own clang 18 cannot read a profile from a current LLVM, so take clang from the LLVM
       # apt repo. The versioned packages are named explicitly: that repo's unversioned clang/lld
@@ -319,6 +390,14 @@ jobs:
         if: startsWith(matrix.platform, 'windows')
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Restore LLVM cache on Windows
+        if: startsWith(matrix.platform, 'windows')
+        id: llvm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-win64-v1-${{ hashFiles('tools/windows/install-llvm.ps1') }}
+
       # clang-cl compiles against the MSVC headers, libraries and SDK that the previous step put
       # on PATH; only the compiler, linker and archiver come from this LLVM.
       - name: Install LLVM on Windows
@@ -326,16 +405,47 @@ jobs:
         shell: pwsh
         run: ./tools/windows/install-llvm.ps1
 
+      - name: Save LLVM cache on Windows
+        if: startsWith(matrix.platform, 'windows') && github.ref == 'refs/heads/nx2' && (!matrix.pgo || inputs.pgo_train) && steps.llvm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
       - name: Install Qt on Windows
-        if: startsWith(matrix.platform, 'windows')
+        if: startsWith(matrix.platform, 'windows') && steps.qt-cache.outputs.cache-hit != 'true'
         uses: jurplel/install-qt-action@v4
         with:
           version: "6.8.3"
           host: windows
           target: desktop
           arch: win64_msvc2022_64
-          modules: qtcharts qtimageformats
-          cache: true
+          dir: ${{ runner.temp }}
+          modules: qtimageformats
+          cache: false
+
+      - name: Save Qt cache on Windows
+        if: startsWith(matrix.platform, 'windows') && github.ref == 'refs/heads/nx2' && (!matrix.pgo || inputs.pgo_train) && steps.qt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/Qt
+          key: ${{ steps.qt-cache.outputs.cache-primary-key }}
+
+      - name: Configure Qt environment on Windows
+        if: startsWith(matrix.platform, 'windows')
+        shell: pwsh
+        run: |
+          $qtRoot = Join-Path $env:RUNNER_TEMP 'Qt/6.8.3/msvc2022_64'
+          if (-not (Test-Path (Join-Path $qtRoot 'lib/cmake/Qt6') -PathType Container)) {
+            throw "Qt installation missing at $qtRoot"
+          }
+          $qtRootFwd = $qtRoot.Replace('\', '/')
+          "QT_ROOT_DIR=$qtRootFwd" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "Qt6_DIR=$qtRootFwd" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "QT_PLUGIN_PATH=$qtRootFwd/plugins" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          (Join-Path $qtRoot 'bin') | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       # ccache rather than sccache, as in build-check: sccache has no direct mode for clang-cl, so
       # every hit still ran the preprocessor and a build with 96% hits compiled for 13 minutes.
@@ -344,22 +454,18 @@ jobs:
         shell: pwsh
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'ccache.zip'
-          Invoke-WebRequest -OutFile $zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download ccache" }
           if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne '6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84') {
               throw 'ccache checksum mismatch'
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
           Join-Path $env:RUNNER_TEMP 'ccache-4.14.2-windows-x86_64' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
-      - name: Install Vulkan SDK on Windows
+      - name: Install glslang on Windows
         if: startsWith(matrix.platform, 'windows')
         shell: pwsh
-        run: ./tools/windows/install-vulkan-sdk.ps1
-
-      - name: Verify Vulkan tools on Windows
-        if: startsWith(matrix.platform, 'windows')
-        shell: pwsh
-        run: glslangValidator --version
+        run: ./tools/windows/install-glslang.ps1
 
       # Only the SDK's headers are kept: the tracker loads GFSDK_Aftermath_Lib.x64.dll at run time,
       # so the tester supplies his own copy and the artifact holds no NVIDIA files.
@@ -386,10 +492,22 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: .cache/cpm
-          key: cpm-${{ matrix.platform }}-v2-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'CMakeModules/CPM*.cmake', 'externals/**/CMakeLists.txt', 'src/**/CMakeLists.txt') }}
+          key: cpm-${{ runner.os }}-v3-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'CMakeModules/CPM*.cmake', 'externals/**/CMakeLists.txt', 'src/**/CMakeLists.txt') }}
           restore-keys: |
+            cpm-${{ runner.os }}-v3-
             cpm-${{ matrix.platform }}-v2-
-            cpm-${{ runner.os }}-
+
+      - name: Read runner image version
+        id: runner-env
+        shell: bash
+        run: echo "image_version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore CMake feature probes
+        id: probe-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/cmake-probes.cmake
+          key: cmake-probes-v1-${{ matrix.platform }}-img-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'externals/CMakeLists.txt', 'tools/windows/install-llvm.ps1', 'tools/ci/cmake_probe_cache.py') }}
 
       - name: Restore compiler objects
         id: compiler-cache
@@ -400,16 +518,21 @@ jobs:
             .lto-cache
           # The profile's hash is part of the key, so objects built against an older profile are
           # never restored.
-          key: objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v3-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v4-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v3-${{ github.sha }}-
-            objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v3-
+            objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v4-${{ github.sha }}-
+            objects-${{ matrix.platform }}${{ matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '' }}-v4-
+            ${{ !startsWith(matrix.platform, 'windows') && format('objects-{0}{1}-v3-', matrix.platform, matrix.profile && format('-{0}', hashFiles(matrix.profile)) || '') || '' }}
 
       - name: Configure Linux
         if: startsWith(matrix.platform, 'linux')
         shell: bash
         run: |
           set -euo pipefail
+          probe_args=()
+          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
+            probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
+          fi
           flags=(
             -DCMAKE_BUILD_TYPE=Release
             -DBUILD_TESTING=OFF
@@ -424,7 +547,7 @@ jobs:
             -DVulkanHeaders_FORCE_BUNDLED=ON
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON
             -DENABLE_UPDATE_CHECKER=ON
-            -DLICHII_BUILD_TAG=build-${{ github.run_number }}
+            "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG"
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES"
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }}
             -DUSE_DISCORD_PRESENCE=OFF
@@ -435,19 +558,20 @@ jobs:
             # file-local (static or anonymous-namespace) function by its file's path, so
             # static-func-strip-dirname-prefix drops the directories down to the source root, and
             # a profile trained with the same option in any checkout matches (docs/CI.md).
-            # pgo-warn-missing-function warns for each function the profile has no entry for,
-            # which the summary below counts. A pgo_train run builds the same code instrumented
-            # instead; atomic counters keep the emulator's threads from losing counts.
+            # PGO flags are scoped to src/ via LICHII_SRC_COMPILE_OPTIONS so bundled externals
+            # do not reload the profile or emit thousands of irrelevant missing-profile warnings.
             strip_n=$(( $(printf '%s' "$PWD" | tr -cd / | wc -c) + 1 ))
             gcc_dir="/usr/lib/gcc/$(gcc -dumpmachine)/$PGO_GCC_MAJOR"
-            profile="-mllvm -static-func-strip-dirname-prefix=$strip_n --gcc-install-dir=$gcc_dir"
+            src_opts="-mllvm -static-func-strip-dirname-prefix=$strip_n"
+            link_flags="-B/usr/lib/llvm-$PGO_LLVM_VERSION/bin -fuse-ld=lld"
             if [ '${{ inputs.pgo_train }}' = true ]; then
-              profile+=" -fprofile-generate -fprofile-update=atomic"
+              src_opts+=" -fprofile-generate -fprofile-update=atomic"
+              link_flags+=" -fprofile-generate"
             else
               # no-pgo-warn-mismatch-comdat-weak=false also reports the hash mismatches of template
               # and inline functions, which clang otherwise keeps silent; it changes only
               # diagnostics.
-              profile+=" -fprofile-use=$PWD/${{ matrix.profile }} \
+              src_opts+=" -fprofile-use=$PWD/${{ matrix.profile }} \
                 -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false \
                 -Wbackend-plugin -Wno-error=backend-plugin \
                 -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
@@ -457,10 +581,13 @@ jobs:
             flags+=(
               "-DCMAKE_C_COMPILER=clang-$PGO_LLVM_VERSION"
               "-DCMAKE_CXX_COMPILER=clang++-$PGO_LLVM_VERSION"
-              "-DCMAKE_EXE_LINKER_FLAGS=-B/usr/lib/llvm-$PGO_LLVM_VERSION/bin -fuse-ld=lld"
-              "-DCMAKE_C_FLAGS=$profile"
-              "-DCMAKE_CXX_FLAGS=$profile"
+              "-DCMAKE_EXE_LINKER_FLAGS=$link_flags"
+              "-DCMAKE_C_FLAGS=--gcc-install-dir=$gcc_dir"
+              "-DCMAKE_CXX_FLAGS=--gcc-install-dir=$gcc_dir"
+              "-DLICHII_SRC_COMPILE_OPTIONS=$src_opts"
             )
+          else
+            flags+=(-DUSE_FASTER_LINKER=ON)
           fi
           # Which standard library the build compiles against (docs/CI.md, Linux PGO profile). For
           # the PGO entry it must be the pinned GCC's: anything else stops the job.
@@ -475,7 +602,7 @@ jobs:
           else
             c++ -v 2>&1 | grep -E '^gcc version|Selected GCC' || true
           fi
-          cmake -S . -B build/release -G Ninja "${flags[@]}"
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${flags[@]}"
 
       # A profile older than the source only warns: functions changed since training lose their
       # profile data and are optimized as in the ThinLTO build. clang-cl 22 reads LLVM's indexed
@@ -488,31 +615,44 @@ jobs:
       - name: Configure Windows
         if: startsWith(matrix.platform, 'windows')
         shell: bash
+        env:
+          # Prevent Git Bash / MSYS2 from rewriting clang-cl/lld flags like /Z7 or -fprofile-use=D:/...
+          MSYS_NO_PATHCONV: 1
+          MSYS2_ARG_CONV_EXCL: "*"
         run: |
           set -euo pipefail
-          flags="-DWIN32 -D_WINDOWS -DNOMINMAX -flto=thin"
+          probe_args=()
+          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
+            probe_args=(-C "$(cygpath -m "$RUNNER_TEMP/cmake-probes.cmake")")
+          fi
+          base_flags="-DWIN32 -D_WINDOWS -DNOMINMAX"
+          # Scope embedded debug info, GHASH, ThinLTO, and PGO to src/ (including dynarmic) so
+          # bundled externals compile as cached native objects instead of entering ThinLTO or PDB
+          # type merging, and serialize linking so eden-cli and lichii don't thrash runner RAM.
+          src_flags="-Z7 -gcodeview-ghash -flto=thin"
           if [ '${{ matrix.pgo }}' = true ]; then
             root=$(cygpath -m "$PWD")
             strip_n=$(( $(printf '%s' "$root" | tr -cd / | wc -c) + 1 ))
-            flags+=" -fmacro-prefix-map=$root/= -mllvm -static-func-strip-dirname-prefix=$strip_n"
+            src_flags+=" -fmacro-prefix-map=$root/= -mllvm -static-func-strip-dirname-prefix=$strip_n"
             if [ '${{ inputs.pgo_train }}' = true ]; then
-              flags+=" -fprofile-generate -fprofile-update=atomic"
+              src_flags+=" -fprofile-generate -fprofile-update=atomic"
             else
-              flags+=" -fprofile-use=$(cygpath -m "$PWD/${{ matrix.profile }}")"
-              flags+=" -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false"
-              flags+=" -Wno-error=profile-instr-out-of-date -Wno-error=profile-instr-unprofiled"
-              flags+=" -Wno-error=backend-plugin"
+              src_flags+=" -fprofile-use=$(cygpath -m "$PWD/${{ matrix.profile }}")"
+              src_flags+=" -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false"
+              src_flags+=" -Wno-error=profile-instr-out-of-date -Wno-error=profile-instr-unprofiled"
+              src_flags+=" -Wno-error=backend-plugin"
             fi
           fi
           # The ThinLTO backend runs at link time, which ccache doesn't cover; lld caches each
-          # module's native code, so a link only recompiles the modules that changed. One build's
-          # entries take 1.3 GB.
-          lto_cache="/lldltocache:$(cygpath -m "$PWD/.lto-cache") /lldltocachepolicy:cache_size_bytes=1500m"
+          # module's native code, so a link only recompiles the modules that changed. prune_interval=0s
+          # forces pruning after each link (the default 20 min interval skipped pruning on restored
+          # caches and let .lto-cache grow to 2.9 GB).
+          lto_cache="/lldltocache:$(cygpath -m "$PWD/.lto-cache") /lldltocachepolicy:prune_interval=0s:prune_after=1h:cache_size_bytes=1600m"
           aftermath=()
           if [ '${{ inputs.nsight_aftermath }}' = true ]; then
             aftermath=(-DENABLE_NSIGHT_AFTERMATH=ON)
           fi
-          cmake -S . -B build/release -G Ninja "${aftermath[@]}" \
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja "${aftermath[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DLICHII_TESTS=OFF \
@@ -524,27 +664,33 @@ jobs:
             -DENABLE_QT_TRANSLATION=ON \
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
-            -DLICHII_BUILD_TAG=build-${{ github.run_number }} \
+            "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=OFF \
             -DUSE_CCACHE=ON \
-            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=${{ matrix.pgo && 'ON' || 'OFF' }} \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
+            -DCMAKE_JOB_POOLS:STRING=link=1 \
+            -DCMAKE_JOB_POOL_LINK=link \
             "-DCMAKE_C_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
             "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
             "-DCMAKE_LINKER=$LLVM_ROOT/bin/lld-link.exe" \
             "-DCMAKE_AR=$LLVM_ROOT/bin/llvm-lib.exe" \
-            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
-            "-DCMAKE_EXE_LINKER_FLAGS=/DEBUG:FULL /OPT:REF /OPT:ICF $lto_cache" \
-            "-DCMAKE_C_FLAGS=$flags" \
-            "-DCMAKE_CXX_FLAGS=-EHsc $flags"
+            "-DCMAKE_EXE_LINKER_FLAGS=/DEBUG:GHASH /DEBUG:FULL /OPT:REF /OPT:ICF $lto_cache" \
+            "-DCMAKE_C_FLAGS=$base_flags" \
+            "-DCMAKE_CXX_FLAGS=-EHsc $base_flags" \
+            "-DLICHII_SRC_COMPILE_OPTIONS=$src_flags"
 
       - name: Configure macOS
         if: startsWith(matrix.platform, 'macos')
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . -B build/release -G Ninja \
+          probe_args=()
+          if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
+            probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
+          fi
+          cmake ${probe_args[@]+"${probe_args[@]}"} -S . -B build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DLICHII_TESTS=OFF \
@@ -553,19 +699,36 @@ jobs:
             -DLICHII_ROOM_STANDALONE=OFF \
             -DLICHII_USE_BUNDLED_QT=OFF \
             -DENABLE_QT_TRANSLATION=ON \
-            "-DCMAKE_PREFIX_PATH=$(brew --prefix qt@6);$(brew --prefix zlib)" \
+            "-DCMAKE_PREFIX_PATH=$(brew --prefix);$(brew --prefix zlib)" \
+            "-DQT_HOST_PATH=$(brew --prefix)" \
+            "-DQt6LinguistTools_DIR=$(brew --prefix qttools)/lib/cmake/Qt6LinguistTools" \
             "-DOPENSSL_ROOT_DIR=$(brew --prefix openssl)" \
             -DVulkanHeaders_FORCE_BUNDLED=ON \
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=ON \
-            -DLICHII_BUILD_TAG=build-${{ github.run_number }} \
+            "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=OFF \
             -DUSE_CCACHE=ON
 
+      - name: Export CMake feature probes
+        if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then py=python; else py=python3; fi
+          "$py" tools/ci/cmake_probe_cache.py build/release/CMakeCache.txt "$RUNNER_TEMP/cmake-probes.cmake"
+
+      - name: Save CMake feature probes
+        if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/cmake-probes.cmake
+          key: ${{ steps.probe-cache.outputs.cache-primary-key }}
+
       - name: Save CPM downloads
-        if: github.ref == 'refs/heads/nx2' && steps.cpm-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/nx2' && (!matrix.pgo || inputs.pgo_train) && steps.cpm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: .cache/cpm
@@ -683,8 +846,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tools/ci/prune-caches.sh '^objects-${{ matrix.platform }}(-[0-9a-f]{64})?-v[0-9]+-' '${{ steps.compiler-cache.outputs.cache-primary-key }}'
-          tools/ci/prune-caches.sh '^cpm-${{ matrix.platform }}-v[0-9]+-' '${{ steps.cpm-cache.outputs.cache-primary-key }}'
+          if [ '${{ matrix.pgo }}' != 'true' ]; then
+            tools/ci/prune-caches.sh '^cpm-(${{ runner.os }}|${{ matrix.platform }})-v[0-9]+-' '${{ steps.cpm-cache.outputs.cache-primary-key }}'
+          fi
           tools/ci/prune-caches.sh '^apt-${{ matrix.platform }}-v[0-9]+-' '${{ steps.apt-cache.outputs.cache-primary-key }}'
+          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-${{ matrix.platform }}-img-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          if [[ '${{ matrix.platform }}' == windows* && '${{ matrix.pgo }}' != 'true' ]]; then
+            tools/ci/prune-caches.sh '^llvm-win64-v[0-9]+-' '${{ steps.llvm-cache.outputs.cache-primary-key }}'
+          fi
 
       # fsr4-vk, the community Vulkan port of FSR 4 that the x86-64 Linux packages ship
       # (tools/fsr4-vk/build.sh pins its commit and AMD's DLL it is built from). The build's inputs
@@ -719,6 +888,14 @@ jobs:
       # folder for systems without FUSE, with lichii and eden-cli links at its top. Both run on
       # glibc 2.39+ systems. A tar.gz of the bare programs needed the Qt 6.8 they were built
       # against installed system-wide (#901).
+      - name: Restore linuxdeploy tools
+        if: startsWith(matrix.platform, 'linux')
+        id: linuxdeploy-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/linuxdeploy
+          key: linuxdeploy-${{ runner.arch }}-v1
+
       - name: Package Linux AppImage and tar.gz
         if: startsWith(matrix.platform, 'linux')
         shell: bash
@@ -730,10 +907,14 @@ jobs:
           tools="$RUNNER_TEMP/linuxdeploy"
           mkdir -p "$tools"
           arch=$(uname -m)   # aarch64 or x86_64
-          curl -fsSL -o "$tools/linuxdeploy-$arch.AppImage" \
-          https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage
-          curl -fsSL -o "$tools/linuxdeploy-plugin-qt-$arch.AppImage" \
-          https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-$arch.AppImage
+          if [ ! -x "$tools/linuxdeploy-$arch.AppImage" ]; then
+            curl -fsSL -o "$tools/linuxdeploy-$arch.AppImage" \
+              "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage"
+          fi
+          if [ ! -x "$tools/linuxdeploy-plugin-qt-$arch.AppImage" ]; then
+            curl -fsSL -o "$tools/linuxdeploy-plugin-qt-$arch.AppImage" \
+              "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-$arch.AppImage"
+          fi
           chmod +x "$tools"/*.AppImage
           # The desktop file names its icon io.github.zortos293.lichii.
           icon="$RUNNER_TEMP/io.github.zortos293.lichii.png"
@@ -744,7 +925,7 @@ jobs:
           export EXTRA_QT_MODULES=waylandcompositor
           export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
           # Embedded in the AppImage metadata; matches the release tag (build-N) plus the commit.
-          export LDAI_VERSION="build-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          export LDAI_VERSION="${LICHII_BUILD_TAG}-${GITHUB_SHA::7}"
           export LDAI_OUTPUT="lichii-${GITHUB_SHA}-${{ matrix.platform }}.AppImage"
           export OUTPUT="$LDAI_OUTPUT"
           export ARCH="$arch"
@@ -772,8 +953,25 @@ jobs:
           mv AppDir lichii
           ln -s usr/bin/lichii lichii/lichii
           ln -s usr/bin/eden-cli lichii/eden-cli
-          tar -czf "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz" lichii
+          tar -I pigz -cf "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz" lichii
           ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz"
+
+      - name: Save linuxdeploy tools
+        if: startsWith(matrix.platform, 'linux') && github.ref == 'refs/heads/nx2' && (!matrix.pgo || inputs.pgo_train) && steps.linuxdeploy-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/linuxdeploy
+          key: ${{ steps.linuxdeploy-cache.outputs.cache-primary-key }}
+
+      - name: Verify Linux package contents
+        if: startsWith(matrix.platform, 'linux')
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          fsr4=amd_fidelityfx_upscaler_vk.so
+          LDAI_OUTPUT="lichii-${GITHUB_SHA}-${{ matrix.platform }}.AppImage"
           if tar -tzf "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz" | grep '/libvulkan\.so'; then
             echo "::error::The package bundles the Vulkan loader"
             exit 1
@@ -829,30 +1027,70 @@ jobs:
           test ! -e "$app/Contents/MacOS/nx2_switches.txt"
           python3 tools/nx2/test_switches.py SwitchDiscovery.test_signed_macos_resources_and_precedence
           cp build/release/bin/eden-cli "$app/Contents/MacOS/eden-cli"
-          "$(brew --prefix qt@6)/bin/macdeployqt" "$app" \
+          macdeployqt=$(command -v macdeployqt || echo "$(brew --prefix qttools)/bin/macdeployqt")
+          "$macdeployqt" "$app" \
             -executable="$app/Contents/MacOS/eden-cli" -libpath="$(brew --prefix)/lib" \
             -always-overwrite -verbose=1
           # Qt's virtual keyboard input plugin pulls in the QML stack, which the emulator doesn't use.
           rm -f "$app/Contents/PlugIns/platforminputcontexts/libqtvirtualkeyboardplugin.dylib"
+          # macdeployqt occasionally leaves transitive Homebrew dylibs (such as libbrotlicommon)
+          # with an unrewritten install name or external LC_LOAD_DYLIB. Bundle any missed dylibs
+          # into Contents/Frameworks and rewrite their IDs/references to @rpath before checking.
+          while :; do
+            added=0
+            binaries=$(find "$app/Contents" -type f \( -perm -u+x -o -name '*.dylib' \) \
+              -exec sh -c 'file -b "$1" | grep -q Mach-O' _ {} \; -print)
+            while IFS= read -r binary; do
+              [ -n "$binary" ] || continue
+              chmod u+w "$binary"
+              dylib_id=$(otool -D "$binary" | sed -n '2p')
+              case "$dylib_id" in
+                /opt/homebrew/*|/usr/local/*)
+                  install_name_tool -id "@rpath/$(basename "$binary")" "$binary"
+                  ;;
+              esac
+              while IFS= read -r dep; do
+                [ -n "$dep" ] || continue
+                base=$(basename "$dep")
+                dest="$app/Contents/Frameworks/$base"
+                if [ ! -e "$dest" ] && [ -f "$dep" ]; then
+                  cp -L "$dep" "$dest"
+                  chmod u+w "$dest"
+                  install_name_tool -id "@rpath/$base" "$dest"
+                  added=1
+                fi
+                if [ -e "$dest" ]; then
+                  install_name_tool -change "$dep" "@rpath/$base" "$binary"
+                fi
+              done < <(otool -L "$binary" | tail -n +2 | awk '{print $1}' | { grep -E '^/(opt/homebrew|usr/local)/.*\.dylib$' || true; })
+            done <<< "$binaries"
+            if [ "$added" -eq 0 ]; then
+              break
+            fi
+          done
           binaries=$(find "$app/Contents" -type f \( -perm -u+x -o -name '*.dylib' \) \
             -exec sh -c 'file -b "$1" | grep -q Mach-O' _ {} \; -print)
-          for binary in $binaries; do
+          while IFS= read -r binary; do
+            [ -n "$binary" ] || continue
             otool -l "$binary" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' |
               { grep -E -e '^/(opt/homebrew|usr/local)/' -e "^$GITHUB_WORKSPACE/" || true; } |
               while read -r rpath; do
                 install_name_tool -delete_rpath "$rpath" "$binary" 2> /dev/null
               done
-          done
+          done <<< "$binaries"
           # Libraries that load their dependencies through @rpath find them in the bundle.
           for program in lichii eden-cli; do
             install_name_tool -add_rpath @executable_path/../Frameworks \
               "$app/Contents/MacOS/$program" 2> /dev/null
           done
-          leaks=$(for binary in $binaries; do
-            otool -L "$binary" | grep -E -e '^\s+/(opt/homebrew|usr/local)/' -e "^\s+$GITHUB_WORKSPACE/"
+          leaks=$(while IFS= read -r binary; do
+            [ -n "$binary" ] || continue
+            otool -L "$binary" | { grep -E -e '^\s+/(opt/homebrew|usr/local)/' -e "^\s+$GITHUB_WORKSPACE/" || true; } |
+              sed "s|^|$binary: |"
             otool -l "$binary" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' |
-              grep -E -e '^/(opt/homebrew|usr/local)/' -e "^$GITHUB_WORKSPACE/"
-          done || true)
+              { grep -E -e '^/(opt/homebrew|usr/local)/' -e "^$GITHUB_WORKSPACE/" || true; } |
+              sed "s|^|$binary (rpath): |"
+          done <<< "$binaries")
           if [ -n "$leaks" ]; then
             echo "References still pointing outside the bundle:"
             echo "$leaks" | sort -u
@@ -860,9 +1098,12 @@ jobs:
           fi
           # dyld refuses to start the app when a linked system library is missing, and libhvf.dylib
           # ships only with macOS 15.4 and later, newer than the 15.0 deployment target (#892).
-          hvf=$(for binary in $binaries; do
-            otool -L "$binary" | grep -F /usr/lib/libhvf.dylib > /dev/null && echo "$binary"
-          done || true)
+          hvf=$(while IFS= read -r binary; do
+            [ -n "$binary" ] || continue
+            if otool -L "$binary" | grep -F /usr/lib/libhvf.dylib > /dev/null; then
+              echo "$binary"
+            fi
+          done <<< "$binaries")
           if [ -n "$hvf" ]; then
             echo "::error::these link /usr/lib/libhvf.dylib, which macOS 15.0 to 15.3 lack: $hvf"
             exit 1
@@ -876,15 +1117,23 @@ jobs:
             codesign --force --sign - --entitlements dist/eglantine.entitlements "$app"
           fi
           codesign --verify --deep --strict "$app"
-          ditto -c -k --keepParent "$app" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip"
-          ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip"
-          # Also ship a .dmg (drag lichii.app onto Applications).
+          # Build the zip and dmg in parallel.
           dmgdir=$(mktemp -d)
+          ditto -c -k --keepParent "$app" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" &
+          zip_pid=$!
           ditto "$app" "$dmgdir/lichii.app"
           ln -s /Applications "$dmgdir/Applications"
           hdiutil create -volname "Lichii" -srcfolder "$dmgdir" -ov -format UDZO \
-            "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg"
-          ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg"
+            "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg" &
+          dmg_pid=$!
+          zip_status=0
+          dmg_status=0
+          wait "$zip_pid" || zip_status=$?
+          wait "$dmg_pid" || dmg_status=$?
+          if [ "$zip_status" -ne 0 ] || [ "$dmg_status" -ne 0 ]; then
+            exit 1
+          fi
+          ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg"
 
       # The artifact is the bin folder itself: GitHub zips artifacts on download, and uploading a
       # zip gave a zip inside a zip. The release job zips it once for the release.
@@ -934,7 +1183,8 @@ jobs:
 
   # Publishes every binary as a GitHub pre-release once every platform built: on pushes to
   # nx2-experimental, and on manual runs unless "Publish the binaries as a GitHub release" is
-  # unticked.
+  # unticked. A nightly run replaces the files and notes of the rolling "nightly" pre-release
+  # instead, and never makes a build-N tag or release.
   release:
     name: Publish release
     needs: build
@@ -943,6 +1193,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out the nightly publish script
+        if: inputs.nightly
+        uses: actions/checkout@v5
+        with:
+          path: ci-src
+          sparse-checkout: tools/ci
+          persist-credentials: false
+
       - name: Download binaries
         uses: actions/download-artifact@v7
         with:
@@ -978,14 +1236,23 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          NIGHTLY: ${{ inputs.nightly && 'true' || 'false' }}
         run: |
           set -euo pipefail
-          tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/build-${GITHUB_RUN_NUMBER}" --jq '.object.sha')
-          if [ "$tag_sha" != "$GITHUB_SHA" ]; then
-            echo "Release tag build-${GITHUB_RUN_NUMBER} points to $tag_sha instead of $GITHUB_SHA"
-            exit 1
+          if [ "$NIGHTLY" = true ]; then
+            tag=nightly
+            intro="Nightly build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}, built $(date -u '+%Y-%m-%d %H:%M UTC').
+
+          **Untested.** A nightly can break games or settings. It is replaced whenever \`${GITHUB_REF_NAME}\` changes (checked every 4 hours); the numbered build-N releases are the stable channel. In Lichii, **Settings › General › General › Updates › Update channel** picks Stable or Nightly."
+          else
+            tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/build-${GITHUB_RUN_NUMBER}" --jq '.object.sha')
+            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "Release tag build-${GITHUB_RUN_NUMBER} points to $tag_sha instead of $GITHUB_SHA"
+              exit 1
+            fi
+            tag="build-${GITHUB_RUN_NUMBER}"
+            intro="Automatic build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}."
           fi
-          tag="build-${GITHUB_RUN_NUMBER}"
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
 
           link() { [[ -e "dist/$2" ]] && echo "[$1](${base}/$2)" || true; }
@@ -1017,7 +1284,7 @@ jobs:
           fi
 
           cat > notes.md <<EOF
-          Automatic build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}.
+          ${intro}
 
           ## Linux
 
@@ -1045,6 +1312,11 @@ jobs:
           ${pgo_note}
           EOF
 
+          if [ "$NIGHTLY" = true ]; then
+            ci-src/tools/ci/publish-nightly.sh "$GITHUB_SHA" \
+              "Lichii nightly $(date -u +%Y-%m-%d) (${GITHUB_SHA::7})" notes.md dist/*
+            exit 0
+          fi
           gh release create "${tag}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
@@ -1056,6 +1328,7 @@ jobs:
       # compares release tags against it. A release whose tag or title names another run would be
       # skipped or offered wrongly, so fail the run instead of leaving it published.
       - name: Verify the release tag matches the run number
+        if: ${{ !inputs.nightly }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

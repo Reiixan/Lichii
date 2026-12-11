@@ -211,6 +211,7 @@ signals:
     void BackRequested();
 
 protected:
+    void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
@@ -283,9 +284,11 @@ private:
     bool ShowsAdvanced(int category) const;
     bool RefreshCategory(int category);
     void UpdateSearch();
+    void SyncFrameEdges();
 
     QWidget* navigation;
     QWidget* edges = nullptr;
+    QWidget* watched_window = nullptr;
     QWidget* banner = nullptr;
     QList<int> banner_categories;
     QVBoxLayout* sidebar;

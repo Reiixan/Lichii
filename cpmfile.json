@@ -98,9 +98,9 @@
     "flyhigh-windows": {
         "artifact": "flyhigh-%VERSION%-windows-x86_64.zip",
         "bundled": true,
-        "hash": "26168d32809a9ae49ca1b579ab40034afc14c5b04cab225b0f19b9e47ab56089ed8970c61f94352d1eaeb837270f5a251527b603384f20bb22bc57c2824c63ad",
+        "hash": "28832ef1f207d0b53e7f0fa798cfa599df1f1002f2904c4351b6ef78de0241b9cda9bcc69a60700536ddd8d3eefc20e6489518d582a08d9e90ac9b9cef2a50ff",
         "repo": "getflyhigh/flyhigh-engine",
-        "version": "v0.4.0"
+        "version": "v0.15.3"
     },
     "fmt": {
         "hash": "f0da82c545b01692e9fd30fdfb613dbb8dd9716983dcd0ff19ac2a8d36f74beb5540ef38072fdecc1e34191b3682a8542ecbf3a61ef287dbba0a2679d4e023f2",

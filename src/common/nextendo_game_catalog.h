@@ -42,10 +42,16 @@ struct GameCatalog {
 std::optional<GameCatalog> ParseGameCatalog(const std::string& envelope,
                                             std::string_view public_key, s64 now);
 
+// Reads the cached verified catalogue without network access.
+std::optional<GameCatalog> LoadCachedGameCatalog(std::string_view public_key = GameCatalogKey);
+
 // While online play is on: the verified catalogue from the cache until it expires (a day after
 // it was issued), else downloaded from nextendo.network and cached. Blocks on the request.
 std::optional<GameCatalog> LoadGameCatalog(std::string_view client_id,
                                            std::string_view public_key = GameCatalogKey);
+
+// True when title_id is enabled in catalog or listed in the Switch 2 Nextendo titles.
+bool IsTitleSupported(const GameCatalog& catalog, u64 title_id);
 
 // Dotted numbers compare by value, so 4.0.1 equals 4.0.1.0; anything else must match exactly.
 bool SameVersion(std::string_view a, std::string_view b);
