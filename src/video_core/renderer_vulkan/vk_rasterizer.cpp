@@ -504,7 +504,9 @@ const RasterizerVulkan::MeshArena& RasterizerVulkan::AcquireMeshArena() {
         return value != nullptr && value[0] == '1';
     }()};
     constexpr u32 AdaptWindow{2048};
-    constexpr u64 AdaptMinSize{8ULL << 20};
+    // Not under 32 MiB: at 8 and 16 MiB a new scene asked for more than twice the last windows'
+    // peak three times in five minutes (12-18 MiB), and what does not fit is not drawn.
+    constexpr u64 AdaptMinSize{32ULL << 20};
     for (MeshArena& arena : mesh_arenas) {
         if (arena.counted || !scheduler.IsFree(arena.tick)) {
             continue;
