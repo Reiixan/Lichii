@@ -602,6 +602,12 @@ private:
     std::vector<MeshArena> mesh_arenas;
     size_t mesh_arena_current{~size_t{}};
     u64 mesh_arena_size{64ULL << 20};
+    /// EDEN_NX2_MESH_ARENA_ADAPT: the most a submission asked of its arena in this window of
+    /// counted submissions and in the one before, and the windows left before arenas may shrink.
+    u64 mesh_arena_peak{};
+    u64 mesh_arena_prev_peak{};
+    u32 mesh_arena_window{};
+    u32 mesh_arena_hold{1};
     /// The current submission's arena, after its counter is reset.
     const MeshArena& AcquireMeshArena();
     /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.

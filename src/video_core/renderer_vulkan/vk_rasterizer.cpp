@@ -496,6 +496,15 @@ const RasterizerVulkan::MeshArena& RasterizerVulkan::AcquireMeshArena() {
     // that did not fit: grow later arenas to hold them.
     const u64 max_size{MeshFallbackBufferLimit(device.GetMaxStorageBufferRange())};
     mesh_arena_size = (std::min)(mesh_arena_size, max_size);
+    // EDEN_NX2_MESH_ARENA_ADAPT=1: arenas shrink to twice what submissions asked for lately.
+    // Each is 64 MiB of device memory and every submission in flight holds one: seven of them
+    // (448 MiB) on an 8 GB card whose texture cache was collecting for want of that much.
+    static const bool adapt{[] {
+        const char* const value{std::getenv("EDEN_NX2_MESH_ARENA_ADAPT")};
+        return value != nullptr && value[0] == '1';
+    }()};
+    constexpr u32 AdaptWindow{2048};
+    constexpr u64 AdaptMinSize{8ULL << 20};
     for (MeshArena& arena : mesh_arenas) {
         if (arena.counted || !scheduler.IsFree(arena.tick)) {
             continue;
@@ -510,10 +519,35 @@ const RasterizerVulkan::MeshArena& RasterizerVulkan::AcquireMeshArena() {
             LOG_INFO(Render_Vulkan, "Mesh emulation: a submission needed {} MiB of output, arenas "
                                     "grow to {} MiB",
                      needed >> 20, mesh_arena_size >> 20);
+            // What made them grow may come back: no shrinking for a while.
+            mesh_arena_hold = 8;
         }
+        mesh_arena_peak = (std::max)(mesh_arena_peak, needed);
+        if (++mesh_arena_window < AdaptWindow) {
+            continue;
+        }
+        const u64 peak{(std::max)(mesh_arena_peak, mesh_arena_prev_peak)};
+        const u64 target{(std::min)((std::max)(std::bit_ceil(peak * 2), AdaptMinSize), max_size)};
+        if (adapt && mesh_arena_hold == 0 && target < mesh_arena_size) {
+            LOG_INFO(Render_Vulkan,
+                     "Mesh emulation: submissions needed at most {} KiB of output lately, arenas "
+                     "shrink from {} to {} MiB ({} arenas)",
+                     peak >> 10, mesh_arena_size >> 20, target >> 20, mesh_arenas.size());
+            mesh_arena_size = target;
+        } else if (std::getenv("EDEN_NX2_MEM_TRACE") != nullptr) {
+            LOG_INFO(Render_Vulkan,
+                     "Mesh emulation: submissions needed at most {} KiB of output lately; {} "
+                     "arenas of {} MiB",
+                     peak >> 10, mesh_arenas.size(), mesh_arena_size >> 20);
+        }
+        mesh_arena_hold -= mesh_arena_hold != 0;
+        mesh_arena_prev_peak = mesh_arena_peak;
+        mesh_arena_peak = 0;
+        mesh_arena_window = 0;
     }
     std::erase_if(mesh_arenas, [&](const MeshArena& arena) {
-        return arena.counted && arena.size < mesh_arena_size;
+        return arena.counted &&
+               (arena.size < mesh_arena_size || (adapt && arena.size > mesh_arena_size));
     });
     auto it{std::ranges::find_if(mesh_arenas, [](const MeshArena& arena) { return arena.counted; })};
     if (it == mesh_arenas.end()) {
