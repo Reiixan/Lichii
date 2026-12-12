@@ -310,8 +310,8 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     bool release_rescaled = false;
     // out_of_memory: an image could not be made (#2167 collects a host spill as at_critical).
     const auto CanEvict = [this, &high_priority_mode, &aggressive_mode, &evict_old_costly,
-                           &evict_bad_overlaps, &release_rescaled,
-                           out_of_memory](ImageId image_id, bool* out_must_download = nullptr) {
+                           &evict_bad_overlaps, &release_rescaled, out_of_memory,
+                           at_critical](ImageId image_id, bool* out_must_download = nullptr) {
         (void)release_rescaled; // only read where the backend has IsRescaledBc (not OpenGL)
         const auto& image = slot_images[image_id];
         if (True(image.flags & ImageFlagBits::IsDecoding) ||
@@ -358,6 +358,20 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         if ((!aggressive_mode && !evict_old_costly &&
              True(image.flags & ImageFlagBits::CostlyLoad)) ||
             (!high_priority_mode && must_download)) {
+            return false;
+        }
+        // EDEN_NX2_TC_WRITEBACK_INTERVAL=<frames>: between the expected and the critical memory,
+        // images that need a write-back go only every that many frames. Each pass that queues
+        // one waits for the GPU (FlushWriteBacks), and past expected a pass found one or two
+        // nearly every frame: 400-590 waits of ~7 ms in 10 s on an 8 GB card that stayed over
+        // expected for minutes. A pass deletes up to 20 images, so the same images go, in
+        // batches with one wait. Past critical or out of memory nothing changes.
+        static const u64 writeback_interval = [] {
+            const char* value = std::getenv("EDEN_NX2_TC_WRITEBACK_INTERVAL");
+            return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
+        }();
+        if (must_download && writeback_interval > 1 && !aggressive_mode && !out_of_memory &&
+            !at_critical && !release_rescaled && frame_tick % writeback_interval != 0) {
             return false;
         }
         return true;
