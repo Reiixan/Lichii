@@ -110,11 +110,12 @@ struct ProgramKeyInputs {
 /// The lowering stamp of an encoded program, without decoding the rest
 [[nodiscard]] std::optional<u64> ProgramStamp(std::span<const u8> payload);
 
-/// The graphics pipelines a session used (key hashes), a Used record keyed by the session
+/// The graphics and compute pipelines a session used (key hashes), a Used record keyed by the session
 struct UsedRecord {
     /// Orders sessions: the Unix time it started, in nanoseconds
     u64 session_time{};
     std::vector<u64> pipelines;
+    std::vector<u64> compute_pipelines;
 
     bool operator==(const UsedRecord&) const = default;
 };

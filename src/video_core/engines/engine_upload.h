@@ -73,6 +73,9 @@ public:
     ~State();
 
     void SetNativePartialTransfers(bool enabled) { native_partial = enabled; }
+    [[nodiscard]] bool CanFastLinearBatch() const noexcept {
+        return native_partial && is_linear && regs.line_count == 1;
+    }
     void ProcessExec(bool is_linear_);
     void ProcessData(u32 data, bool is_last_call);
     void ProcessData(const u32* data, size_t num_data);

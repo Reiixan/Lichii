@@ -22,6 +22,10 @@
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/hle/kernel/physical_core.h"
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
 namespace Kernel {
 
 static void IncrementScheduledCount(Kernel::KThread* thread) {
@@ -165,6 +169,7 @@ void KScheduler::Initialize(KernelCore& kernel, KThread* main_thread, KThread* i
     //     KInterruptController::PriorityLevel::Scheduler, false, false);
 
     // Set the current thread.
+    main_thread->m_context_guard.store(true, std::memory_order_relaxed);
     m_current_thread = main_thread;
 }
 
@@ -440,25 +445,47 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
         // We're starting to try to do the context switch.
         // Check if the highest priority thread is null.
         if (!highest_priority_thread) {
-            // The next thread is nullptr!
-
-            // Switch to the idle thread. Note: HOS treats idling as a special case for
-            // performance. This is not *required* for Lichii's purposes, and for singlecore
-            // compatibility, we can just move the logic that would go here into the execution
-            // of the idle thread. If we ever remove singlecore, we should implement this
-            // accurately to HOS.
+            // In multicore mode, idle directly on the per-core switch fiber instead of yielding to
+            // m_idle_thread's fiber and back on every idle/wake cycle.
+            if (kernel.IsMulticore() && !m_state.interrupt_task_runnable) {
+                SwitchThread(kernel, m_idle_thread);
+                auto& physical_core = kernel.PhysicalCore(m_core_id);
+                while (!m_state.needs_scheduling.load(std::memory_order_acquire)) {
+                    if (!physical_core.IsInterrupted()) {
+                        physical_core.Idle(kernel);
+                    }
+                    physical_core.ClearInterrupt();
+                    if (m_state.highest_priority_thread != nullptr ||
+                        m_state.interrupt_task_runnable) {
+                        break;
+                    }
+                }
+                if (physical_core.IsInterrupted()) {
+                    physical_core.ClearInterrupt();
+                }
+                goto retry;
+            }
             highest_priority_thread = m_idle_thread;
         }
 
         // We want to try to lock the highest priority thread's context.
         // Try to take it.
-        while (!highest_priority_thread->m_context_guard.try_lock()) {
+        while (highest_priority_thread->m_context_guard.load(std::memory_order_relaxed) ||
+               highest_priority_thread->m_context_guard.exchange(true,
+                                                                 std::memory_order_seq_cst)) {
             // The highest priority thread's context is already locked.
             // Check if we need scheduling. If we don't, we can retry directly.
             if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
                 // If we do, another core is interfering, and we must start again.
                 goto retry;
             }
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+            _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield");
+#endif
         }
 
         // It's time to switch the thread.
@@ -468,13 +495,11 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
         // Check if we need scheduling. If we do, then we can't complete the switch and should
         // retry.
         if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
-            // Some libc++ lazily init mutex
-            [[maybe_unused]] auto const can_lock = highest_priority_thread->m_context_guard.try_lock();
-            DEBUG_ASSERT(!can_lock);
+            DEBUG_ASSERT(highest_priority_thread->m_context_guard.load(std::memory_order_relaxed));
 
             // Our switch failed.
             // We should unlock the thread context, and then retry.
-            highest_priority_thread->m_context_guard.unlock();
+            highest_priority_thread->m_context_guard.store(false, std::memory_order_release);
             goto retry;
         } else {
             break;
@@ -503,12 +528,10 @@ void KScheduler::Unload(KernelCore& kernel, KThread* thread) {
 
     // Check if the thread is terminated by checking the DPC flags.
     if ((thread->GetStackParameters().dpc_flags & static_cast<u32>(DpcFlag::Terminated)) == 0) {
-        // Some libc++ lazily init mutex
-        [[maybe_unused]] auto const can_lock = thread->m_context_guard.try_lock();
-        DEBUG_ASSERT(!can_lock);
+        DEBUG_ASSERT(thread->m_context_guard.load(std::memory_order_relaxed));
 
         // The thread isn't terminated, so we want to unlock it.
-        thread->m_context_guard.unlock();
+        thread->m_context_guard.store(false, std::memory_order_release);
     }
 }
 
@@ -684,7 +707,7 @@ void KScheduler::RotateScheduledQueue(KernelCore& kernel, s32 core_id, s32 prior
     SetSchedulerUpdateNeeded(kernel);
 }
 
-void KScheduler::YieldWithoutCoreMigration(KernelCore& kernel) {
+bool KScheduler::YieldWithoutCoreMigration(KernelCore& kernel) {
     // Validate preconditions.
     ASSERT(CanSchedule(kernel));
     ASSERT(GetCurrentProcessPointer(kernel) != nullptr);
@@ -695,7 +718,7 @@ void KScheduler::YieldWithoutCoreMigration(KernelCore& kernel) {
 
     // If the thread's yield count matches, there's nothing for us to do.
     if (cur_thread.GetYieldScheduleCount() == cur_process.GetScheduledCount()) {
-        return;
+        return true;
     }
 
     // Get a reference to the priority queue.
@@ -721,9 +744,10 @@ void KScheduler::YieldWithoutCoreMigration(KernelCore& kernel) {
             }
         }
     }
+    return false;
 }
 
-void KScheduler::YieldWithCoreMigration(KernelCore& kernel) {
+bool KScheduler::YieldWithCoreMigration(KernelCore& kernel) {
     // Validate preconditions.
     ASSERT(CanSchedule(kernel));
     ASSERT(GetCurrentProcessPointer(kernel) != nullptr);
@@ -734,7 +758,7 @@ void KScheduler::YieldWithCoreMigration(KernelCore& kernel) {
 
     // If the thread's yield count matches, there's nothing for us to do.
     if (cur_thread.GetYieldScheduleCount() == cur_process.GetScheduledCount()) {
-        return;
+        return true;
     }
 
     // Get a reference to the priority queue.
@@ -809,9 +833,10 @@ void KScheduler::YieldWithCoreMigration(KernelCore& kernel) {
             }
         }
     }
+    return false;
 }
 
-void KScheduler::YieldToAnyThread(KernelCore& kernel) {
+bool KScheduler::YieldToAnyThread(KernelCore& kernel) {
     // Validate preconditions.
     ASSERT(CanSchedule(kernel));
     ASSERT(GetCurrentProcessPointer(kernel) != nullptr);
@@ -822,7 +847,7 @@ void KScheduler::YieldToAnyThread(KernelCore& kernel) {
 
     // If the thread's yield count matches, there's nothing for us to do.
     if (cur_thread.GetYieldScheduleCount() == cur_process.GetScheduledCount()) {
-        return;
+        return true;
     }
 
     // Get a reference to the priority queue.
@@ -885,6 +910,7 @@ void KScheduler::YieldToAnyThread(KernelCore& kernel) {
             }
         }
     }
+    return false;
 }
 
 void KScheduler::RescheduleOtherCores(KernelCore& kernel, u64 cores_needing_scheduling) {

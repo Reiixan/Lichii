@@ -500,6 +500,17 @@ public:
      */
     void RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size);
 
+    /// Whether any page in `[vaddr, vaddr + size)` currently has an armed software or hardware
+    /// rasterizer read trap.
+    [[nodiscard]] bool IsReadTrapArmed(Common::ProcessAddress vaddr, u64 size) const;
+
+    /// True when all cached pages share uniform host permission (so delta=+1 VirtualProtect
+    /// runs can safely bridge already-cached interior/gap pages into a single syscall).
+    [[nodiscard]] bool CanBridgeCachedProtection() const noexcept;
+
+    /// Monotonic counter incremented on every guest page mapping/unmapping/protection update.
+    [[nodiscard]] u64 GetMapGeneration() const noexcept;
+
     /**
      * Marks each page within the specified address range as debug or non-debug.
      * Debug addresses are not accessible from fastmem pointers.

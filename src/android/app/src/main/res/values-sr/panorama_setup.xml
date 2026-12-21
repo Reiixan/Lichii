@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Корак %1$d од %2$d</string>
+    <string name="panorama_setup_welcome">Добро дошли у Lichii</string>
+    <string name="panorama_setup_welcome_body">Додајте игре сада или подесите библиотеку касније у подешавањима.</string>
+    <string name="panorama_setup_notifications">Опционо. Додирните обавештење да бисте се вратили у игру.</string>
+    <string name="panorama_setup_notifications_on">Укључена</string>
+    <string name="panorama_setup_files">Датотеке игара</string>
+    <string name="panorama_setup_files_body">Изаберите фасциклу са играма и увезите потребне датотеке.</string>
+    <string name="panorama_setup_firmware">Неким играма је потребан фирмвер у ZIP архиви.</string>
+    <string name="panorama_setup_games">Изаберите где да тражите игре.</string>
+    <string name="panorama_setup_scaling">Опционо. Додајте Lossless.dll за генерисање кадрова.</string>
+    <string name="panorama_setup_ready">Све је спремно</string>
+    <string name="panorama_setup_ready_body">У подешавањима увек можете да додате фасцикле и управљате датотекама.</string>
+    <string name="panorama_setup_open">Отвори библиотеку</string>
+</resources>

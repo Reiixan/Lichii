@@ -6,6 +6,7 @@
 #include "common/scope_exit.h"
 #include "common/scratch_buffer.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/hle/kernel/k_client_session.h"
 #include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_process.h"
@@ -60,7 +61,7 @@ Result ReplyAndReceiveImpl(KernelCore& kernel, int32_t* out_index, uintptr_t mes
         // NOTE: Nintendo does not use this conversion logic in WaitSynchronization...
         s64 timeout;
         if (timeout_ns > 0) {
-            const s64 offset_tick(timeout_ns);
+            const s64 offset_tick(Core::Timing::GuestNsToHostNs(timeout_ns));
             if (offset_tick > 0) {
                 timeout = kernel.HardwareTimer().GetTick() + offset_tick + 2;
                 if (timeout <= 0) {

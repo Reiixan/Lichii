@@ -84,6 +84,9 @@ public:
     Inst* next_pseudoop = nullptr; //8 (14)
     unsigned use_count = 0; //4 (0)
     unsigned name = 0; //4 (4)
+    static constexpr u8 NoHostLoc = 0xFF;
+    // Cached HostLoc index maintained by the x64 RegAlloc for O(1) ValueLocation lookups.
+    u8 reg_alloc_loc = NoHostLoc;
     alignas(64) std::array<Value, max_arg_count> args; //16 * 4 = 64 (1 cache line)
 };
 //static_assert(sizeof(Inst) == 128);

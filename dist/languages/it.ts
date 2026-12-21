@@ -5072,7 +5072,7 @@ Una volta rimosse, non potranno più essere recuperate. Sei assolutamente sicuro
         <source>%1
 %2</source>
         <comment>%1 is the profile username, %2 is the formatted UUID (e.g. 00112233-4455-6677-8899-AABBCCDDEEFF))</comment>
-        <translation>&amp;1
+        <translation>%1
 %2</translation>
     </message>
     <message>

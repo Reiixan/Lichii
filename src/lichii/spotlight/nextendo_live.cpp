@@ -36,7 +36,6 @@
 namespace Spotlight {
 namespace {
 
-constexpr auto PollInterval = std::chrono::seconds{60};
 // A window coming back or taking focus asks again only when the last request is this old.
 constexpr qint64 StaleMs = 55'000;
 
@@ -515,24 +514,11 @@ NextendoLive& NextendoLive::Instance() {
 }
 
 NextendoLive::NextendoLive() : QObject(qApp) {
-    timer.setInterval(PollInterval);
-    connect(&timer, &QTimer::timeout, this, &NextendoLive::Poll);
     connect(&watcher, &QFutureWatcher<Answer>::finished, this, [this] { Apply(watcher.result()); });
-    // Back from minimized, or the settings dialog closed: catch up without waiting a minute.
-    connect(qApp, &QGuiApplication::focusWindowChanged, this, &NextendoLive::Poll);
-    connect(qApp, &QGuiApplication::applicationStateChanged, this, &NextendoLive::Poll);
-    timer.start();
-    QTimer::singleShot(0, this, &NextendoLive::Poll);
 }
 
 void NextendoLive::Poll() {
-    const bool now_connected = Connected();
-    // Clear() and Apply() signal changes of the games only; the Switch 2 hero line shows without
-    // them, so it also needs to hear when airplane mode or the provider changes.
-    if (std::exchange(connected, now_connected) != now_connected && games.empty()) {
-        emit Changed();
-    }
-    if (!now_connected) {
+    if (!Connected()) {
         since_request.invalidate();
         Clear();
         return;
@@ -733,9 +719,7 @@ void NextendoGameLine::SetProgramId(u64 program_id_) {
 void NextendoGameLine::Refresh() {
     const auto& live = NextendoLive::Instance();
     const auto* game = live.Find(program_id);
-    // Switch 2 titles also show before their servers report players, with the version they need.
     const auto* switch2 = Connected() ? Common::Nextendo::FindSwitch2Title(program_id) : nullptr;
-    setVisible(game != nullptr || switch2 != nullptr);
     parts.clear();
     friend_names.clear();
     if (game) {
@@ -748,15 +732,13 @@ void NextendoGameLine::Refresh() {
         friend_names = game->friends;
     }
     if (switch2) {
-        parts << tr("Online with version %1")
-                     .arg(QString::fromUtf8(switch2->version.data(),
-                                            static_cast<qsizetype>(switch2->version.size())));
         const auto account = Common::Nextendo::LoadAccount(
             Service::Account::Nextendo::CurrentProfile(*QtCommon::system));
         if (account && !Common::Nextendo::MissingSwitch2Scope(program_id, *account).empty()) {
             parts << tr("Sign in again to allow NextRupees");
         }
     }
+    setVisible(!parts.isEmpty());
     friends = friend_names.isEmpty() ? QString{} : Friends(friend_names.size());
     playing = game != nullptr && game->players > 0;
     setToolTip(OnlineBadgeToolTip(program_id));

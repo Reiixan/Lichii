@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Trinn %1$d av %2$d</string>
+    <string name="panorama_setup_welcome">Velkommen til Lichii</string>
+    <string name="panorama_setup_welcome_body">Legg til spill nå, eller sett opp biblioteket senere i innstillingene.</string>
+    <string name="panorama_setup_notifications">Valgfritt. Trykk på et varsel for å gå tilbake til spillet.</string>
+    <string name="panorama_setup_notifications_on">På</string>
+    <string name="panorama_setup_files">Spillfiler</string>
+    <string name="panorama_setup_files_body">Velg spillmappen og importer filene spillene trenger.</string>
+    <string name="panorama_setup_firmware">Noen spill krever fastvare i en ZIP-fil.</string>
+    <string name="panorama_setup_games">Velg hvor det skal søkes etter spill.</string>
+    <string name="panorama_setup_scaling">Valgfritt. Legg til Lossless.dll for å generere ekstra bilder.</string>
+    <string name="panorama_setup_ready">Alt er klart</string>
+    <string name="panorama_setup_ready_body">Du kan når som helst legge til mapper og administrere filer i innstillingene.</string>
+    <string name="panorama_setup_open">Åpne biblioteket</string>
+</resources>

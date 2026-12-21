@@ -8,6 +8,7 @@ package io.github.zortos293.lichii.utils
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import io.github.zortos293.lichii.features.input.GameplayInput
 import io.github.zortos293.lichii.features.input.NativeInput
 import io.github.zortos293.lichii.features.input.LichiiInputOverlayDevice
 import io.github.zortos293.lichii.features.input.LichiiPhysicalDevice
@@ -76,7 +77,7 @@ object InputHandler {
         return hasControllerButtons || hasControllerAxes
     }
 
-    fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    internal fun dispatchKeyEvent(event: KeyEvent, input: GameplayInput): Boolean {
         val action = when (event.action) {
             KeyEvent.ACTION_DOWN -> NativeInput.ButtonState.PRESSED
             KeyEvent.ACTION_UP -> NativeInput.ButtonState.RELEASED
@@ -89,7 +90,7 @@ object InputHandler {
             controllerData = androidControllers[event.device.controllerNumber] ?: return false
         }
 
-        NativeInput.onGamePadButtonEvent(
+        input.button(
             controllerData.getGUID(),
             controllerData.getPort(),
             getButtonIdFromEvent(event),
@@ -111,16 +112,13 @@ object InputHandler {
         return event.keyCode
     }
 
-    fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+    internal fun dispatchGenericMotionEvent(event: MotionEvent, input: GameplayInput): Boolean {
         val controllerData =
             androidControllers[event.device.controllerNumber] ?: return false
+        val guid = controllerData.getGUID()
+        val port = controllerData.getPort()
         event.device.motionRanges.forEach {
-            NativeInput.onGamePadAxisEvent(
-                controllerData.getGUID(),
-                controllerData.getPort(),
-                it.axis,
-                event.getAxisValue(it.axis)
-            )
+            input.axis(guid, port, it.axis, event.getAxisValue(it.axis))
         }
         return true
     }

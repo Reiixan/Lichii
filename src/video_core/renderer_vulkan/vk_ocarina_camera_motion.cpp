@@ -87,23 +87,8 @@ vk::Buffer UploadActorData(MemoryAllocator& allocator, std::span<const std::byte
     return buffer;
 }
 
-class ActorOverlay {
-public:
-    ActorOverlay(const Device& device, MemoryAllocator& allocator, const OcarinaActorMesh& mesh,
-                 const ActorTransforms& transforms, VkImageView depth_view, VkSampler sampler,
-                 VkImageView motion_view, VkExtent2D extent_)
-        : extent{extent_}, jitter{transforms.jitter},
-          index_count{static_cast<u32>(mesh.indices.size())}, vertex_bytes{mesh.vertices.size()},
-          vertices{UploadActorData(allocator, std::as_bytes(std::span{mesh.vertices}),
-                                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)},
-          indices{UploadActorData(allocator, std::as_bytes(std::span{mesh.indices}),
-                                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT)},
-          current{UploadActorData(allocator, std::as_bytes(std::span{mesh.current_bones}),
-                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)},
-          previous{UploadActorData(allocator, std::as_bytes(std::span{mesh.previous_bones}),
-                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)},
-          uniform{UploadActorData(allocator, std::as_bytes(std::span{&transforms, 1}),
-                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)} {
+struct ActorOverlayShared {
+    explicit ActorOverlayShared(const Device& device) {
         const auto& logical = device.GetLogical();
         const std::array bindings{
             VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT},
@@ -117,6 +102,125 @@ public:
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .bindingCount = static_cast<u32>(bindings.size()), .pBindings = bindings.data(),
         });
+        const VkDescriptorSetLayout raw_layout = *set_layout;
+        const VkPushConstantRange depth_range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(u32)};
+        layout = logical.CreatePipelineLayout({
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1, .pSetLayouts = &raw_layout,
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &depth_range,
+        });
+        const VkAttachmentDescription attachment{
+            .format = MOTION_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+        };
+        const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_GENERAL};
+        const VkSubpassDescription subpass{
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .colorAttachmentCount = 1, .pColorAttachments = &color,
+        };
+        render_pass = logical.CreateRenderPass({
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &attachment,
+            .subpassCount = 1, .pSubpasses = &subpass,
+        });
+        const auto vertex = logical.CreateShaderModule({
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(OCARINA_ACTOR_MOTION_VERT_SPV),
+            .pCode = std::data(OCARINA_ACTOR_MOTION_VERT_SPV),
+        });
+        const auto fragment = logical.CreateShaderModule({
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(OCARINA_ACTOR_MOTION_FRAG_SPV),
+            .pCode = std::data(OCARINA_ACTOR_MOTION_FRAG_SPV),
+        });
+        const std::array stages{
+            VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                            nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, *vertex, "main"},
+            VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                            nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, *fragment, "main"},
+        };
+        const VkVertexInputBindingDescription binding{0, 48, VK_VERTEX_INPUT_RATE_VERTEX};
+        const std::array attributes{
+            VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            VkVertexInputAttributeDescription{4, 0, VK_FORMAT_R8G8B8A8_UNORM, 40},
+            VkVertexInputAttributeDescription{5, 0, VK_FORMAT_R8G8B8A8_UNORM, 44},
+            VkVertexInputAttributeDescription{6, 0, VK_FORMAT_R16G16B16A16_UINT, 12},
+            VkVertexInputAttributeDescription{7, 0, VK_FORMAT_R16G16B16A16_UINT, 20},
+        };
+        const VkPipelineVertexInputStateCreateInfo vertex_input{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
+            .vertexAttributeDescriptionCount = static_cast<u32>(attributes.size()),
+            .pVertexAttributeDescriptions = attributes.data(),
+        };
+        const VkPipelineInputAssemblyStateCreateInfo assembly{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        };
+        const VkPipelineViewportStateCreateInfo viewport_state{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .pViewports = nullptr, .scissorCount = 1, .pScissors = nullptr,
+        };
+        const std::array dynamic_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        const VkPipelineDynamicStateCreateInfo dynamic{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+            .pDynamicStates = dynamic_states.data(),
+        };
+        const VkPipelineRasterizationStateCreateInfo raster{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1,
+        };
+        const VkPipelineMultisampleStateCreateInfo samples{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+        };
+        const VkPipelineColorBlendAttachmentState write{
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT,
+        };
+        const VkPipelineColorBlendStateCreateInfo blend{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &write,
+        };
+        pipeline = logical.CreateGraphicsPipeline({
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = static_cast<u32>(stages.size()), .pStages = stages.data(),
+            .pVertexInputState = &vertex_input, .pInputAssemblyState = &assembly,
+            .pViewportState = &viewport_state, .pRasterizationState = &raster,
+            .pMultisampleState = &samples, .pColorBlendState = &blend, .pDynamicState = &dynamic,
+            .layout = *layout, .renderPass = *render_pass, .basePipelineIndex = -1,
+        });
+    }
+
+    vk::DescriptorSetLayout set_layout;
+    vk::PipelineLayout layout;
+    vk::RenderPass render_pass;
+    vk::Pipeline pipeline;
+};
+
+class ActorOverlay {
+public:
+    ActorOverlay(const Device& device, MemoryAllocator& allocator, const ActorOverlayShared& shared_,
+                 const OcarinaActorMesh& mesh, const ActorTransforms& transforms,
+                 VkImageView depth_view, VkSampler sampler, VkImageView motion_view,
+                 VkExtent2D extent_)
+        : shared{shared_}, extent{extent_}, jitter{transforms.jitter},
+          index_count{static_cast<u32>(mesh.indices.size())}, vertex_bytes{mesh.vertices.size()},
+          vertices{UploadActorData(allocator, std::as_bytes(std::span{mesh.vertices}),
+                                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)},
+          indices{UploadActorData(allocator, std::as_bytes(std::span{mesh.indices}),
+                                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT)},
+          current{UploadActorData(allocator, std::as_bytes(std::span{mesh.current_bones}),
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)},
+          previous{UploadActorData(allocator, std::as_bytes(std::span{mesh.previous_bones}),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)},
+          uniform{UploadActorData(allocator, std::as_bytes(std::span{&transforms, 1}),
+                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)} {
+        const auto& logical = device.GetLogical();
         const std::array sizes{
             VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
             VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
@@ -126,7 +230,7 @@ public:
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .maxSets = 1, .poolSizeCount = static_cast<u32>(sizes.size()), .pPoolSizes = sizes.data(),
         });
-        const VkDescriptorSetLayout raw_layout = *set_layout;
+        const VkDescriptorSetLayout raw_layout = *shared.set_layout;
         sets = descriptor_pool.Allocate({
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = *descriptor_pool, .descriptorSetCount = 1, .pSetLayouts = &raw_layout,
@@ -149,36 +253,11 @@ public:
                                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth},
         };
         logical.UpdateDescriptorSets(writes, {});
-        const VkPushConstantRange depth_range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(u32)};
-        layout = logical.CreatePipelineLayout({
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount = 1, .pSetLayouts = &raw_layout,
-            .pushConstantRangeCount = 1, .pPushConstantRanges = &depth_range,
-        });
-
-        const VkAttachmentDescription attachment{
-            .format = MOTION_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
-        };
-        const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_GENERAL};
-        const VkSubpassDescription subpass{
-            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-            .colorAttachmentCount = 1, .pColorAttachments = &color,
-        };
-        render_pass = logical.CreateRenderPass({
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-            .attachmentCount = 1, .pAttachments = &attachment,
-            .subpassCount = 1, .pSubpasses = &subpass,
-        });
         framebuffer = logical.CreateFramebuffer({
             .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            .renderPass = *render_pass, .attachmentCount = 1, .pAttachments = &motion_view,
+            .renderPass = *shared.render_pass, .attachmentCount = 1, .pAttachments = &motion_view,
             .width = extent.width, .height = extent.height, .layers = 1,
         });
-        pipeline = MakePipeline(logical);
     }
 
     /// Reuse the mesh and update the two poses only while the vertex and index data still match.
@@ -211,21 +290,23 @@ public:
     void Draw(vk::CommandBuffer cmd) const {
         cmd.BeginRenderPass({
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = *render_pass,
+            .renderPass = *shared.render_pass,
             .framebuffer = *framebuffer,
             .renderArea = {{0, 0}, extent},
         }, VK_SUBPASS_CONTENTS_INLINE);
-        cmd.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline);
-        cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *layout, 0, sets[0], {});
+        cmd.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *shared.pipeline);
+        cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *shared.layout, 0, sets[0], {});
         // Offset like the game's jittered draws, so the replay rasterizes the same samples and its
         // depth matches the scene depth (unjittered, the depth test below dropped most of Link).
         const VkViewport viewport{jitter[0], static_cast<f32>(extent.height) + jitter[1],
                                   static_cast<f32>(extent.width), -static_cast<f32>(extent.height),
                                   0, 1};
+        const VkRect2D scissor{{0, 0}, extent};
         cmd.SetViewport(0, viewport);
+        cmd.SetScissor(0, scissor);
         // Depth matches in the captured replay leveled off at this tolerance.
         constexpr u32 depth_tolerance = 16;
-        cmd.PushConstants(*layout, VK_SHADER_STAGE_FRAGMENT_BIT, depth_tolerance);
+        cmd.PushConstants(*shared.layout, VK_SHADER_STAGE_FRAGMENT_BIT, depth_tolerance);
         cmd.BindVertexBuffer(0, *vertices, 0);
         cmd.BindIndexBuffer(*indices, 0, VK_INDEX_TYPE_UINT16);
         cmd.DrawIndexed(index_count, 1, 0, 0, 0);
@@ -233,87 +314,15 @@ public:
     }
 
 private:
-    vk::Pipeline MakePipeline(const vk::Device& logical) const {
-        const auto vertex = logical.CreateShaderModule({
-            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize = sizeof(OCARINA_ACTOR_MOTION_VERT_SPV), .pCode = std::data(OCARINA_ACTOR_MOTION_VERT_SPV),
-        });
-        const auto fragment = logical.CreateShaderModule({
-            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize = sizeof(OCARINA_ACTOR_MOTION_FRAG_SPV), .pCode = std::data(OCARINA_ACTOR_MOTION_FRAG_SPV),
-        });
-        const std::array stages{
-            VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                            nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, *vertex, "main"},
-            VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                            nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, *fragment, "main"},
-        };
-        const VkVertexInputBindingDescription binding{0, 48, VK_VERTEX_INPUT_RATE_VERTEX};
-        const std::array attributes{
-            VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-            VkVertexInputAttributeDescription{4, 0, VK_FORMAT_R8G8B8A8_UNORM, 40},
-            VkVertexInputAttributeDescription{5, 0, VK_FORMAT_R8G8B8A8_UNORM, 44},
-            VkVertexInputAttributeDescription{6, 0, VK_FORMAT_R16G16B16A16_UINT, 12},
-            VkVertexInputAttributeDescription{7, 0, VK_FORMAT_R16G16B16A16_UINT, 20},
-        };
-        const VkPipelineVertexInputStateCreateInfo vertex_input{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
-            .vertexAttributeDescriptionCount = static_cast<u32>(attributes.size()),
-            .pVertexAttributeDescriptions = attributes.data(),
-        };
-        const VkPipelineInputAssemblyStateCreateInfo assembly{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        };
-        const VkRect2D scissor{{0, 0}, extent};
-        const VkPipelineViewportStateCreateInfo viewport_state{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            .viewportCount = 1, .pViewports = nullptr, .scissorCount = 1, .pScissors = &scissor,
-        };
-        const VkDynamicState dynamic_viewport = VK_DYNAMIC_STATE_VIEWPORT; // Draw: + jitter
-        const VkPipelineDynamicStateCreateInfo dynamic{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-            .dynamicStateCount = 1, .pDynamicStates = &dynamic_viewport,
-        };
-        const VkPipelineRasterizationStateCreateInfo raster{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
-            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1,
-        };
-        const VkPipelineMultisampleStateCreateInfo samples{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-        };
-        const VkPipelineColorBlendAttachmentState write{
-            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT,
-        };
-        const VkPipelineColorBlendStateCreateInfo blend{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-            .attachmentCount = 1, .pAttachments = &write,
-        };
-        return logical.CreateGraphicsPipeline({
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            .stageCount = static_cast<u32>(stages.size()), .pStages = stages.data(),
-            .pVertexInputState = &vertex_input, .pInputAssemblyState = &assembly,
-            .pViewportState = &viewport_state, .pRasterizationState = &raster,
-            .pMultisampleState = &samples, .pColorBlendState = &blend, .pDynamicState = &dynamic,
-            .layout = *layout, .renderPass = *render_pass, .basePipelineIndex = -1,
-        });
-    }
-
+    const ActorOverlayShared& shared;
     VkExtent2D extent;
     std::array<f32, 2> jitter; ///< ActorTransforms::jitter of the last upload
     u32 index_count;
     size_t vertex_bytes;
     vk::Buffer vertices, indices, current, previous, uniform;
-    vk::DescriptorSetLayout set_layout;
     vk::DescriptorPool descriptor_pool;
     vk::DescriptorSets sets;
-    vk::PipelineLayout layout;
-    vk::RenderPass render_pass;
     vk::Framebuffer framebuffer;
-    vk::Pipeline pipeline;
 };
 
 class CameraMotionPass final : public ComputePass {
@@ -343,8 +352,12 @@ public:
                 .image = motion,
                 .subresourceRange = MOTION_RANGE,
             };
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT |
                                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                    0, read_depth, {}, init_motion);
             const VkDescriptorSet set = descriptor_allocator.Commit();
@@ -408,8 +421,10 @@ public:
                 .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
                 .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
             };
-            cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                0, sample_color, {}, prepare);
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, sample_color, {}, prepare);
             const VkDescriptorSet set = descriptor_allocator.Commit();
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
             cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
@@ -441,7 +456,11 @@ public:
                 .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                 .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
             };
-            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
                                 0, after);
             static const bool trace = std::getenv("EDEN_NX2_DLSS_CONTRACT_TRACE") != nullptr;
             if (trace || reset || frame % 120 == 0) {
@@ -488,8 +507,10 @@ public:
                 .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
                 .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
             };
-            cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                0, inputs, {}, output);
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, inputs, {}, output);
             const VkDescriptorSet set = descriptor_allocator.Commit();
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
             cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
@@ -502,7 +523,11 @@ public:
                 .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                 .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
             };
-            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, complete);
             if (enabled && (!logged || frame % 120 == 0)) {
                 LOG_INFO(Render_Vulkan, "Ocarina temporal presented 3840x2160 frame={}", frame);
@@ -556,7 +581,9 @@ public:
                                                           VK_ACCESS_MEMORY_WRITE_BIT,
                                               VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                                               VK_IMAGE_LAYOUT_GENERAL);
-            cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, inputs, {}, prepare);
             const VkDescriptorSet set = descriptor_allocator.Commit();
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
@@ -571,7 +598,11 @@ public:
                 .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
             };
             cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, complete);
+                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0, complete);
         });
     }
 };
@@ -741,6 +772,7 @@ struct OcarinaUpscaler::Impl {
     CameraMotionPass motion_pass;
     OcarinaColorPass color_pass;
     OcarinaColorPass output_pass;
+    std::unique_ptr<ActorOverlayShared> actor_shared;
     std::array<std::unique_ptr<OcarinaFrameSlot>, 4> slots;
     std::optional<u64> last_frame;
     Matrix last_view_projection{};
@@ -925,13 +957,18 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         {static_cast<f32>(extent.width), static_cast<f32>(extent.height)}, jitter,
     };
     // Without Link's pose (dialogue, cutscenes, first person) the motion comes from the camera alone.
-    if (mesh.indices.empty()) {
-        resources.overlay.reset();
-    } else if (!resources.overlay ||
-               !resources.overlay->Update(state.device, mesh, actor_transforms, depth, sampler)) {
-        resources.overlay = std::make_unique<ActorOverlay>(state.device, state.allocator, mesh,
-                                                            actor_transforms, depth, sampler,
-                                                            *resources.motion_view, extent);
+    const ActorOverlay* active_overlay = nullptr;
+    if (!mesh.indices.empty()) {
+        if (!state.actor_shared) {
+            state.actor_shared = std::make_unique<ActorOverlayShared>(state.device);
+        }
+        if (!resources.overlay ||
+            !resources.overlay->Update(state.device, mesh, actor_transforms, depth, sampler)) {
+            resources.overlay = std::make_unique<ActorOverlay>(
+                state.device, state.allocator, *state.actor_shared, mesh, actor_transforms, depth,
+                sampler, *resources.motion_view, extent);
+        }
+        active_overlay = resources.overlay.get();
     }
 
     state.scheduler.RequestOutsideRenderPassOperationContext();
@@ -940,7 +977,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     state.queue.AddImage(*resources.motion_view);
     resources.tick = state.scheduler.CurrentTick();
     state.motion_pass.Record(state.scheduler, state.queue.UpdateData(), {*transform, jitter},
-                             *resources.motion, extent, resources.overlay.get());
+                             *resources.motion, extent, active_overlay);
     state.queue.Acquire(state.scheduler, 2);
     state.queue.AddSampledImage(color, sampler);
     state.queue.AddImage(*resources.color_view);

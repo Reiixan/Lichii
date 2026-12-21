@@ -15,9 +15,11 @@
 #include <QAction>
 #include <QApplication>
 #include <QBuffer>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
-#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QEventLoop>
@@ -39,8 +41,8 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
-#include <QShortcut>
 #include <QSet>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStyle>
@@ -53,6 +55,7 @@
 #include "common/scm_rev.h"
 #include "lichii/mod_store/mod_store_client.h"
 #include "lichii/mod_store/mod_store_install.h"
+#include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
@@ -64,7 +67,7 @@ namespace {
 
 constexpr int GamePageSize = 50;
 constexpr int ModPageSize = 8;
-constexpr qint64 MaxArchiveBytes = 64 * 1024 * 1024;
+constexpr int MaxDownloadAttempts = 3;
 constexpr int CardColumns = 4;
 constexpr qsizetype ThumbnailConcurrency = 3;
 constexpr std::array Categories{ModType::Graphics, ModType::Fps, ModType::Cheats,
@@ -1137,12 +1140,9 @@ private:
         uninstall = new CircleButton(QStringLiteral("trash"), 36, action_row);
         uninstall->setAccessibleName(tr("Uninstall"));
         uninstall->setToolTip(tr("Uninstall"));
-        source = new PillButton({}, QStringLiteral("globe"), PillButton::Kind::Control, 36,
-                                action_row);
         mod_actions->addWidget(install);
         mod_actions->addWidget(enable);
         mod_actions->addWidget(uninstall);
-        mod_actions->addWidget(source);
         mod_actions->addStretch();
         detail->addWidget(action_row);
 
@@ -1229,7 +1229,6 @@ private:
                 description->setText(expanded ? selected->description : description_excerpt);
             }
         });
-        connect(source, &QAbstractButton::clicked, this, [this] { OpenSource(); });
         connect(install, &QAbstractButton::clicked, this, [this] { StartInstall(); });
         connect(enable, &QAbstractButton::clicked, this, [this] { ToggleEnabled(); });
         connect(uninstall, &QAbstractButton::clicked, this, [this] { RemoveInstalled(); });
@@ -1782,7 +1781,6 @@ private:
         release->hide();
         hint->clear();
         hint->hide();
-        source->hide();
         install->hide();
         enable->hide();
         uninstall->hide();
@@ -1869,8 +1867,6 @@ private:
             description_toggle->setText(tr("Show full description"));
             description_toggle->setVisible(truncated);
             description->setText(truncated ? description_excerpt : full);
-            source->setText(tr("View on %1").arg(SourceName(selected->source)));
-            source->setVisible(!selected->source_url.isEmpty());
             BuildGallery();
             BuildOffers();
         });
@@ -1977,8 +1973,11 @@ private:
             int first_unknown = -1;
             for (const auto& build : mod.github->builds) {
                 const auto match = MatchGitHubBuild(identity, build);
+                if (!build.download) {
+                    continue;
+                }
                 QString version;
-                if (build.download) {
+                {
                     const auto& build_file = *build.download;
                     const QJsonArray selection{QString::fromLatin1(build_file.sha256.toHex()),
                                                static_cast<int>(build_file.patch.kind),
@@ -2014,10 +2013,8 @@ private:
                     tr("%1 · %2 · %3")
                         .arg(file.name, locale().formattedDataSize(file.size_bytes),
                              locale().toString(file.uploaded_at.date(), QLocale::ShortFormat));
-                offers.append({file, {}, Compatibility::Unknown,
-                               file.name.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive) &&
-                                   file.size_bytes <= MaxArchiveBytes,
-                               entry, entry});
+                offers.append(
+                    {file, {}, Compatibility::Unknown, IsInstallableArchive(file), entry, entry});
                 if ((first_match < 0 || (!first_match_has_checksum && !file.sha256.isEmpty())) &&
                     CanInstall(mod, target, offers.back())) {
                     first_match = static_cast<int>(offers.size()) - 1;
@@ -2041,6 +2038,7 @@ private:
     }
 
     void BuildOffers() {
+        failed_offer = nullptr;
         const QSignalBlocker block(release);
         auto set = OffersFor(*selected, local_title);
         offer_list = std::move(set.offers);
@@ -2108,7 +2106,7 @@ private:
             return false;
         }
         if (const auto* file = std::get_if<ExternalFile>(&offer.file)) {
-            return !file->ambiguous_layout && (file->sha256.isEmpty() || file->sha256.size() == 32);
+            return file->sha256.isEmpty() || file->sha256.size() == 32;
         }
         if (const auto* github = std::get_if<GitHubBuild>(&offer.file)) {
             return github->download.has_value();
@@ -2245,22 +2243,21 @@ private:
         const auto state = offer && installed ? Compare(*local, *offer) : LocalState::Outdated;
         const bool reinstall = state == LocalState::Reinstall;
         const bool current = state == LocalState::Current;
-        install->setVisible(offer && !current && (!selected->github || offer->supported));
-        install->setText(reinstall ? tr("Reinstall") : installed ? tr("Update") : tr("Install"));
-        install->SetIcon(installed && !reinstall ? QStringLiteral("arrow-circle-up")
-                                                 : QStringLiteral("download-simple"));
-        install->setEnabled(!busy && offer && !current && CanInstall(*offer));
-        source->setEnabled(!busy);
+        const bool rechoose = current && !local->components.isEmpty();
+        install->setVisible(offer && (!current || rechoose) &&
+                            (!selected->github || offer->supported));
+        install->setText(failed_offer && failed_offer == offer ? tr("Try again")
+                         : rechoose                            ? tr("Change mods")
+                         : reinstall                           ? tr("Reinstall")
+                         : installed                           ? tr("Update")
+                                                               : tr("Install"));
+        install->SetIcon(rechoose                  ? QStringLiteral("sliders-horizontal")
+                         : installed && !reinstall ? QStringLiteral("arrow-circle-up")
+                                                   : QStringLiteral("download-simple"));
+        install->setEnabled(!busy && offer && (!current || rechoose) && CanInstall(*offer));
         action_row->setVisible(!busy);
-        const bool install_primary = install->isEnabled();
-        const bool source_primary = !install_primary && !installed && !source->isHidden() && !busy;
+        const bool install_primary = install->isEnabled() && !rechoose && !reinstall;
         install->SetKind(install_primary ? PillButton::Kind::Accent : PillButton::Kind::Control);
-        source->SetKind(source_primary ? PillButton::Kind::Accent : PillButton::Kind::Control);
-        if (mod_actions->indexOf(source_primary ? source : install) != 0) {
-            auto* first = source_primary ? source : install;
-            mod_actions->removeWidget(first);
-            mod_actions->insertWidget(0, first);
-        }
         enable->setVisible(installed);
         uninstall->setVisible(installed);
         enable->setEnabled(!busy && static_cast<bool>(context.set_enabled));
@@ -2275,27 +2272,34 @@ private:
         enable->SetKind(installed && !enabled && !install_primary ? PillButton::Kind::Accent
                                                                   : PillButton::Kind::Control);
         hint->clear();
-        if (selected && selected->github && (!offer || !offer->supported)) {
-            hint->setText(tr("No verified download is available for this patch. "
-                             "Open GitHub for the files and instructions."));
+        if (selected && !offer && !busy) {
+            hint->setText(tr("This listing has no file the Mod Store can install."));
         } else if (offer && selected) {
             if (selected->demo) {
                 hint->setText(tr("This sample is not available for installation."));
-            } else if (external && external->ambiguous_layout) {
-                hint->setText(tr("This ZIP requires choosing components. Open GameBanana to "
-                                 "install it manually."));
             } else if (!selected->title_ids.contains(local_title)) {
                 hint->setText(tr("This listing does not target the selected game."));
             } else if (offer->compatibility == Compatibility::Mismatch) {
                 hint->setText(
                     tr("This release does not match the installed game or Lichii build."));
             } else if (!offer->supported) {
-                hint->setText(tr("Only ZIP files up to 64 MiB can be installed. Open GameBanana "
-                                 "for this file."));
+                hint->setText(tr("The Mod Store installs ZIP, RAR and 7z archives up to 2 GiB. "
+                                 "Choose another file."));
             } else if (!Identity(local_title).installed) {
                 hint->setText(tr("Add this game to your library to install its mods."));
             } else if (!CanInstall(*offer)) {
                 hint->setText(tr("The installed game or Lichii build could not be verified."));
+            } else if (failed_offer && failed_offer == offer) {
+                hint->setText(failed_reason);
+            } else if (installed && !local->components.isEmpty() && (current || reinstall)) {
+                QStringList names;
+                for (const auto& component : local->components) {
+                    names.append(component.isEmpty() ? selected->name
+                                                     : component.section(u'/', -1));
+                }
+                hint->setText(tr("Installed: %1").arg(names.join(QStringLiteral(", "))));
+            } else if (external && external->ambiguous_layout) {
+                hint->setText(tr("This download holds several mods. You choose which to install."));
             } else if (current || reinstall) {
                 hint->setText(enabled ? tr("Installed and enabled") : tr("Installed and disabled"));
             } else {
@@ -2307,26 +2311,89 @@ private:
         hint->setVisible(!hint->text().isEmpty());
     }
 
-    void OpenSource() {
-        if (selected && !selected->source_url.isEmpty()) {
-            QDesktopServices::openUrl(selected->source_url);
-        }
-    }
-
     void InstallFailed(const QString& error) {
         Status(error, Spotlight::Notice::Tone::Error);
-        if (!selected || selected->source_url.isEmpty()) {
-            return;
+        failed_offer = CurrentOffer();
+        failed_reason = error;
+        UpdateButtons();
+    }
+
+    std::optional<QStringList> ChooseComponents(const QList<ModComponent>& choices,
+                                                const QStringList& previous) {
+        Spotlight::Dialog chooser(this);
+        chooser.setWindowTitle(
+            tr("This download holds %n separate mods", nullptr, static_cast<int>(choices.size())));
+        chooser.SetSubtitle(tr("Pick the ones you want. They are installed together and can be "
+                               "changed later by installing again."));
+        chooser.SetIcon(u"package", Color::Accent());
+        chooser.SetCardWidth(560);
+        auto* layout = new QVBoxLayout(&chooser);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(12);
+        auto* list = new QWidget;
+        list->setObjectName(QStringLiteral("storeContents"));
+        auto* rows = new QVBoxLayout(list);
+        rows->setContentsMargins(0, 4, 0, 4);
+        rows->setSpacing(6);
+        QList<QCheckBox*> boxes;
+        for (const auto& choice : choices) {
+            auto* box = new QCheckBox(list);
+            QStringList parts{choice.folders.join(QStringLiteral(", ")),
+                              choice.files == 1 ? tr("1 file") : tr("%1 files").arg(choice.files),
+                              locale().formattedDataSize(choice.bytes)};
+            box->setText(tr("%1  ·  %2").arg(choice.name, parts.join(QStringLiteral(" · "))));
+            box->setToolTip(choice.key);
+            box->setChecked(previous.contains(choice.key));
+            rows->addWidget(box);
+            boxes.append(box);
         }
-        const QUrl source_url = selected->source_url;
-        QMessageBox prompt(QMessageBox::Warning, tr("Could not install the mod"), error,
-                           QMessageBox::Close, this);
-        auto* open = prompt.addButton(source->text(), QMessageBox::AcceptRole);
-        SetButtonKind(open, QStringLiteral("primary"));
-        prompt.exec();
-        if (prompt.clickedButton() == open && !source_url.isEmpty()) {
-            QDesktopServices::openUrl(source_url);
+        auto* scroll = new QScrollArea(&chooser);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(list);
+        scroll->setFixedHeight(std::min<int>(static_cast<int>(choices.size()), 8) * 30 + 8);
+        layout->addWidget(scroll);
+        auto* conflict = PlainLabel(&chooser, true, Color::Warning(), 12, QFont::DemiBold);
+        layout->addWidget(conflict);
+        auto* buttons =
+            new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &chooser);
+        auto* accept = buttons->button(QDialogButtonBox::Ok);
+        accept->setText(tr("Install"));
+        SetButtonKind(accept, QStringLiteral("primary"));
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &chooser, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &chooser, &QDialog::reject);
+        const auto refresh_selection = [&] {
+            QString clash;
+            bool any = false;
+            for (qsizetype i = 0; i < boxes.size(); ++i) {
+                any |= boxes[i]->isChecked();
+                for (const int j : choices[i].conflicts) {
+                    if (clash.isEmpty() && boxes[i]->isChecked() && boxes[j]->isChecked()) {
+                        clash = tr("%1 and %2 replace the same files. Choose one of them.")
+                                    .arg(choices[i].name, choices[j].name);
+                    }
+                }
+            }
+            conflict->setText(clash);
+            conflict->setVisible(!clash.isEmpty());
+            accept->setEnabled(any && clash.isEmpty());
+        };
+        for (auto* box : boxes) {
+            connect(box, &QCheckBox::toggled, &chooser, refresh_selection);
         }
+        refresh_selection();
+        chooser.resize(520, chooser.sizeHint().height());
+        if (chooser.exec() != QDialog::Accepted) {
+            return std::nullopt;
+        }
+        QStringList keys;
+        for (qsizetype i = 0; i < boxes.size(); ++i) {
+            if (boxes[i]->isChecked()) {
+                keys.append(choices[i].key);
+            }
+        }
+        return keys;
     }
 
     bool Confirm(QMessageBox::Icon icon, const QString& heading, const QString& text,
@@ -2397,7 +2464,9 @@ private:
             .verified = !unverified && chosen.compatibility == Compatibility::Match,
             .thumbnail_jpeg = ThumbnailJpeg(),
         };
-        if ((external || patch) && !unverified && chosen.compatibility == Compatibility::Unknown &&
+        const bool same_file = local && Compare(*local, chosen) == LocalState::Current;
+        if ((external || patch) && !unverified && !same_file &&
+            chosen.compatibility == Compatibility::Unknown &&
             !Confirm(QMessageBox::Warning, tr("Compatibility unverified"),
                      tr("Lichii could not confirm that this file works with your game version. "
                         "It will check the download's SHA-256 before installing. Continue?"),
@@ -2409,27 +2478,75 @@ private:
         }
         reload_after_install = debounce.isActive();
         debounce.stop();
+        failed_offer = nullptr;
         SetBusy(true);
         progress_note->setVisible(unverified);
-        const auto from = tr("Downloading from %1…").arg(SourceName(selected->source));
-        SetProgress(tr("Starting the download…"), from, 0, true);
-        const auto generation = ++install_epoch;
-        const auto version = chosen.version;
-        const auto file_id = external ? external_file->id : 0;
-        auto receive = [this, generation, version, file_id, label, external, patch,
-                        details](auto response) {
-            if (generation != install_epoch) {
+        SetProgress(tr("Starting the download…"),
+                    tr("Downloading from %1…").arg(SourceName(selected->source)), 0, true);
+        DownloadOffer({.offer = chosen,
+                       .label = label,
+                       .details = details,
+                       .patch = patch,
+                       .source = selected->source,
+                       .generation = ++install_epoch});
+    }
+
+    struct PendingInstall {
+        Offer offer;
+        QString label;
+        InstallDetails details;
+        std::optional<GitHubPatch> patch;
+        Source source{};
+        int generation{};
+        int attempt{1};
+    };
+
+    static bool IsTransient(const Error& error) {
+        return error.code == ErrorCode::Network || error.code == ErrorCode::TimedOut ||
+               error.code == ErrorCode::SizeMismatch ||
+               (error.code == ErrorCode::Http &&
+                (error.http_status == 0 || error.http_status == 429 || error.http_status >= 500));
+    }
+
+    void DownloadOffer(PendingInstall pending) {
+        const auto* external_file = std::get_if<ExternalFile>(&pending.offer.file);
+        const bool external = external_file != nullptr;
+        const bool unverified = external && external_file->sha256.isEmpty();
+        const auto generation = pending.generation;
+        const auto from = pending.attempt > 1
+                              ? tr("Retrying from %1, attempt %2 of %3…")
+                                    .arg(SourceName(pending.source))
+                                    .arg(pending.attempt)
+                                    .arg(MaxDownloadAttempts)
+                              : tr("Downloading from %1…").arg(SourceName(pending.source));
+        auto receive = [this, pending](auto response) mutable {
+            if (pending.generation != install_epoch) {
                 return;
             }
+            const auto* file = std::get_if<ExternalFile>(&pending.offer.file);
             if (const auto* error = std::get_if<Error>(&response)) {
+                if (file && pending.attempt < MaxDownloadAttempts && IsTransient(*error)) {
+                    ++pending.attempt;
+                    SetProgress(
+                        tr("Download interrupted"),
+                        tr("Retrying from another %1 server…").arg(SourceName(pending.source)), 0,
+                        true);
+                    QTimer::singleShot(1500, this, [this, pending] {
+                        if (pending.generation == install_epoch) {
+                            DownloadOffer(pending);
+                        }
+                    });
+                    return;
+                }
                 FinishOperation();
                 InstallFailed(tr("Could not download the mod: %1").arg(error->message));
                 return;
             }
             auto received = std::get<DownloadedFile>(std::move(response));
             auto owned = std::shared_ptr<QTemporaryFile>(std::move(received.file));
-            ApplyDownloaded(owned, external ? ExternalVersion(file_id, received.sha256) : version,
-                            received.sha256, label, external, patch, details);
+            ApplyDownloaded(
+                owned, file ? ExternalVersion(file->id, received.sha256) : pending.offer.version,
+                received.sha256, pending.label, file != nullptr, pending.patch, pending.details);
         };
         auto report = [this, generation, unverified, from](qint64 received, qint64 total) {
             if (generation != install_epoch || total <= 0) {
@@ -2437,13 +2554,14 @@ private:
             }
             if (received >= total) {
                 SetProgress(unverified ? tr("Checking the download…") : tr("Verifying SHA-256…"),
-                            tr("Then checking the ZIP and installing the mod…"), 100);
+                            tr("Then checking the archive and installing the mod…"), 100);
             } else {
                 SetProgress(tr("%1 of %2").arg(locale().formattedDataSize(received),
                                                locale().formattedDataSize(total)),
                             from, static_cast<int>(100 * received / total), true);
             }
         };
+        const auto& chosen = pending.offer;
         download = std::visit(
             [&](const auto& file) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(file)>, GitHubBuild>) {
@@ -2459,35 +2577,53 @@ private:
                          const QByteArray& digest, const QString& label, bool external,
                          const std::optional<GitHubPatch>& patch, const InstallDetails& details) {
         SetProgress(patch ? tr("Checking and installing the patch…")
-                          : tr("Checking the ZIP and installing the mod…"),
+                          : tr("Checking the archive and installing the mod…"),
                     {}, 100);
         applying = true;
         const auto root = context.mods_root;
         const auto target = local_title;
         const auto id = local_id;
-        auto* install_task = new QFutureWatcher<QString>(this);
-        connect(install_task, &QFutureWatcher<QString>::finished, this, [this, install_task] {
-            const auto error = install_task->result();
-            install_task->deleteLater();
-            if (error.isEmpty()) {
-                changed = true;
-                InstalledChanged(local_title, local_id);
-                ReadLocal();
-                RecordLocalUpdate();
-            }
-            FinishOperation();
-            if (error.isEmpty()) {
-                Status(tr("Installation complete. The mod is available in Add-Ons."),
-                       Spotlight::Notice::Tone::Success);
-            } else {
-                InstallFailed(error);
-            }
-        });
+        auto* install_task = new QFutureWatcher<InstallResult>(this);
+        connect(install_task, &QFutureWatcher<InstallResult>::finished, this,
+                [this, install_task, file, version, digest, label, external, patch, details] {
+                    const auto result = install_task->result();
+                    install_task->deleteLater();
+                    const auto& error = result.error;
+                    if (!result.choices.isEmpty() && details.components.isEmpty()) {
+                        const QStringList previous = local && local->version.section(u'-', 0, 0) ==
+                                                                  version.section(u'-', 0, 0)
+                                                         ? local->components
+                                                         : QStringList{};
+                        const auto chosen = ChooseComponents(result.choices, previous);
+                        if (!chosen) {
+                            FinishOperation();
+                            Status(tr("Installation canceled. No add-ons were changed."));
+                            return;
+                        }
+                        auto picked = details;
+                        picked.components = *chosen;
+                        ApplyDownloaded(file, version, digest, label, external, patch, picked);
+                        return;
+                    }
+                    if (error.isEmpty()) {
+                        changed = true;
+                        InstalledChanged(local_title, local_id);
+                        ReadLocal();
+                        RecordLocalUpdate();
+                    }
+                    FinishOperation();
+                    if (error.isEmpty()) {
+                        Status(tr("Installation complete. The mod is available in Add-Ons."),
+                               Spotlight::Notice::Tone::Success);
+                    } else {
+                        InstallFailed(error);
+                    }
+                });
         install_task->setFuture(QtConcurrent::run([root, target, id, label, version, file, digest,
                                                    external, patch, details] {
             if (patch) {
-                return InstallGitHubPatch(root, target, id, label, version, file->fileName(), digest,
-                                          *patch, details);
+                return InstallResult{InstallGitHubPatch(root, target, id, label, version,
+                                                        file->fileName(), digest, *patch, details)};
             }
             return InstallMod(root, target, id, label, version, file->fileName(), digest, external,
                               details);
@@ -2611,6 +2747,8 @@ private:
     QPointer<Request> mod_request;
     QPointer<Request> preview_request;
     QPointer<Request> download;
+    const Offer* failed_offer{};
+    QString failed_reason;
     QList<QUrl> preview_urls;
     QList<PreviewButton*> preview_buttons;
     QHash<int, QImage> preview_images;
@@ -2672,7 +2810,6 @@ private:
     QPixmap backdrop;
     PillButton* more{};
     PillButton* install{};
-    PillButton* source{};
     PillButton* enable{};
     CircleButton* uninstall{};
     CircleButton* back{};

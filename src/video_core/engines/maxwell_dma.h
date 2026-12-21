@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -64,10 +65,19 @@ struct Parameters {
 };
 static_assert(sizeof(Parameters) == 24);
 
+enum class RemapKind : u8 {
+    Identity = 0,
+    /// 4x1B byte rotate right: dst=(W,X,Y,Z), converting D24_UNORM_S8_UINT -> S8_UINT_D24_UNORM.
+    RotateRight1 = 1,
+    /// 4x1B byte rotate left: dst=(Y,Z,W,X), converting S8_UINT_D24_UNORM -> D24_UNORM_S8_UINT.
+    RotateLeft1 = 2,
+};
+
 struct ImageOperand {
     u32 bytes_per_pixel;
     Parameters params;
     GPUVAddr address;
+    RemapKind remap = RemapKind::Identity;
 };
 
 struct BufferOperand {
@@ -94,6 +104,18 @@ public:
 
     virtual bool BufferToImage(const DMA::ImageCopy& copy_info, const DMA::BufferOperand& src,
                                const DMA::ImageOperand& dst) = 0;
+
+    /// Whether a cached image at `address` is read in the Maxwell GOB order, so block-linear
+    /// copies done in guest memory must use that order too.
+    virtual bool UsesMaxwellGobLayout([[maybe_unused]] GPUVAddr address,
+                                      [[maybe_unused]] size_t size) {
+        return false;
+    }
+
+    /// Record that a software block-linear DMA write placed native-order bytes into
+    /// `[address, address + size)`, restoring native layout provenance after write invalidation.
+    virtual void MarkNativeLayout([[maybe_unused]] GPUVAddr address, [[maybe_unused]] size_t size) {
+    }
 };
 
 /**
@@ -248,6 +270,68 @@ public:
     };
     static_assert(sizeof(RemapConst) == 12);
 
+    struct AcceleratedRemap {
+        u32 bytes_per_pixel{};
+        DMA::RemapKind kind{DMA::RemapKind::Identity};
+    };
+
+    /// Classifies `remap` when it can be executed on the accelerated image-copy path: either an
+    /// identity component copy of 1/2/4/8/16 bytes, or a 4x1B byte rotation (D24S8 <-> S8D24).
+    [[nodiscard]] static constexpr std::optional<AcceleratedRemap> ClassifyAcceleratedRemap(
+        const RemapConst& remap) noexcept {
+        const u32 num_src = remap.num_src_components_minus_one + 1;
+        const u32 num_dst = remap.num_dst_components_minus_one + 1;
+        if (num_src != num_dst) {
+            return std::nullopt;
+        }
+        const u32 comp_size = remap.component_size_minus_one + 1;
+        const std::array<RemapConst::Swizzle, 4> swizzles{
+            remap.dst_x,
+            remap.dst_y,
+            remap.dst_z,
+            remap.dst_w,
+        };
+        bool is_identity = true;
+        for (u32 i = 0; i < num_dst; ++i) {
+            if (static_cast<u32>(swizzles[i]) != i) {
+                is_identity = false;
+                break;
+            }
+        }
+        const u32 bpp = num_dst * comp_size;
+        if (is_identity) {
+            switch (bpp) {
+            case 1:
+            case 2:
+            case 4:
+            case 8:
+            case 16:
+                return AcceleratedRemap{bpp, DMA::RemapKind::Identity};
+            default:
+                return std::nullopt;
+            }
+        }
+        if (comp_size == 1 && num_dst == 4) {
+            if (swizzles[0] == RemapConst::Swizzle::SRC_W &&
+                swizzles[1] == RemapConst::Swizzle::SRC_X &&
+                swizzles[2] == RemapConst::Swizzle::SRC_Y &&
+                swizzles[3] == RemapConst::Swizzle::SRC_Z) {
+                return AcceleratedRemap{4, DMA::RemapKind::RotateRight1};
+            }
+            if (swizzles[0] == RemapConst::Swizzle::SRC_Y &&
+                swizzles[1] == RemapConst::Swizzle::SRC_Z &&
+                swizzles[2] == RemapConst::Swizzle::SRC_W &&
+                swizzles[3] == RemapConst::Swizzle::SRC_X) {
+                return AcceleratedRemap{4, DMA::RemapKind::RotateLeft1};
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// Apply a 4-byte cyclic remap (RotateRight1 / RotateLeft1) in-place across linear rows.
+    static void ApplyAcceleratedRemapRows(std::span<u8> dst, u32 width_pixels, u32 height,
+                                          u32 pitch, DMA::RemapKind kind) noexcept;
+
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
     /// The methods of the register file (CallMethod ignores the ones past it).
@@ -282,6 +366,10 @@ private:
     void CopyBlockLinearToPitch();
 
     void CopyPitchToBlockLinear();
+
+    /// Whether block-linear data in [address, address + size) is in the native (Switch 2) GOB
+    /// order.
+    bool NativeTilingAt(GPUVAddr address, size_t size);
 
     void CopyBlockLinearToBlockLinear();
 

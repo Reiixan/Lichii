@@ -65,6 +65,9 @@ struct ImageInfo {
 /// Whether the header asks for the Maxwell GOB order on a surface Xenoblade Chronicles 2's Switch 2
 /// Edition uploads that way: its colour grading volumes, its block-compressed art and its 8-bit
 /// coverage atlases. Sampled in the Switch 2 order those show a shifted grid over text and UI art.
-[[nodiscard]] bool IsMaxwellGobUpload(const ImageInfo& info, const TICEntry& config);
+/// With `any_format`, every hinted single-sample block-linear surface: TotK and BotW Switch 2
+/// Editions write their Switch 1 files' texels into texture storage as they are, in every format.
+[[nodiscard]] bool IsMaxwellGobUpload(const ImageInfo& info, const TICEntry& config,
+                                      bool any_format = false);
 
 } // namespace VideoCommon

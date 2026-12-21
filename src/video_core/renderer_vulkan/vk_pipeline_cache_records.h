@@ -14,6 +14,10 @@
 #include "common/unique_function.h"
 #include "video_core/shader_environment.h"
 
+namespace VideoCommon::ShaderCacheV2 {
+class CacheWriter;
+}
+
 namespace Vulkan {
 
 struct ComputePipelineCacheKey;
@@ -90,5 +94,13 @@ void AddIncompleteGraphics(std::span<const std::pair<u64, VideoCommon::PipelineR
                            std::vector<DuplicateGraphicsRecord>& duplicates,
                            std::unordered_set<u64>& disk_pipelines,
                            std::vector<VideoCommon::PipelineRecord>& removed);
+
+/// A graphics record the background prebuild found incomplete (lacking a value the translator
+/// reads): tombstoned, as the boot load does with those it builds, so that it isn't translated in
+/// vain at every boot. Its pipeline's key hash then goes to `incomplete_prebuilds`, so that the
+/// game's draw records the pipeline again; called under the lock the draw takes for that set, the
+/// tombstone is queued before that record can be.
+void RemoveIncompletePrebuild(VideoCommon::ShaderCacheV2::CacheWriter& writer, u64 record_key,
+                              u64 pipeline_hash, std::unordered_set<u64>& incomplete_prebuilds);
 
 } // namespace Vulkan

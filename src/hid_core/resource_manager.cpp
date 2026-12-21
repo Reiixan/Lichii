@@ -324,12 +324,16 @@ Result ResourceManager::RegisterAppletResourceUserId(u64 aruid, bool bool_value)
 }
 
 void ResourceManager::UnregisterAppletResourceUserId(u64 aruid) {
-    std::scoped_lock lock{shared_mutex};
-    nmouse->Finalize(aruid);
-    jcms->Finalize(aruid);
-    applet_resource->UnregisterAppletResourceUserId(aruid);
-    npad->UnregisterAppletResourceUserId(aruid);
-    // palma->UnregisterAppletResourceUserId(aruid);
+    {
+        std::scoped_lock lock{shared_mutex};
+        nmouse->Finalize(aruid);
+        jcms->Finalize(aruid);
+        applet_resource->UnregisterAppletResourceUserId(aruid);
+        npad->UnregisterAppletResourceUserId(aruid);
+        // palma->UnregisterAppletResourceUserId(aruid);
+    }
+    // NPad takes its own lock before the shared one, so this runs without the shared lock.
+    npad->ReleaseSupportedNpadStyleSet(aruid);
 }
 
 Result ResourceManager::GetSharedMemoryHandle(Kernel::KSharedMemory** out_handle, u64 aruid) {
@@ -463,7 +467,7 @@ Result ResourceManager::GetVibrationDeviceInfo(Core::HID::VibrationDeviceInfo& d
 
 Result ResourceManager::SendVibrationValue(u64 aruid,
                                            const Core::HID::VibrationDeviceHandle& handle,
-                                           const Core::HID::VibrationValue& value) {
+                                           const Core::HID::VibrationValue& value, bool nx2_mode2) {
     bool has_active_aruid{};
     NpadVibrationDevice* device{nullptr};
     Result result = IsVibrationAruidActive(aruid, has_active_aruid);
@@ -479,7 +483,7 @@ Result ResourceManager::SendVibrationValue(u64 aruid,
         if (!device->IsActive()) {
             return ResultSuccess;
         }
-        result = device->SendVibrationValue(value);
+        result = device->SendVibrationValue(value, nx2_mode2);
     }
     return result;
 }
@@ -502,6 +506,10 @@ void ResourceManager::UpdateControllers(std::chrono::nanoseconds ns_late) {
 void ResourceManager::UpdateNpad(std::chrono::nanoseconds ns_late) {
     auto& core_timing = system.CoreTiming();
     npad->OnUpdate(system.Kernel(), core_timing);
+}
+
+void ResourceManager::PublishNpad() {
+    npad->OnUpdate(system.Kernel(), system.CoreTiming(), false);
 }
 
 void ResourceManager::UpdateMouseKeyboard(std::chrono::nanoseconds ns_late) {

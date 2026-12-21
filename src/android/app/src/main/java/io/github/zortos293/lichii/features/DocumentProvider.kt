@@ -17,6 +17,7 @@ import io.github.zortos293.lichii.BuildConfig
 import io.github.zortos293.lichii.R
 import io.github.zortos293.lichii.LichiiApplication
 import io.github.zortos293.lichii.getPublicFilesDir
+import io.github.zortos293.lichii.utils.FileUtil
 
 class DocumentProvider : DocumentsProvider() {
     private val baseDirectory: File
@@ -311,7 +312,7 @@ class DocumentProvider : DocumentsProvider() {
                 return mime
             }
         }
-        return "application/octect-stream"
+        return FileUtil.APPLICATION_OCTET_STREAM
     }
 
     override fun queryChildDocuments(

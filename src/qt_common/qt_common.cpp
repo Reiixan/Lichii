@@ -216,10 +216,10 @@ void Init(QWidget* root) {
     // initialization stuff
     Common::FS::CreateEdenPaths();
 
-    system->Initialize();
-
     Common::Log::Initialize();
     Common::Log::Start();
+
+    system->Initialize();
 #ifdef _WIN32
     Common::Windows::InstallCrashHandler(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir));
 #endif
@@ -242,6 +242,10 @@ void Init(QWidget* root) {
 
     // info logging
     LOG_INFO(Frontend, "Lichii Version: {}", lichii_build_version);
+    if (Common::g_build_label[0]) {
+        LOG_INFO(Frontend, "Release: {} | {} | {}", Common::g_build_label,
+                 Common::g_build_release_tag, Common::g_scm_rev);
+    }
     LogRuntimes();
 #ifdef ARCHITECTURE_x86_64
     const auto& caps = Common::g_cpu_caps;

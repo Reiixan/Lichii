@@ -192,7 +192,9 @@ public:
     /// Far code (A64 far_code): the last far_size bytes of the code space hold cold code. Call
     /// before PreludeComplete. Does nothing where the code space needs W^X switching.
     void EnableFarCode(size_t far_size);
-    bool HasFarCode() const { return far_code_begin != nullptr; }
+    /// Keep existing far code linked, but emit subsequent slow paths inline until the next clear.
+    bool TryInlineFarCode(size_t reserve);
+    bool HasFarCode() const { return far_code_begin != nullptr && !far_code_full; }
     void SwitchToFarCode();
     void SwitchToNearCode();
     std::optional<s32> FoldedAddressDisp(const void* inst) const {
@@ -219,6 +221,7 @@ private:
     const u8* far_code_ptr = nullptr;
     const u8* near_code_ptr = nullptr;
     bool in_far_code = false;
+    bool far_code_full = false;
 #ifdef _WIN32
     size_t far_committed_end = 0;
 #endif

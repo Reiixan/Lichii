@@ -741,8 +741,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
             LOG_ERROR(Frontend, "Invalid user argument '{}'", lp.selected_user_name);
         }
     }
-    Common::Nextendo::MigrateAccountFile(Service::Account::Nextendo::CurrentProfile(state->system));
     if (Common::Nextendo::OnlinePlayActive()) {
+        Common::Nextendo::MigrateAccountFile(
+            Service::Account::Nextendo::CurrentProfile(state->system));
         const auto loader = Loader::GetLoader(
             state->system, Core::GetGameFileFromPath(state->system.GetFilesystem(), lp.filepath),
             load_parameters.program_id, load_parameters.program_index);

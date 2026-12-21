@@ -41,6 +41,16 @@ inline QColor WithAlpha(QColor color, int alpha) {
     color.setAlpha(alpha);
     return color;
 }
+inline QColor BlendOver(const QColor& foreground, const QColor& background) {
+    const int alpha = foreground.alpha();
+    if (alpha >= 255) {
+        return foreground;
+    }
+    const int inverse = 255 - alpha;
+    return QColor((foreground.red() * alpha + background.red() * inverse + 127) / 255,
+                  (foreground.green() * alpha + background.green() * inverse + 127) / 255,
+                  (foreground.blue() * alpha + background.blue() * inverse + 127) / 255);
+}
 inline QColor Window() { return Surface(0x0b0c10, 0xf6f4f8); }
 inline QColor WindowBottom() { return Surface(0x0d0e14, 0xf6f4f8); }
 inline QColor Scrim() { return Surface(0x090a10, 0xf6f4f8); }

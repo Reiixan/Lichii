@@ -9,6 +9,8 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
+#include "core/core.h"
+#include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
 #include "core/hle/service/nvdrv/core/heap_mapper.h"
 #include "core/hle/service/nvdrv/core/nvmap.h"
@@ -19,9 +21,17 @@ using Core::Memory::LICHII_PAGESIZE;
 constexpr size_t BIG_PAGE_SIZE = LICHII_PAGESIZE * 16;
 
 namespace Service::Nvidia::NvCore {
-NvMap::Handle::Handle(u64 size_, Id id_)
-    : size(size_), aligned_size(size), orig_size(size), id(id_) {
+NvMap::Handle::Handle(Kernel::KernelCore& kernel, u64 size_, Id id_)
+    : size(size_), aligned_size(size), orig_size(size), id(id_), device_share_owner{kernel} {
     flags.raw = 0;
+}
+
+NvMap::Handle::~Handle() {
+    if (device_share_owner.IsNotNull()) {
+        const auto result =
+            device_share_owner->GetPageTable().UnlockForDeviceAddressSpace(address, size);
+        ASSERT(result.IsSuccess());
+    }
 }
 
 NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
@@ -134,7 +144,7 @@ NvResult NvMap::CreateHandle(u64 size, std::shared_ptr<NvMap::Handle>& result_ou
     }
 
     u32 id{next_handle_id.fetch_add(HandleIdIncrement, std::memory_order_relaxed)};
-    auto handle_description{std::make_shared<Handle>(size, id)};
+    auto handle_description{std::make_shared<Handle>(host1x.System().Kernel(), size, id)};
     AddHandle(handle_description);
 
     result_out = handle_description;
@@ -270,12 +280,7 @@ void NvMap::DuplicateHandle(Handle::Id handle, bool internal_session) {
 }
 
 std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool internal_session) {
-    std::weak_ptr<Handle> hWeak{GetHandle(handle)};
-    FreeInfo freeInfo;
-
-    // We use a weak ptr here so we can tell when the handle has been freed and report that back to
-    // guest
-    if (auto handle_description = hWeak.lock()) {
+    if (auto handle_description = GetHandle(handle)) {
         std::scoped_lock lock(handle_description->mutex);
 
         if (internal_session) {
@@ -305,23 +310,13 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool interna
                       handle);
         }
 
-        freeInfo = {
+        return FreeInfo{
             .address = handle_description->address,
             .size = handle_description->size,
             .was_uncached = handle_description->flags.map_uncached.Value() != 0,
-            .can_unlock = true,
         };
-    } else {
-        return std::nullopt;
     }
-
-    // If the handle hasn't been freed from memory, mark that
-    if (!hWeak.expired()) {
-        LOG_DEBUG(Service_NVDRV, "nvmap handle: {} wasn't freed as it is still in use", handle);
-        freeInfo.can_unlock = false;
-    }
-
-    return freeInfo;
+    return std::nullopt;
 }
 
 void NvMap::UnmapAllHandles(NvCore::SessionId session_id) {

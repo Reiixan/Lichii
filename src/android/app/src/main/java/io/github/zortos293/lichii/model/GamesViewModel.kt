@@ -9,6 +9,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.preference.PreferenceManager
+import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +33,8 @@ class GamesViewModel : ViewModel() {
     private val _isReloading = MutableStateFlow(false)
 
     private val reloading = AtomicBoolean(false)
+    var scanFailed = false
+        private set
 
     val shouldSwapData: StateFlow<Boolean> get() = _shouldSwapData
     private val _shouldSwapData = MutableStateFlow(false)
@@ -96,6 +99,7 @@ class GamesViewModel : ViewModel() {
             return
         }
         reloading.set(true)
+        scanFailed = false
         _isReloading.value = true
 
         viewModelScope.launch {
@@ -130,12 +134,18 @@ class GamesViewModel : ViewModel() {
                         }
                     }
 
-                    setGames(GameHelper.getGames())
+                    setGames(GameHelper.getGames { scanFailed = true })
                     _shouldScrollAfterReload.value = true
 
                     if (directoriesChanged) {
                         setShouldSwapData(true)
                     }
+                } catch (error: IOException) {
+                    android.util.Log.w("Lichii", "Could not read game directory", error)
+                    scanFailed = true
+                } catch (error: SecurityException) {
+                    android.util.Log.w("Lichii", "Game directory access was revoked", error)
+                    scanFailed = true
                 } finally {
                     reloading.set(false)
                     _isReloading.value = false

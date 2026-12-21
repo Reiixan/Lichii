@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nextendo.h"
 #include "core/core.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/hle/service/bcat/backend/nextendo.h"
@@ -42,7 +43,9 @@ IServiceCreator::IServiceCreator(Core::System& system_, const char* name_)
 IServiceCreator::~IServiceCreator() = default;
 
 FileSys::VirtualDir IServiceCreator::OpenCache(u64 title_id) {
-    Nextendo::RecoverInterrupted(Nextendo::CacheDirectory(title_id));
+    if (Common::Nextendo::OnlinePlayActive()) {
+        Nextendo::RecoverInterrupted(Nextendo::CacheDirectory(title_id));
+    }
     if (auto root = fsc.GetBCATDirectory(title_id)) {
         return root;
     }

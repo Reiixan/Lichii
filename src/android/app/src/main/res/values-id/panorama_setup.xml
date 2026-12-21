@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Langkah %1$d dari %2$d</string>
+    <string name="panorama_setup_welcome">Selamat datang di Lichii</string>
+    <string name="panorama_setup_welcome_body">Tambahkan game sekarang atau atur pustaka nanti di Pengaturan.</string>
+    <string name="panorama_setup_notifications">Opsional. Ketuk notifikasi untuk kembali ke game.</string>
+    <string name="panorama_setup_notifications_on">Aktif</string>
+    <string name="panorama_setup_files">File game</string>
+    <string name="panorama_setup_files_body">Pilih folder game dan impor file yang diperlukan.</string>
+    <string name="panorama_setup_firmware">Beberapa game memerlukan firmware dalam format ZIP.</string>
+    <string name="panorama_setup_games">Pilih lokasi pencarian game.</string>
+    <string name="panorama_setup_scaling">Opsional. Tambahkan Lossless.dll untuk menghasilkan frame tambahan.</string>
+    <string name="panorama_setup_ready">Semua siap</string>
+    <string name="panorama_setup_ready_body">Anda dapat menambahkan folder dan mengelola file kapan saja di Pengaturan.</string>
+    <string name="panorama_setup_open">Buka pustaka</string>
+</resources>

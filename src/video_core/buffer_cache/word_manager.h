@@ -12,6 +12,7 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -47,9 +48,42 @@ public:
     using Ranges = std::vector<std::pair<VAddr, size_t>>;
     using Apply = void (*)(void* tracker, std::span<const std::pair<VAddr, size_t>>, s32 delta);
 
-    void Add(void* tracker, Apply apply, const Ranges& ranges, s32 delta) {
-        batches.push_back(Batch{tracker, apply, delta, collected.size(), ranges.size()});
-        collected.insert(collected.end(), ranges.begin(), ranges.end());
+    void Add(void* tracker, Apply apply, std::span<const std::pair<VAddr, size_t>> ranges,
+             s32 delta) {
+        if (ranges.empty()) {
+            return;
+        }
+        if (!batches.empty()) {
+            Batch& last = batches.back();
+            if (last.tracker == tracker && last.apply == apply && last.delta == delta &&
+                last.count != 0) {
+                auto& prev = collected[last.begin + last.count - 1];
+                if (prev.first + prev.second == ranges.front().first) {
+                    for (const auto& [addr, size] : ranges) {
+                        auto& tail = collected[last.begin + last.count - 1];
+                        if (tail.first + tail.second == addr) {
+                            tail.second += size;
+                        } else {
+                            collected.emplace_back(addr, size);
+                            ++last.count;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        const size_t begin = collected.size();
+        for (const auto& [addr, size] : ranges) {
+            if (collected.size() > begin) {
+                auto& prev = collected.back();
+                if (prev.first + prev.second == addr) {
+                    prev.second += size;
+                    continue;
+                }
+            }
+            collected.emplace_back(addr, size);
+        }
+        batches.push_back(Batch{tracker, apply, delta, begin, collected.size() - begin});
     }
 
     /// In the order they were made: one page can be untracked and tracked again in between.
@@ -85,7 +119,7 @@ inline thread_local DeferredPageCaching* t_deferred_page_caching{};
 
 template <class DeviceTracker, size_t stack_words, size_t size_bytes>
 struct WordManager {
-    using CollectedRanges = std::vector<std::pair<VAddr, size_t>>;
+    using CollectedRanges = boost::container::small_vector<std::pair<VAddr, size_t>, 16>;
 
     static constexpr size_t num_words = Common::DivCeil(size_bytes, BYTES_PER_WORD);
     static_assert(num_words <= 64, "clean_words holds a bit per word");
@@ -221,7 +255,8 @@ struct WordManager {
     /// @param size            Size in bytes of the CPU range to loop over
     /// @param func            Function to call for each turned off region
     template <typename Func>
-    void ForEachModifiedRange(Type type, bool clear, VAddr query_cpu_range, s64 size, Func&& func) {
+    void ForEachModifiedRange(Type type, bool clear, VAddr query_cpu_range, s64 size, Func&& func,
+                              CollectedRanges* batch_ranges = nullptr) {
         //static_assert(type != Type::Untracked);
         std::span<u64> state_words = Span(type);
         std::span<u64> untracked_words = Span(Type::Untracked);
@@ -234,7 +269,8 @@ struct WordManager {
             func(cpu_addr + pending_offset * BYTES_PER_PAGE,
                  (pending_pointer - pending_offset) * BYTES_PER_PAGE);
         };
-        CollectedRanges ranges;
+        CollectedRanges local_ranges;
+        CollectedRanges& ranges = batch_ranges ? *batch_ranges : local_ranges;
         IterateWords(offset, size, [&](size_t index, u64 mask) {
             if (type == Type::GPU)
                 mask &= ~untracked_words[index];
@@ -274,8 +310,8 @@ struct WordManager {
         if (pending) {
             release();
         }
-        if (!ranges.empty()) {
-            ApplyCollectedRanges(ranges, 1);
+        if (batch_ranges == nullptr && !local_ranges.empty()) {
+            ApplyCollectedRanges(local_ranges, 1);
         }
     }
 
@@ -444,6 +480,21 @@ struct WordManager {
     [[nodiscard]] u64 DirtyWords(size_t first_word, size_t last_word) const noexcept {
         const u64 mask = (~u64{0} >> (63 - (last_word - first_word))) << first_word;
         return mask & ~clean_words;
+    }
+
+    [[nodiscard]] bool AllClean() const noexcept {
+        constexpr u64 all_mask = num_words == 64 ? ~u64{0} : ((u64{1} << num_words) - 1);
+        return (clean_words & all_mask) == all_mask;
+    }
+
+    /// True when a range lying within one 64-page word has no CPU or Untracked page set.
+    [[nodiscard]] bool IsSingleWordClean(u64 offset, u64 size) const noexcept {
+        const size_t word_index = offset / BYTES_PER_WORD;
+        const size_t first_bit = (offset % BYTES_PER_WORD) / BYTES_PER_PAGE;
+        const size_t last_bit = ((offset + size - 1) % BYTES_PER_WORD) / BYTES_PER_PAGE;
+        const u64 mask = (~u64{0} >> (63 - (last_bit - first_bit))) << first_bit;
+        return ((heap[word_index] | heap[num_words * size_t(Type::Untracked) + word_index]) &
+                mask) == 0;
     }
 
     /// Recounts the clean words: true when clean_words matches the CPU and Untracked words.

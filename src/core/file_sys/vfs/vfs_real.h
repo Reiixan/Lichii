@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -28,6 +29,8 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
+    size_t active_reads{};
+    size_t pending_closes{};
 };
 
 class RealVfsFile;
@@ -74,6 +77,7 @@ private:
     ReferenceListType open_references;
     ReferenceListType closed_references;
     std::mutex list_lock;
+    std::condition_variable reads_cv;
     const std::size_t max_open_files;
     size_t num_open_files{};
     // TODO: Workaround for improper dtor() ordering on clang + FreeBSD
@@ -91,9 +95,11 @@ private:
 
 private:
     VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
-    bool RenameFileLocked(const std::string& old_path, const std::string& new_path);
+    bool RenameFileLocked(std::unique_lock<std::mutex>& lk, const std::string& old_path,
+                          const std::string& new_path);
     Result DeleteFileWithResult(std::string_view path);
     void DetachReferenceLocked(FileCache::iterator entry);
+    void CloseCachedReferenceLocked(std::unique_lock<std::mutex>& lk, const std::string& path);
     void CloseReferenceLocked(FileReference& reference);
     void CloseFileLocked(FileReference& reference);
     void EvictSingleReferenceLocked();

@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Schritt %1$d von %2$d</string>
+    <string name="panorama_setup_welcome">Willkommen bei Lichii</string>
+    <string name="panorama_setup_welcome_body">Füge jetzt Spiele hinzu oder richte deine Bibliothek später in den Einstellungen ein.</string>
+    <string name="panorama_setup_notifications">Optional. Tippe auf eine Benachrichtigung, um zum Spiel zurückzukehren.</string>
+    <string name="panorama_setup_notifications_on">Ein</string>
+    <string name="panorama_setup_files">Spieldateien</string>
+    <string name="panorama_setup_files_body">Wähle deinen Spieleordner aus und importiere die benötigten Dateien.</string>
+    <string name="panorama_setup_firmware">Manche Spiele benötigen die Firmware als ZIP-Datei.</string>
+    <string name="panorama_setup_games">Wähle aus, wo nach Spielen gesucht werden soll.</string>
+    <string name="panorama_setup_scaling">Optional. Füge Lossless.dll zur Zwischenbildberechnung hinzu.</string>
+    <string name="panorama_setup_ready">Alles bereit</string>
+    <string name="panorama_setup_ready_body">In den Einstellungen kannst du jederzeit Ordner hinzufügen und Dateien verwalten.</string>
+    <string name="panorama_setup_open">Bibliothek öffnen</string>
+</resources>

@@ -51,8 +51,6 @@ import io.github.zortos293.lichii.utils.GameHelper
 import io.github.zortos293.lichii.utils.GameIconUtils
 import io.github.zortos293.lichii.utils.GpuDriverHelper
 import io.github.zortos293.lichii.utils.MemoryUtil
-import io.github.zortos293.lichii.utils.ViewUtils.marquee
-import io.github.zortos293.lichii.utils.ViewUtils.updateMargins
 import io.github.zortos293.lichii.utils.collect
 import java.io.BufferedOutputStream
 import java.io.File
@@ -60,6 +58,7 @@ import java.io.File
 class GamePropertiesFragment : Fragment() {
     private var _binding: FragmentGamePropertiesBinding? = null
     private val binding get() = _binding!!
+    private val header get() = binding.gameHeader
 
     private val homeViewModel: HomeViewModel by activityViewModels()
     private val gamesViewModel: GamesViewModel by activityViewModels()
@@ -80,21 +79,22 @@ class GamePropertiesFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = FragmentGamePropertiesBinding.inflate(layoutInflater)
+        _binding = FragmentGamePropertiesBinding.inflate(inflater, container, false)
         return binding.root
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        homeViewModel.setStatusBarShadeVisibility(true)
+        homeViewModel.setStatusBarShadeVisibility(false)
 
-        binding.buttonBack.setOnClickListener {
+        header.buttonBack.setOnClickListener {
             view.findNavController().popBackStack()
         }
 
         val shortcutManager = requireActivity().getSystemService(ShortcutManager::class.java)
-        binding.buttonShortcut.isEnabled = shortcutManager.isRequestPinShortcutSupported
-        binding.buttonShortcut.setOnClickListener {
+        header.buttonShortcut.isEnabled = shortcutManager.isRequestPinShortcutSupported
+        header.buttonShortcut.alpha = if (header.buttonShortcut.isEnabled) 1f else 0.4f
+        header.buttonShortcut.setOnClickListener {
             viewLifecycleOwner.lifecycleScope.launch {
                 withContext(Dispatchers.IO) {
                     val shortcut = ShortcutInfo.Builder(requireContext(), args.game.title)
@@ -110,19 +110,21 @@ class GamePropertiesFragment : Fragment() {
             }
         }
 
-        GameIconUtils.loadGameIcon(args.game, binding.imageGameScreen)
-        binding.title.text = args.game.title
-        binding.title.marquee()
+        header.imageGameScreen.clipToOutline = true
+        GameIconUtils.loadGameIcon(args.game, binding.backdrop)
+        GameIconUtils.loadGameIcon(args.game, header.imageGameScreen)
+        header.title.text = args.game.title
 
         getPlayTime()
 
-        binding.buttonStart.setOnClickListener {
+        header.buttonStart.setOnClickListener {
             LaunchGameDialogFragment.newInstance(args.game)
                 .show(childFragmentManager, LaunchGameDialogFragment.TAG)
         }
 
         if (GameHelper.cachedGameList.isEmpty()) {
-            binding.buttonStart.isEnabled = false
+            header.buttonStart.isEnabled = false
+            header.buttonStart.alpha = 0.4f
             viewLifecycleOwner.lifecycleScope.launch {
                 withContext(Dispatchers.IO) {
                     GameHelper.restoreContentForGame(args.game)
@@ -131,7 +133,8 @@ class GamePropertiesFragment : Fragment() {
                     return@launch
                 }
                 addonViewModel.onAddonsViewStarted(args.game)
-                binding.buttonStart.isEnabled = true
+                header.buttonStart.isEnabled = true
+                header.buttonStart.alpha = 1f
             }
         }
 
@@ -149,6 +152,11 @@ class GamePropertiesFragment : Fragment() {
         setInsets()
     }
 
+    override fun onDestroyView() {
+        super.onDestroyView()
+        _binding = null
+    }
+
     override fun onDestroy() {
         val isChangingConfigurations = activity?.isChangingConfigurations == true
         super.onDestroy()
@@ -158,7 +166,7 @@ class GamePropertiesFragment : Fragment() {
     }
 
     private fun getPlayTime() {
-        binding.playtime.text = buildString {
+        header.playtime.text = buildString {
             val playTimeSeconds = NativeLibrary.playTimeManagerGetPlayTime(args.game.programId)
 
             val hours = playTimeSeconds / 3600
@@ -174,7 +182,7 @@ class GamePropertiesFragment : Fragment() {
             append(getString(R.string.playtime) + " " + readablePlayTime)
         }
 
-        binding.playtime.setOnClickListener {
+        header.playtime.setOnClickListener {
             showEditPlaytimeDialog()
         }
     }
@@ -534,7 +542,7 @@ class GamePropertiesFragment : Fragment() {
             }
         }
         binding.listProperties.apply {
-            val spanCount = resources.getInteger(R.integer.grid_columns)
+            val spanCount = resources.getInteger(R.integer.library_option_columns)
             val staggered = StaggeredGridLayoutManager(
                 spanCount,
                 StaggeredGridLayoutManager.VERTICAL
@@ -553,46 +561,15 @@ class GamePropertiesFragment : Fragment() {
         reloadList()
     }
 
-    private fun setInsets() =
-        ViewCompat.setOnApplyWindowInsetsListener(
-            binding.root
-        ) { _: View, windowInsets: WindowInsetsCompat ->
-            val barInsets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val cutoutInsets = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
-
-            val leftInsets = barInsets.left + cutoutInsets.left
-            val rightInsets = barInsets.right + cutoutInsets.right
-
-            val smallLayout = resources.getBoolean(R.bool.small_layout)
-            if (smallLayout) {
-                binding.listAll.updateMargins(left = leftInsets, right = rightInsets)
-            } else {
-                if (ViewCompat.getLayoutDirection(binding.root) ==
-                    ViewCompat.LAYOUT_DIRECTION_LTR
-                ) {
-                    binding.listAll.updateMargins(right = rightInsets)
-                    binding.iconLayout!!.updateMargins(top = barInsets.top, left = leftInsets)
-                } else {
-                    binding.listAll.updateMargins(left = leftInsets)
-                    binding.iconLayout!!.updateMargins(top = barInsets.top, right = rightInsets)
-                }
-            }
-
-            val fabSpacing = resources.getDimensionPixelSize(R.dimen.spacing_fab)
-            binding.buttonStart.updateMargins(
-                left = leftInsets + fabSpacing,
-                right = rightInsets + fabSpacing,
-                bottom = barInsets.bottom + fabSpacing
+    private fun setInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
-
-            binding.layoutAll.updatePadding(
-                top = barInsets.top,
-                bottom = barInsets.bottom +
-                    resources.getDimensionPixelSize(R.dimen.spacing_bottom_list_fab)
-            )
-
-            windowInsets
+            binding.content.updatePadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
+    }
 
     private val importSaves =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { result ->

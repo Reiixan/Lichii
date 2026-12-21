@@ -232,6 +232,22 @@ ResultStatus AppLoader_NSP::ReadProgramIds(std::vector<u64>& out_program_ids) {
     return ResultStatus::Success;
 }
 
+ResultStatus AppLoader_NSP::ReadDisplayVersion(std::string& version) {
+    if (nsp->IsExtractedType() && secondary_loader) {
+        return secondary_loader->ReadDisplayVersion(version);
+    }
+    const auto control = nsp->GetNCA(FileSys::GetBaseTitleID(nsp->GetProgramTitleID()),
+                                     FileSys::ContentRecordType::Control);
+    if (control) {
+        const auto metadata = FileSys::PatchManager::ParseControlRomFS(control->GetRomFS());
+        if (metadata.first) {
+            version = metadata.first->GetVersionString();
+            return ResultStatus::Success;
+        }
+    }
+    return ResultStatus::ErrorNoControl;
+}
+
 bool AppLoader_NSP::BootsInstalledUpdate() const {
     // An extracted NSP loads its own ExeFS without the installed update.
     return !nsp->IsExtractedType();
@@ -249,7 +265,11 @@ ResultStatus AppLoader_NSP::ReadIcon(std::vector<u8>& buffer) {
         return ResultStatus::ErrorNoControl;
     }
 
-    buffer = icon_file->ReadAllBytes();
+    // The icon's size is its RomFS entry's, which a package can make claim far more than its
+    // control NCA holds: read in steps that stop at the first short read. That bounds it where
+    // the storages report short reads; an indirect or sparse layer can still deliver the whole
+    // claimed range (see ReadDeliveredBytes).
+    buffer = FileSys::ReadDeliveredBytes(*icon_file, icon_file->GetSize());
     return ResultStatus::Success;
 }
 
@@ -263,7 +283,7 @@ ResultStatus AppLoader_NSP::ReadOriginalIcon(std::vector<u8>& buffer) const {
     if (icon == nullptr) {
         return ResultStatus::ErrorNoIcon;
     }
-    buffer = icon->ReadAllBytes();
+    buffer = FileSys::ReadDeliveredBytes(*icon, icon->GetSize());
     return ResultStatus::Success;
 }
 

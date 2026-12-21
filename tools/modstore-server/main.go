@@ -63,6 +63,13 @@ func serve(s *store, publicAddr, token string) error {
 	stopping, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	errs := make(chan error, 2)
+	if interval := os.Getenv("MODSTORE_GAMEBANANA_REFRESH"); interval != "" {
+		every, err := time.ParseDuration(interval)
+		if err != nil || every < time.Hour {
+			return errors.New("MODSTORE_GAMEBANANA_REFRESH must be a duration of at least 1h")
+		}
+		go s.refreshGameBananaEvery(stopping, every)
+	}
 	go func() { errs <- publicServer.Serve(public) }()
 	go func() { errs <- adminServer.Serve(admin) }()
 	log.Printf("Public listener: %s; admin listener: %s", public.Addr(), admin.Addr())

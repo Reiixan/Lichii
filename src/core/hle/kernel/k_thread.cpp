@@ -241,6 +241,7 @@ namespace Kernel {
         } else {
             ResetThreadContext64(m_thread_context, GetInteger(user_stack_top), GetInteger(func), arg);
         }
+        m_context_gen.fetch_add(1, std::memory_order_release);
 
         // Setup the stack parameters.
         StackParameters& sp = this->GetStackParameters();

@@ -44,10 +44,34 @@ Block::iterator Block::PrependNewInst(iterator insertion_point, Opcode opcode, s
         inlined_inst.emplace_back(opcode);
         inst = &inlined_inst[inlined_inst.size() - 1];
     } else {
-        if (pooled_inst.empty() || pooled_inst.back().size() == pooled_inst.back().max_size())
+        if (pooled_slab_idx < pooled_inst.size() &&
+            pooled_inst[pooled_slab_idx].size() == pooled_inst[pooled_slab_idx].max_size()) {
+            ++pooled_slab_idx;
+        }
+        if (pooled_slab_idx == pooled_inst.size()) {
             pooled_inst.emplace_back();
-        pooled_inst.back().emplace_back(opcode);
-        inst = &pooled_inst.back()[pooled_inst.back().size() - 1];
+        }
+        auto& slab = pooled_inst[pooled_slab_idx];
+        slab.emplace_back(opcode);
+        inst = &slab[slab.size() - 1];
+    }
+    switch (opcode) {
+    case Opcode::SHA256MessageSchedule0:
+    case Opcode::SHA256MessageSchedule1:
+    case Opcode::SHA256Hash:
+    case Opcode::VectorMultiplySignedWiden8:
+    case Opcode::VectorMultiplySignedWiden16:
+    case Opcode::VectorMultiplySignedWiden32:
+    case Opcode::VectorMultiplyUnsignedWiden8:
+    case Opcode::VectorMultiplyUnsignedWiden16:
+    case Opcode::VectorMultiplyUnsignedWiden32:
+        ir_flags |= FlagHasPolyfill;
+        break;
+    case Opcode::A64DataCacheOperationRaised:
+        ir_flags |= FlagHasDcOp;
+        break;
+    default:
+        break;
     }
     DEBUG_ASSERT(args.size() == inst->NumArgs());
     std::for_each(args.begin(), args.end(), [&inst, index = size_t(0)](const auto& arg) mutable {
@@ -61,7 +85,19 @@ void Block::Reset(LocationDescriptor location_) noexcept {
     mcl::intrusive_list<IR::Inst> tmp = {};
     instructions.swap(tmp);
     inlined_inst.clear();
-    pooled_inst.clear();
+    const size_t used_slabs =
+        pooled_inst.empty()
+            ? 0
+            : (std::min)(pooled_inst.size(), static_cast<size_t>(pooled_slab_idx) + 1);
+    for (size_t i = 0; i < used_slabs; ++i) {
+        pooled_inst[i].clear();
+    }
+    constexpr size_t MaxRetainedSlabs = 16;
+    if (pooled_inst.size() > MaxRetainedSlabs) {
+        pooled_inst.resize(MaxRetainedSlabs);
+    }
+    pooled_slab_idx = 0;
+    ir_flags = 0;
     cond_failed.reset();
     location = location_;
     end_location = location_;

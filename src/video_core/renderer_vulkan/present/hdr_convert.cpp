@@ -24,6 +24,8 @@ struct PushConstants {
     f32 peak;
     f32 nits_per_unit;
     u32 premultiplied;
+    u32 destination_size[2]; // pixels
+    f32 source_crop[4]; // offset, size
 };
 
 } // Anonymous namespace
@@ -109,7 +111,8 @@ HdrConvertPass::~HdrConvertPass() = default;
 void HdrConvertPass::Record(const Device& device, Scheduler& scheduler, size_t image_index,
                             const HdrConvertParams& params, VkImage input_image,
                             VkImageView input_view, VkImage output_image,
-                            VkFramebuffer framebuffer, VkExtent2D extent) {
+                            VkFramebuffer framebuffer, VkExtent2D extent,
+                            const std::optional<Region>& region) {
     const VkDescriptorSet descriptor_set{m_descriptor_sets[image_index][0]};
     std::vector<VkDescriptorImageInfo> image_infos;
     image_infos.reserve(2);
@@ -119,14 +122,30 @@ void HdrConvertPass::Record(const Device& device, Scheduler& scheduler, size_t i
     };
     device.GetLogical().UpdateDescriptorSets(updates, {});
 
-    const PushConstants push_constants{
+    PushConstants push_constants{
         .input_encoding = static_cast<u32>(params.input),
         .output_encoding = static_cast<u32>(params.output),
         .reference_white = params.reference_white,
         .peak = params.peak,
         .nits_per_unit = params.nits_per_unit,
         .premultiplied = params.premultiplied ? 1U : 0U,
+        .destination_size = {},
+        .source_crop = {0.0f, 0.0f, 1.0f, 1.0f},
     };
+    if (region) {
+        const auto& [left, top, right, bottom] = region->source;
+        push_constants.source_crop[0] = left;
+        push_constants.source_crop[1] = top;
+        push_constants.source_crop[2] = right - left;
+        push_constants.source_crop[3] = bottom - top;
+    }
+    const VkRect2D whole{.offset = {0, 0}, .extent = extent};
+    const VkRect2D destination{region ? region->destination : whole};
+    push_constants.destination_size[0] = destination.extent.width;
+    push_constants.destination_size[1] = destination.extent.height;
+    const bool clear_outside{destination.offset.x != 0 || destination.offset.y != 0 ||
+                             destination.extent.width != extent.width ||
+                             destination.extent.height != extent.height};
     const VkRenderPass renderpass{*m_renderpass};
     const VkPipeline pipeline{*m_pipeline};
     const VkPipelineLayout layout{*m_pipeline_layout};
@@ -135,6 +154,24 @@ void HdrConvertPass::Record(const Device& device, Scheduler& scheduler, size_t i
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         TransitionImageLayout(cmdbuf, input_image, VK_IMAGE_LAYOUT_GENERAL);
         BeginRenderPass(cmdbuf, renderpass, framebuffer, extent);
+        if (clear_outside) {
+            const VkClearAttachment clear{
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .colorAttachment = 0,
+                .clearValue = {.color = {.float32 = {0.0f, 0.0f, 0.0f, 1.0f}}},
+            };
+            const VkClearRect clear_rect{.rect = whole, .baseArrayLayer = 0, .layerCount = 1};
+            cmdbuf.ClearAttachments(clear, clear_rect);
+            cmdbuf.SetViewport(0, VkViewport{
+                                      .x = static_cast<f32>(destination.offset.x),
+                                      .y = static_cast<f32>(destination.offset.y),
+                                      .width = static_cast<f32>(destination.extent.width),
+                                      .height = static_cast<f32>(destination.extent.height),
+                                      .minDepth = 0.0f,
+                                      .maxDepth = 1.0f,
+                                  });
+            cmdbuf.SetScissor(0, destination);
+        }
         cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, descriptor_set, {});
         cmdbuf.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, push_constants);

@@ -248,11 +248,18 @@ std::optional<u64> ProgramStamp(std::span<const u8> payload) {
     return stamp;
 }
 
+constexpr u64 UsedComputeTailMagic = 0x434f4d5055544531ULL; // "COMPUTE1"
+
 std::vector<u8> EncodeUsed(const UsedRecord& record) {
     PayloadWriter out;
     out.Put(record.session_time);
     out.Put(static_cast<u64>(record.pipelines.size()));
     out.PutSpan(std::span<const u64>{record.pipelines});
+    if (!record.compute_pipelines.empty()) {
+        out.Put(UsedComputeTailMagic);
+        out.Put(static_cast<u64>(record.compute_pipelines.size()));
+        out.PutSpan(std::span<const u64>{record.compute_pipelines});
+    }
     return out.Take();
 }
 
@@ -260,8 +267,16 @@ std::optional<UsedRecord> DecodeUsed(std::span<const u8> payload) {
     PayloadReader in{payload};
     UsedRecord record;
     u64 count{};
-    if (!in.Get(record.session_time) || !in.Get(count) || !in.GetVector(record.pipelines, count) ||
-        !in.AtEnd()) {
+    if (!in.Get(record.session_time) || !in.Get(count) || !in.GetVector(record.pipelines, count)) {
+        return std::nullopt;
+    }
+    if (in.AtEnd()) {
+        return record;
+    }
+    u64 magic{};
+    u64 compute_count{};
+    if (!in.Get(magic) || magic != UsedComputeTailMagic || !in.Get(compute_count) ||
+        !in.GetVector(record.compute_pipelines, compute_count) || !in.AtEnd()) {
         return std::nullopt;
     }
     return record;

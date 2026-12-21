@@ -9,16 +9,19 @@
 #pragma once
 
 #include <array>
+#include <bit>
+#include <cstddef>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
-#include <boost/container/stable_vector.hpp>
 #include <boost/container/small_vector.hpp>
 
 #include "dynarmic/backend/x64/xbyak.h"
@@ -55,28 +58,165 @@ template<typename T>
 using HalfVectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T> / 2>;
 
 using SharedLabel = Xbyak::Label*;
+
+/// Chunked pointer-stable pool of Xbyak::Label reused across block compilations to avoid
+/// per-label heap allocations during cold JIT bursts.
+class LabelPool {
+public:
+    static constexpr size_t ChunkSize = 64;
+    static constexpr size_t MaxRetainedChunks = 8;
+
+    [[nodiscard]] Xbyak::Label* Allocate() {
+        const size_t chunk_idx = count / ChunkSize;
+        const size_t elem_idx = count % ChunkSize;
+        if (chunk_idx == chunks.size()) {
+            chunks.push_back(std::make_unique<std::array<Xbyak::Label, ChunkSize>>());
+        }
+        ++count;
+        return &(*chunks[chunk_idx])[elem_idx];
+    }
+
+    void Clear() noexcept {
+        for (size_t i = 0; i < count; ++i) {
+            Xbyak::Label& label = (*chunks[i / ChunkSize])[i % ChunkSize];
+            std::destroy_at(&label);
+            std::construct_at(&label);
+        }
+        count = 0;
+        if (chunks.size() > MaxRetainedChunks) {
+            chunks.resize(MaxRetainedChunks);
+        }
+    }
+
+private:
+    std::vector<std::unique_ptr<std::array<Xbyak::Label, ChunkSize>>> chunks;
+    size_t count = 0;
+};
+
+/// Move-only type-erased thunk with 128 bytes of inline storage (covering memory fault deferred
+/// lambdas without heap allocation) and a transparent heap fallback for larger callables.
+class DeferredEmit {
+public:
+    static constexpr size_t InlineSize = 128;
+    static constexpr size_t InlineAlign = 16;
+
+    DeferredEmit() noexcept = default;
+
+    template <typename F, typename Decayed = std::decay_t<F>>
+        requires(!std::is_same_v<Decayed, DeferredEmit>)
+    DeferredEmit(F&& fn) {
+        if constexpr (sizeof(Decayed) <= InlineSize && alignof(Decayed) <= InlineAlign) {
+            new (storage) Decayed(std::forward<F>(fn));
+            invoke = [](void* s) { (*static_cast<Decayed*>(s))(); };
+            move_to = [](void* dst, void* src) noexcept {
+                auto* p = static_cast<Decayed*>(src);
+                new (dst) Decayed(std::move(*p));
+                p->~Decayed();
+            };
+            destroy = [](void* s) noexcept { static_cast<Decayed*>(s)->~Decayed(); };
+        } else {
+            auto* heap_ptr = new Decayed(std::forward<F>(fn));
+            std::memcpy(storage, &heap_ptr, sizeof(heap_ptr));
+            invoke = [](void* s) {
+                Decayed* p = nullptr;
+                std::memcpy(&p, s, sizeof(p));
+                (*p)();
+            };
+            move_to = [](void* dst, void* src) noexcept {
+                std::memcpy(dst, src, sizeof(Decayed*));
+                Decayed* null_ptr = nullptr;
+                std::memcpy(src, &null_ptr, sizeof(null_ptr));
+            };
+            destroy = [](void* s) noexcept {
+                Decayed* p = nullptr;
+                std::memcpy(&p, s, sizeof(p));
+                delete p;
+            };
+        }
+    }
+
+    DeferredEmit(DeferredEmit&& other) noexcept
+        : invoke(other.invoke), move_to(other.move_to), destroy(other.destroy) {
+        if (move_to) {
+            move_to(storage, other.storage);
+            other.invoke = nullptr;
+            other.move_to = nullptr;
+            other.destroy = nullptr;
+        }
+    }
+
+    DeferredEmit& operator=(DeferredEmit&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            invoke = other.invoke;
+            move_to = other.move_to;
+            destroy = other.destroy;
+            if (move_to) {
+                move_to(storage, other.storage);
+                other.invoke = nullptr;
+                other.move_to = nullptr;
+                other.destroy = nullptr;
+            }
+        }
+        return *this;
+    }
+
+    DeferredEmit(const DeferredEmit&) = delete;
+    DeferredEmit& operator=(const DeferredEmit&) = delete;
+
+    ~DeferredEmit() {
+        Reset();
+    }
+
+    void operator()() {
+        invoke(storage);
+    }
+
+private:
+    void Reset() noexcept {
+        if (destroy) {
+            destroy(storage);
+            invoke = nullptr;
+            move_to = nullptr;
+            destroy = nullptr;
+        }
+    }
+
+    alignas(InlineAlign) std::byte storage[InlineSize];
+    void (*invoke)(void*) = nullptr;
+    void (*move_to)(void*, void*) noexcept = nullptr;
+    void (*destroy)(void*) noexcept = nullptr;
+};
+
+constexpr size_t FallbackBitsizeIndex(size_t bitsize) noexcept {
+    return static_cast<size_t>(std::countr_zero(bitsize) - 3);
+}
+using FallbackTable = std::array<std::array<std::array<std::array<void (*)(), 16>, 16>, 5>, 2>;
+
 struct EmitContext {
-    EmitContext(RegAlloc& reg_alloc, IR::Block& block, boost::container::stable_vector<Xbyak::Label>& shared_labels);
+    EmitContext(RegAlloc& reg_alloc, IR::Block& block, LabelPool& shared_labels,
+                std::vector<DeferredEmit>& deferred_emits,
+                std::vector<DeferredEmit>& far_deferred_emits);
     virtual ~EmitContext();
     virtual FP::FPCR FPCR(bool fpcr_controlled = true) const = 0;
     virtual bool HasOptimization(OptimizationFlag flag) const = 0;
 
     [[nodiscard]] inline Xbyak::Label* GenSharedLabel() noexcept {
-        return &shared_labels.emplace_back();
+        return shared_labels.Allocate();
     }
 
-    std::vector<std::function<void()>> deferred_emits;
+    std::vector<DeferredEmit>& deferred_emits;
     /// Cold deferred code that may go to the far region (memory fault/abort paths, atomic
     /// fallbacks). Use ColdEmits(); emitted with deferred_emits when there is no far region.
-    std::vector<std::function<void()>> far_deferred_emits;
+    std::vector<DeferredEmit>& far_deferred_emits;
     RegAlloc& reg_alloc;
     IR::Block& block;
-    boost::container::stable_vector<Xbyak::Label>& shared_labels;
+    LabelPool& shared_labels;
 };
 
 /// True when the producer of a U32 value always writes it with a 32-bit instruction, so its
 /// host register is already zero-extended to 64 bits.
-bool IsZeroExtendedU32Producer(const IR::Inst* inst) noexcept;
+bool IsZeroExtendedU32Producer(IR::Inst* inst) noexcept;
 
 class EmitX64 {
 public:
@@ -95,8 +235,8 @@ public:
     /// Empties the entire cache.
     virtual void ClearCache();
 
-    /// Invalidates a selection of basic blocks.
-    void InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations);
+    /// Invalidates a selection of basic blocks. Returns {blocks_invalidated, invalidated_bytes}.
+    std::pair<size_t, size_t> InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations);
 
 //protected:
     // Microinstruction emitters
@@ -145,6 +285,11 @@ public:
     ExceptionHandler exception_handler;
     ::Common::unordered_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
     ::Common::unordered_map<IR::LocationDescriptor, PatchInformation> patch_information;
+    LabelPool shared_labels;
+    std::vector<DeferredEmit> deferred_emits;
+    std::vector<DeferredEmit> far_deferred_emits;
+    /// Set by FastmemCallback when a faulting fastmem access invalidated its basic block.
+    std::optional<IR::LocationDescriptor> last_fastmem_invalidated;
 
     // We need materialized protected members
     friend class A64EmitX64;

@@ -9,6 +9,7 @@
 #include <bit>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <sirit/sirit.h>
@@ -58,6 +59,7 @@ struct ImageBufferDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool is_signed{};
 };
 
 struct ImageDefinition {
@@ -66,6 +68,7 @@ struct ImageDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool is_signed{};
     bool has_read_format{};
 };
 
@@ -173,6 +176,7 @@ struct CooperativeHmmaTypes {
     Id matrix_c{};
     Id matrix_f32{}; ///< The fp32 accumulator of 8x8 tiles, unset for the other shapes
     Id product{};    ///< The type multiply-adds return
+    u32 rows{16};    ///< Rows of A and the accumulator (8 for the transposed 8x16x16 products)
 };
 
 class EmitContext final : public Sirit::Module {
@@ -395,6 +399,7 @@ public:
         Id write_u32x4{};
         std::array<Id, static_cast<size_t>(GlobalAtomic::Count)> atomics{};
         Id compare_exchange_u32{};
+        Id write_u16{};
     };
     /// The first routes among every bound storage buffer, the others among
     /// IR::Program::global_memory_routes
@@ -428,6 +433,27 @@ public:
     std::optional<u32> tensor_scratch_word;
     u32 tensor_scratch_warps{}; ///< The 32-lane warps tensor_scratch_word reserves for
     Id tensor_subgroup_id{};
+    /// 16x16x16 HMMA through shared memory: the multiply-adds whose D only feeds the next one's
+    /// C (a chained accumulator). Their D stays a cooperative matrix: it is not stored and read
+    /// back, and the next multiply-add takes it as its C.
+    std::unordered_set<const IR::Inst*> hmma_chained_results;
+    /// The cooperative matrix D of each multiply-add in hmma_chained_results, once emitted.
+    std::unordered_map<const IR::Inst*, Id> hmma_result_matrices;
+    /// 16x16x16 HMMA through shared memory: for a multiply-add whose A (index 0) or B (1) holds
+    /// the same data as an earlier one's in its block, that earlier multiply-add. It takes the
+    /// earlier operand matrix instead of staging its own.
+    std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> hmma_operand_sources;
+    /// The A and B matrices of the multiply-adds that hmma_operand_sources names, once emitted.
+    std::unordered_map<const IR::Inst*, std::array<Id, 2>> hmma_operand_matrices;
+    /// 16x16x16 HMMA through shared memory: pairs of multiply-adds with the same A whose
+    /// accumulators are both zero or both continue the two halves of one pair. The first of a
+    /// pair (key) computes both as one multiply-add, the second's B in the matrix columns the
+    /// first leaves empty; the second (value) takes its D words from it.
+    std::unordered_map<const IR::Inst*, const IR::Inst*> hmma_pairs;
+    /// The D words of each pair's second multiply-add, once its first is emitted.
+    std::unordered_map<const IR::Inst*, Id> hmma_paired_results;
+    /// The values of hmma_pairs: emitted with their first.
+    std::unordered_set<const IR::Inst*> hmma_pair_seconds;
     /// Set when the software matrix helpers stage their operands in shared memory: 48 uvec4 a
     /// 32-lane subgroup, A's 16 rows then B's 8 columns, 2 uvec4 each.
     Id software_hmma_stage{};

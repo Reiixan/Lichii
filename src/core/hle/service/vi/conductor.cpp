@@ -14,6 +14,7 @@
 #include "core/hle/service/vi/container.h"
 #include "core/hle/service/vi/display_list.h"
 #include "core/hle/service/vi/vsync_manager.h"
+#include "video_core/nx2.h"
 
 constexpr auto FrameNs = std::chrono::nanoseconds{1000000000 / 60};
 
@@ -127,6 +128,11 @@ s64 Conductor::GetNextTicks() const {
 }
 
 s64 Conductor::GetFramePeriodNs() const {
+    if (const auto interval = Tegra::g_nx2_guest_frame_interval_ns.load(std::memory_order_relaxed);
+        interval != 0) {
+        return static_cast<s64>(interval);
+    }
+
     const auto& settings = Settings::values;
     f32 speed_scale = 1.f;
     bool unlocked = false;

@@ -227,19 +227,19 @@ Ticket Ticket::Read(std::span<const u8> raw_data) {
     case SignatureType::RSA_4096_SHA1:
     case SignatureType::RSA_4096_SHA256: {
         RSA4096Ticket ticket{};
-        std::memcpy(&ticket, raw_data.data(), sizeof(ticket));
+        std::memcpy(&ticket, raw_data.data(), std::min(raw_data.size(), sizeof(ticket)));
         return Ticket{ticket};
     }
     case SignatureType::RSA_2048_SHA1:
     case SignatureType::RSA_2048_SHA256: {
         RSA2048Ticket ticket{};
-        std::memcpy(&ticket, raw_data.data(), sizeof(ticket));
+        std::memcpy(&ticket, raw_data.data(), std::min(raw_data.size(), sizeof(ticket)));
         return Ticket{ticket};
     }
     case SignatureType::ECDSA_SHA1:
     case SignatureType::ECDSA_SHA256: {
         ECDSATicket ticket{};
-        std::memcpy(&ticket, raw_data.data(), sizeof(ticket));
+        std::memcpy(&ticket, raw_data.data(), std::min(raw_data.size(), sizeof(ticket)));
         return Ticket{ticket};
     }
     default:
@@ -497,8 +497,11 @@ std::vector<Ticket> GetTicketblob(const Common::FS::IOFile& ticket_save) {
     for (std::size_t offset = 0; offset + 0x4 < buffer.size(); ++offset) {
         if (buffer[offset] == 0x4 && buffer[offset + 1] == 0x0 && buffer[offset + 2] == 0x1 &&
             buffer[offset + 3] == 0x0) {
-            // NOTE: Assumes ticket blob will only contain RSA-2048 tickets.
-            auto ticket = Ticket::Read(std::span{buffer.data() + offset, sizeof(RSA2048Ticket)});
+            // NOTE: Assumes ticket blob will only contain RSA-2048 tickets. The blob may
+            // end partway through a ticket, so the span must stop at the blob's end.
+            const auto remaining = buffer.size() - offset;
+            auto ticket = Ticket::Read(std::span{
+                buffer.data() + offset, std::min<std::size_t>(sizeof(RSA2048Ticket), remaining)});
             offset += sizeof(RSA2048Ticket);
             if (ticket.IsValid()) {
                 out.push_back(ticket);

@@ -3,8 +3,13 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
 #include <locale>
 #include "common/hex_util.h"
+#include "common/logging.h"
 #include "common/swap.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
@@ -58,6 +63,15 @@ Kernel::KProcess* StandardVmCallbacks::GetProcess() const {
     auto process = system.Kernel().GetProcessByProcessId(metadata.process_id);
     cached_process = process.IsNull() ? nullptr : process.GetPointerUnsafe();
     cached_process_id = metadata.process_id;
+    if (cached_process != nullptr) {
+        const auto& page_table = cached_process->GetPageTable();
+        cached_code_extents = {
+            .base = GetInteger(page_table.GetCodeRegionStart()),
+            .size = page_table.GetCodeRegionSize(),
+        };
+    } else {
+        cached_code_extents = {};
+    }
     return cached_process;
 }
 
@@ -75,6 +89,10 @@ void StandardVmCallbacks::MemoryReadUnsafe(VAddr address, void* data, u64 size) 
 }
 
 void StandardVmCallbacks::MemoryWriteUnsafe(VAddr address, const void* data, u64 size) {
+    if (size == 0) {
+        return;
+    }
+
     auto* const process = this->GetProcess();
 
     // Skip invalid memory write address
@@ -83,8 +101,24 @@ void StandardVmCallbacks::MemoryWriteUnsafe(VAddr address, const void* data, u64
         return;
     }
 
-    if (process->GetMemory().WriteBlock(address, data, size)) {
-        Core::InvalidateInstructionCacheRange(process, address, size);
+    auto& memory = process->GetMemory();
+    if (size <= sizeof(u64)) {
+        std::array<u8, sizeof(u64)> existing{};
+        if (memory.ReadBlock(address, existing.data(), size) &&
+            std::memcmp(existing.data(), data, size) == 0) {
+            return;
+        }
+    }
+
+    if (memory.WriteBlock(address, data, size) && MayContainCode(address, size)) {
+        const VAddr end = address <= (std::numeric_limits<VAddr>::max)() - size
+                              ? address + size
+                              : (std::numeric_limits<VAddr>::max)();
+        pending_icache_invalidations.emplace_back(address, end);
+        constexpr std::size_t max_pending_icache_invalidations = 4096;
+        if (pending_icache_invalidations.size() >= max_pending_icache_invalidations) {
+            FlushInvalidations();
+        }
     }
 }
 
@@ -114,6 +148,7 @@ void StandardVmCallbacks::PauseProcess() {
 }
 
 void StandardVmCallbacks::ResumeProcess() {
+    FlushInvalidations();
     auto* const process = this->GetProcess();
     if (process != nullptr && process->IsSuspended()) {
         process->SetActivity(system.Kernel(), Kernel::Svc::ProcessActivity::Runnable);
@@ -127,6 +162,57 @@ void StandardVmCallbacks::DebugLog(u8 id, u64 value) {
 void StandardVmCallbacks::CommandLog(std::string_view data) {
     LOG_DEBUG(CheatEngine, "[DmntCheatVm]: {}",
               data.back() == '\n' ? data.substr(0, data.size() - 1) : data);
+}
+
+bool StandardVmCallbacks::IsCommandLogEnabled() const {
+    return Common::Log::IsLevelEnabled(Common::Log::Class::CheatEngine, Common::Log::Level::Debug);
+}
+
+void StandardVmCallbacks::FlushInvalidations() {
+    if (pending_icache_invalidations.empty()) {
+        return;
+    }
+
+    auto* const process = this->GetProcess();
+    if (process != nullptr) {
+        if (pending_icache_invalidations.size() > 1) {
+            std::sort(pending_icache_invalidations.begin(), pending_icache_invalidations.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+
+        auto [cur_begin, cur_end] = pending_icache_invalidations.front();
+        for (std::size_t i = 1; i < pending_icache_invalidations.size(); ++i) {
+            const auto [next_begin, next_end] = pending_icache_invalidations[i];
+            if (next_begin <= cur_end) {
+                cur_end = (std::max)(cur_end, next_end);
+            } else {
+                Core::InvalidateInstructionCacheRange(process, cur_begin, cur_end - cur_begin);
+                cur_begin = next_begin;
+                cur_end = next_end;
+            }
+        }
+        Core::InvalidateInstructionCacheRange(process, cur_begin, cur_end - cur_begin);
+    }
+
+    pending_icache_invalidations.clear();
+}
+
+bool StandardVmCallbacks::MayContainCode(VAddr address, u64 size) const {
+    const auto overlaps = [address, size](const MemoryRegionExtents& ext) {
+        if (ext.size == 0 || size == 0) {
+            return false;
+        }
+        const VAddr end = address <= (std::numeric_limits<VAddr>::max)() - size
+                              ? address + size
+                              : (std::numeric_limits<VAddr>::max)();
+        const u64 ext_end = ext.base <= (std::numeric_limits<u64>::max)() - ext.size
+                                ? ext.base + ext.size
+                                : (std::numeric_limits<u64>::max)();
+        return address < ext_end && ext.base < end;
+    };
+
+    return overlaps(metadata.main_nso_extents) || overlaps(metadata.aslr_extents) ||
+           overlaps(cached_code_extents);
 }
 
 bool StandardVmCallbacks::IsAddressInRange(VAddr in) const {

@@ -85,10 +85,9 @@ class InputOverlayDrawableButton(
             return true
         }
 
-        if (isActionUp) {
-            if (trackId != pointerId) {
-                return false
-            }
+        if ((isActionUp && trackId == pointerId) ||
+            (motionEvent == MotionEvent.ACTION_CANCEL && trackId != -1)
+        ) {
             pressedState = false
             trackId = -1
             return true

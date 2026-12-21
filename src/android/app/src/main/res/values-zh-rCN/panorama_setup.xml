@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">第 %1$d 步，共 %2$d 步</string>
+    <string name="panorama_setup_welcome">欢迎使用 Lichii</string>
+    <string name="panorama_setup_welcome_body">现在添加游戏，或稍后在设置中配置游戏库。</string>
+    <string name="panorama_setup_notifications">可选。点按通知即可返回游戏。</string>
+    <string name="panorama_setup_notifications_on">已开启</string>
+    <string name="panorama_setup_files">游戏文件</string>
+    <string name="panorama_setup_files_body">选择游戏文件夹并导入游戏所需的文件。</string>
+    <string name="panorama_setup_firmware">部分游戏需要 ZIP 格式的固件。</string>
+    <string name="panorama_setup_games">选择要在哪个文件夹中查找游戏。</string>
+    <string name="panorama_setup_scaling">可选。添加 Lossless.dll 以启用帧生成。</string>
+    <string name="panorama_setup_ready">一切就绪</string>
+    <string name="panorama_setup_ready_body">你可以随时在设置中添加文件夹和管理文件。</string>
+    <string name="panorama_setup_open">打开游戏库</string>
+</resources>

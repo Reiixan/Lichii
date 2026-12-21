@@ -53,6 +53,8 @@ private:
     Result GetJoyXpadIds(Out<s64> out_basic_xpad_id_count);
     Result ActivateSixAxisSensor(u32 joy_xpad_id);
     Result DeactivateSixAxisSensor(u32 joy_xpad_id);
+    void TraceImuCommand(HLERequestContext& ctx);
+
     Result GetSixAxisSensorLifoHandle(OutCopyHandle<Kernel::KSharedMemory> out_shared_memory_handle,
                                       u32 joy_xpad_id);
     Result ActivateJoySixAxisSensor(u32 joy_xpad_id);

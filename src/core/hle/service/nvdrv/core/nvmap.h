@@ -16,6 +16,7 @@
 
 #include "common/bit_field.h"
 #include "common/common_types.h"
+#include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/service/nvdrv/core/container.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 
@@ -79,7 +80,10 @@ public:
         DAddr d_address{}; //!< The memory location in the device's AS that this handle corresponds
                            //!< to, this can also be in the nvdrv tmem
 
-        Handle(u64 size, Id id);
+        Kernel::KScopedAutoObject<Kernel::KProcess> device_share_owner;
+
+        Handle(Kernel::KernelCore& kernel, u64 size, Id id);
+        ~Handle();
 
         /**
          * @brief Sets up the handle with the given memory config, can allocate memory from the tmem
@@ -114,7 +118,6 @@ public:
         u64 address;       //!< Address the handle referred to before deletion
         u64 size;          //!< Page-aligned handle size
         bool was_uncached; //!< If the handle was allocated as uncached
-        bool can_unlock;   //!< If the address region is ready to be unlocked
     };
 
     explicit NvMap(Container& core, Tegra::Host1x::Host1x& host1x);
@@ -149,8 +152,7 @@ public:
 
     /**
      * @brief Tries to free a handle and remove a single dupe
-     * @note If a handle has no dupes left and has no other users a FreeInfo struct will be returned
-     * describing the prior state of the handle
+     * @note Returns the prior state of the handle if it exists.
      */
     std::optional<FreeInfo> FreeHandle(Handle::Id handle, bool internal_session);
 

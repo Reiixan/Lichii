@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/atomic_ref.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/thread.h"
@@ -50,6 +51,11 @@ static_assert(Nx2GpuAddressSpaceSize == (1ULL << 40));
 // reads the command list. One bit per 4 KiB of the 36-bit device address space (2 MiB).
 inline constexpr u64 Nx2WrittenPageBits = 12;
 inline std::array<std::atomic<u64>, (u64{1} << (36 - Nx2WrittenPageBits)) / 64> g_nx2_gpu_written_pages{};
+inline std::atomic<u64> g_nx2_gpu_written_generation{1};
+
+[[nodiscard]] inline u64 Nx2GpuWrittenGeneration() noexcept {
+    return g_nx2_gpu_written_generation.load(std::memory_order_acquire);
+}
 
 inline void Nx2MarkGpuWritten(u64 device_address, u64 size) {
     if (size == 0) {
@@ -57,6 +63,7 @@ inline void Nx2MarkGpuWritten(u64 device_address, u64 size) {
     }
     const u64 last = std::min<u64>((device_address + size - 1) >> Nx2WrittenPageBits,
                                    g_nx2_gpu_written_pages.size() * 64 - 1);
+    bool added = false;
     // A word at a time: storage buffers of several MiB are marked on every draw that binds them.
     for (u64 page = device_address >> Nx2WrittenPageBits; page <= last;) {
         const u64 first_bit = page % 64;
@@ -64,9 +71,14 @@ inline void Nx2MarkGpuWritten(u64 device_address, u64 size) {
         const u64 mask = (bits == 64 ? ~u64{0} : (u64{1} << bits) - 1) << first_bit;
         auto& word = g_nx2_gpu_written_pages[page / 64];
         if ((word.load(std::memory_order_relaxed) & mask) != mask) {
-            word.fetch_or(mask, std::memory_order_relaxed);
+            if ((word.fetch_or(mask, std::memory_order_relaxed) & mask) != mask) {
+                added = true;
+            }
         }
         page += bits;
+    }
+    if (added) {
+        g_nx2_gpu_written_generation.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -107,6 +119,7 @@ inline void Nx2ClearGpuWrittenPages() {
         word.store(0, std::memory_order_relaxed);
     }
     g_nx2_has_command_list_pages.store(false, std::memory_order_relaxed);
+    g_nx2_gpu_written_generation.fetch_add(1, std::memory_order_release);
 }
 
 [[nodiscard]] inline bool Nx2IsGpuWritten(u64 device_address) {
@@ -129,12 +142,23 @@ inline void Nx2ClearGpuWrittenPages() {
     if (last < first || last >= g_nx2_gpu_written_pages.size() * 64) {
         return true;
     }
-    for (u64 page = first; page <= last; ++page) {
-        if ((g_nx2_gpu_written_pages[page / 64].load(std::memory_order_relaxed) >> (page % 64)) & 1) {
+    const u64 first_word = first >> 6;
+    const u64 last_word = last >> 6;
+    const u64 first_mask = ~u64{0} << (first & 63);
+    const u64 last_mask = ~u64{0} >> (63 - (last & 63));
+    if (first_word == last_word) [[likely]] {
+        return (g_nx2_gpu_written_pages[first_word].load(std::memory_order_relaxed) &
+                (first_mask & last_mask)) != 0;
+    }
+    if ((g_nx2_gpu_written_pages[first_word].load(std::memory_order_relaxed) & first_mask) != 0) {
+        return true;
+    }
+    for (u64 w = first_word + 1; w < last_word; ++w) {
+        if (g_nx2_gpu_written_pages[w].load(std::memory_order_relaxed) != 0) {
             return true;
         }
     }
-    return false;
+    return (g_nx2_gpu_written_pages[last_word].load(std::memory_order_relaxed) & last_mask) != 0;
 }
 
 // NVN2 queues release their progress values into the second page of a two-page GPU-accessible
@@ -597,7 +621,7 @@ public:
         free_slot->operation = operation;
         free_slot->word = word;
         free_slot->seen =
-            word != nullptr ? std::atomic_ref<u32>{*word}.load(std::memory_order_relaxed) : 0;
+            word != nullptr ? Common::AtomicRef<u32>{*word}.load(std::memory_order_relaxed) : 0;
         free_slot->latched.store(false, std::memory_order_relaxed);
         free_slot->owner.store(owner, std::memory_order_relaxed);
         count.fetch_add(1, std::memory_order_release);
@@ -641,7 +665,7 @@ public:
             if (slot.word == nullptr || slot.owner.load(std::memory_order_relaxed) == nullptr) {
                 continue;
             }
-            const u32 current = std::atomic_ref<u32>{*slot.word}.load(std::memory_order_relaxed);
+            const u32 current = Common::AtomicRef<u32>{*slot.word}.load(std::memory_order_relaxed);
             if (current != slot.seen) {
                 slot.seen = current;
                 stored = true;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -322,3 +323,117 @@ TEST_CASE("Path list entries inside a folder are removed", "[updater]") {
     CHECK(StripPathListEntries("/a::/b", "/tmp/.mount_x") == "/a:/b");
     CHECK(StripPathListEntries("/a:/b", "") == "/a:/b");
 }
+
+TEST_CASE("Only the usr/bin of an unpacked package is a package root", "[updater]") {
+    TempDir dir;
+    const auto root = dir.path / "lichii";
+    Put(root, "usr/bin/lichii", "exe");
+    CHECK(UpdateInstaller::PackageRoot(root / "usr/bin/lichii").empty());
+    Put(root, "usr/bin/qt.conf", "[Paths]");
+    CHECK(UpdateInstaller::PackageRoot(root / "usr/bin/lichii") == root);
+    CHECK(UpdateInstaller::PackageRoot(root / "usr/bin/missing").empty());
+    CHECK(UpdateInstaller::PackageRoot(root / "usr/lichii").empty());
+    CHECK(UpdateInstaller::PackageRoot(dir.path / "bin/lichii").empty());
+    CHECK(UpdateInstaller::PackageRoot(fs::path{"/usr/bin/lichii"}).empty());
+}
+
+TEST_CASE("An unpacked archive's files are in its only folder", "[updater]") {
+    TempDir dir;
+    Put(dir.path, "lichii/usr/bin/lichii", "exe");
+    CHECK(UpdateInstaller::UnpackedRoot(dir.path) == dir.path / "lichii");
+    Put(dir.path, "README", "loose file");
+    CHECK(UpdateInstaller::UnpackedRoot(dir.path) == dir.path);
+    TempDir empty;
+    CHECK(UpdateInstaller::UnpackedRoot(empty.path) == empty.path);
+}
+
+#ifdef __linux__
+namespace {
+std::string Quoted(const fs::path& path) {
+    std::string quoted = "'";
+    for (const char c : path.string()) {
+        quoted += c == '\'' ? std::string{"'\\''"} : std::string{c};
+    }
+    return quoted + "'";
+}
+} // namespace
+
+TEST_CASE("A release tar.gz installs over the unpacked package it runs from", "[updater]") {
+    TempDir dir;
+    const auto make_package = [](const fs::path& root, const std::string& version) {
+        Put(root, "usr/bin/lichii", version + " exe");
+        Put(root, "usr/bin/eden-cli", version + " cli");
+        Put(root, "usr/bin/qt.conf", "[Paths]\nPrefix = ../\n");
+        Put(root, "usr/lib/libQt6Core.so.6", version + " qt");
+        for (const auto* program : {"usr/bin/lichii", "usr/bin/eden-cli"}) {
+            fs::permissions(root / program, fs::perms::owner_exec, fs::perm_options::add);
+        }
+        fs::create_symlink("usr/bin/lichii", root / "lichii");
+        fs::create_symlink("usr/bin/eden-cli", root / "eden-cli");
+        Put(root, "usr/lib/libfoo.so.1." + version, version + " foo");
+        fs::create_symlink("libfoo.so.1." + version, root / "usr/lib/libfoo.so.1");
+    };
+    const auto install = dir.path / "games/lichii";
+    make_package(install, "old");
+    Put(install, "usr/lib/libdropped.so", "only in the old version");
+    Put(install, "user/config/qt-config.ini", "my settings");
+    // Linux keeps portable data in user/ of the working directory, which can be usr/bin.
+    Put(install, "usr/bin/user/nand/save.bin", "my save");
+    Put(install, "usr/bin/user/nand/private/key.bin", "unreadable");
+    fs::permissions(install / "usr/bin/user/nand/private", fs::perms::none);
+    make_package(dir.path / "release/lichii", "new");
+    const auto archive = dir.path / "lichii-linux-x86_64.tar.gz";
+    REQUIRE(std::system(
+                ("tar -czf " + Quoted(archive) + " -C " + Quoted(dir.path / "release") + " lichii")
+                    .c_str()) == 0);
+
+    const auto exe = install / "usr/bin/lichii";
+    const auto root = UpdateInstaller::PackageRoot(exe);
+    REQUIRE(root == install);
+    REQUIRE(UpdateInstaller::CanWriteFolder(root));
+    const auto staging = root / ".update-staging";
+    fs::create_directories(staging);
+    REQUIRE(std::system(("tar -xzf " + Quoted(archive) + " -C " + Quoted(staging)).c_str()) == 0);
+    const auto package = UpdateInstaller::UnpackedRoot(staging);
+    REQUIRE(package == staging / "lichii");
+
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(package, root, ec));
+    CHECK(Read(exe) == "new exe");
+    CHECK(Read(root / "lichii") == "new exe");
+    CHECK(fs::is_symlink(root / "lichii"));
+    CHECK(fs::read_symlink(root / "eden-cli") == "usr/bin/eden-cli");
+    CHECK((fs::status(exe).permissions() & fs::perms::owner_exec) != fs::perms::none);
+    CHECK(Read(root / "usr/lib/libQt6Core.so.6") == "new qt");
+    CHECK(Read(root / "user/config/qt-config.ini") == "my settings");
+    CHECK(Read(root / ".update-backup/usr/bin/lichii") == "old exe");
+    CHECK(UpdateInstaller::PackageRoot(exe) == root);
+    CHECK(fs::read_symlink(root / "usr/lib/libfoo.so.1") == "libfoo.so.1.new");
+    CHECK(Read(root / "usr/lib/libfoo.so.1") == "new foo");
+    const auto manifest = Read(root / "install-manifest.txt");
+    CHECK(manifest.find("usr/lib/libfoo.so.1\n") != std::string::npos);
+    CHECK(manifest.find("usr/bin/user") == std::string::npos);
+    CHECK(Read(root / ".update-backup/install-manifest.txt").find("usr/bin/user") ==
+          std::string::npos);
+    CHECK(Read(root / "usr/bin/user/nand/save.bin") == "my save");
+
+    // Help > Restore Previous Version installs the backup the same way.
+    REQUIRE(UpdateInstaller::Install(root / UpdateInstaller::BackupName, root, ec));
+    CHECK(Read(exe) == "old exe");
+    CHECK(Read(root / "lichii") == "old exe");
+    CHECK(Read(root / "usr/lib/libdropped.so") == "only in the old version");
+    CHECK(Read(root / "user/config/qt-config.ini") == "my settings");
+    CHECK(fs::read_symlink(root / "usr/lib/libfoo.so.1") == "libfoo.so.1.old");
+
+    // The next update drops what the restored version listed, never the data beside it.
+    fs::create_directories(staging);
+    REQUIRE(std::system(("tar -xzf " + Quoted(archive) + " -C " + Quoted(staging)).c_str()) == 0);
+    REQUIRE(UpdateInstaller::Install(package, root, ec));
+    CHECK(Read(exe) == "new exe");
+    CHECK(fs::read_symlink(root / "usr/lib/libfoo.so.1") == "libfoo.so.1.new");
+    CHECK(Read(root / "usr/bin/user/nand/save.bin") == "my save");
+    CHECK(Read(root / "user/config/qt-config.ini") == "my settings");
+    CHECK_FALSE(fs::exists(root / ".update-backup/usr/bin/user"));
+    fs::permissions(root / "usr/bin/user/nand/private", fs::perms::owner_all);
+}
+#endif

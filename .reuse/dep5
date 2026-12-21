@@ -2,6 +2,11 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Comment: It is best to use this file to record copyright information about
          generated, binary and third party files
 
+Files: .patch/sdl3/0005-switch2-raw-hd-rumble.patch
+Copyright: 1997-2026 Sam Lantinga, Valve Corporation and SDL contributors
+           2026 Three-Dola
+License: Zlib
+
 Files: dist/english_plurals/*
        dist/icons/controller/*.png
        dist/icons/overlay/*.png

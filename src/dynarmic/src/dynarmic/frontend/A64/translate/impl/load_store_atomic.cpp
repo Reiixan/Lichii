@@ -85,6 +85,38 @@ bool TranslatorVisitor::AtomicMemOp(Imm<2> size, bool A, bool R, Reg Rs, Imm<4> 
     }
 
     const IR::U64 address = AtomicAddress(*this, Rn);
+#ifdef ARCHITECTURE_x86_64
+    if (opv == 0b0000 || opv == 0b1000) {
+        const bool is_add = opv == 0b0000;
+        IR::U64 old_val;
+        switch (bytes) {
+        case 1: {
+            const IR::U8 s8 = ir.LeastSignificantByte(X(32, Rs));
+            old_val = ir.ZeroExtendToLong(is_add ? ir.AtomicAdd8(address, s8) : ir.AtomicSwap8(address, s8));
+            break;
+        }
+        case 2: {
+            const IR::U16 s16 = ir.LeastSignificantHalf(X(32, Rs));
+            old_val = ir.ZeroExtendToLong(is_add ? ir.AtomicAdd16(address, s16) : ir.AtomicSwap16(address, s16));
+            break;
+        }
+        case 4: {
+            const IR::U32 s32 = X(32, Rs);
+            old_val = ir.ZeroExtendToLong(is_add ? ir.AtomicAdd32(address, s32) : ir.AtomicSwap32(address, s32));
+            break;
+        }
+        default: {
+            const IR::U64 s64 = X(64, Rs);
+            old_val = is_add ? ir.AtomicAdd64(address, s64) : ir.AtomicSwap64(address, s64);
+            break;
+        }
+        }
+        if (Rt != Reg::ZR) {
+            X(64, Rt, old_val);
+        }
+        return true;
+    }
+#endif
     const IR::AccType acctype = AtomicAccType(A, R);
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);
     const IR::U64 s = AtomicZeroExtendReg(*this, Rs, bytes);
@@ -137,6 +169,31 @@ bool TranslatorVisitor::LDAPR_sz(Imm<2> size, Reg Rn, Reg Rt) {
 bool TranslatorVisitor::CompareAndSwap(Imm<2> size, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt) {
     const size_t bytes = size_t{1} << size.ZeroExtend<size_t>();
     const IR::U64 address = AtomicAddress(*this, Rn);
+#ifdef ARCHITECTURE_x86_64
+    (void)L;
+    (void)o0;
+    IR::U64 old_val;
+    switch (bytes) {
+    case 1:
+        old_val = ir.ZeroExtendToLong(
+            ir.AtomicCas8(address, ir.LeastSignificantByte(X(32, Rs)), ir.LeastSignificantByte(X(32, Rt))));
+        break;
+    case 2:
+        old_val = ir.ZeroExtendToLong(
+            ir.AtomicCas16(address, ir.LeastSignificantHalf(X(32, Rs)), ir.LeastSignificantHalf(X(32, Rt))));
+        break;
+    case 4:
+        old_val = ir.ZeroExtendToLong(ir.AtomicCas32(address, X(32, Rs), X(32, Rt)));
+        break;
+    default:
+        old_val = ir.AtomicCas64(address, X(64, Rs), X(64, Rt));
+        break;
+    }
+    if (Rs != Reg::ZR) {
+        X(64, Rs, old_val);
+    }
+    return true;
+#else
     const IR::AccType acctype = AtomicAccType(L, o0);
 
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);
@@ -149,6 +206,7 @@ bool TranslatorVisitor::CompareAndSwap(Imm<2> size, bool L, Reg Rs, bool o0, Reg
     const IR::U64 ok = AtomicMaskIfZero(*this, ir.ZeroExtendToLong(status));
     AtomicCommitReg(*this, Rs, ok, old);
     return AtomicFinish(*this, status);
+#endif
 }
 
 bool TranslatorVisitor::CompareAndSwapPair(bool sz, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt) {

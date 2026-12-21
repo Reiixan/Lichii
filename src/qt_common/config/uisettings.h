@@ -132,6 +132,13 @@ struct Values {
     Setting<bool> hide_mouse{
         linkage, true, "hideInactiveMouse", Category::UiGeneral, Settings::Specialization::Default,
         true,    true};
+    Setting<bool> show_shader_toast{linkage,
+                                    true,
+                                    "show_shader_toast",
+                                    Category::UiGeneral,
+                                    Settings::Specialization::Default,
+                                    true,
+                                    true};
     // Set when Vulkan is known to crash the application
     bool has_broken_vulkan = false;
 
@@ -142,8 +149,18 @@ struct Values {
                                       Settings::Specialization::Default,
                                       true,
                                       true};
+    Setting<bool> show_fullscreen_hint{linkage,
+                                       true,
+                                       "show_fullscreen_hint",
+                                       Category::UiGeneral,
+                                       Settings::Specialization::Default,
+                                       true,
+                                       true};
 
     Setting<bool> check_for_updates{linkage, true, "check_for_updates", Category::UiGeneral};
+    // Unset until a build first runs, which picks its own channel; then only the player changes it.
+    Setting<Settings::UpdateChannel> update_channel{linkage, Settings::UpdateChannel::Unset,
+                                                    "update_channel", Category::UiGeneral};
     // Release tag the user chose to skip, and the epoch second before which updates stay quiet.
     Setting<std::string> skipped_update_tag{linkage, {}, "skipped_update_tag", Category::Ui};
     Setting<unsigned long long> update_remind_at{linkage, 0, "update_remind_at", Category::Ui};
@@ -233,6 +250,7 @@ struct Values {
     Setting<bool> show_game_name{linkage, false, "show_game_name", Category::UiGameList};
     // The new design's banner height in pixels; 0 sizes it with the window.
     Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};
+    Setting<bool> show_library_banner{linkage, true, "show_library_banner", Category::UiGameList};
 
     std::atomic_bool is_game_list_reload_pending{false};
     bool reset_game_list_cache_pending = false;
@@ -270,7 +288,7 @@ void SaveWindowState();
 void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig);
 
 // sync with uisettings.cpp
-extern const std::array<Shortcut, 36> default_hotkeys;
+extern const std::array<Shortcut, 37> default_hotkeys;
 
 } // namespace UISettings
 

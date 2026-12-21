@@ -1,0 +1,28 @@
+Adapted from trzz1214/RenHDrum v0.8.0, integrations/sdl3/sdl3-patches/0003
+(87dab5d03e91445af96ee30520cba54d0423880a). Queue the report immediately,
+including the final stop when no further input report is guaranteed.
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -659,4 +659,19 @@
+ static bool HIDAPI_DriverSwitch2_SendJoystickEffect(SDL_HIDAPI_Device *device, SDL_Joystick *joystick, const void *data, int size)
+ {
+-    return SDL_Unsupported();
++    SDL_DriverSwitch2_Context *ctx = (SDL_DriverSwitch2_Context *)device->context;
++    const Uint8 *report = (const Uint8 *)data;
++
++    if (device->product_id != USB_PRODUCT_NINTENDO_SWITCH2_PRO ||
++        !report || size != 64 || report[0] != 0x02) {
++        return SDL_Unsupported();
++    }
++    if (SDL_HIDAPI_SendRumble(device, report, size) != size) {
++        return false;
++    }
++    ctx->rumble_hi_amp = 0;
++    ctx->rumble_lo_amp = 0;
++    ctx->rumble_updated = false;
++    ctx->rumble_timestamp = 0;
++    ctx->rumble_seq = (report[1] + 1) & 0x0f;
++    return true;
+ }

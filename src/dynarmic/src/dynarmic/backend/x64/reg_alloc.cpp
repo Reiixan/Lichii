@@ -74,6 +74,9 @@ void HostLocInfo::ReleaseAll() noexcept {
     current_references = 0;
     is_set_last_use = false;
     if (total_uses == accumulated_uses) {
+        for (IR::Inst* const inst : values) {
+            inst->reg_alloc_loc = IR::Inst::NoHostLoc;
+        }
         values.clear();
         accumulated_uses = 0;
         total_uses = 0;
@@ -87,9 +90,13 @@ void HostLocInfo::ReleaseAll() noexcept {
 void HostLocInfo::AddValue(HostLoc loc, IR::Inst* inst) noexcept {
     if (is_set_last_use) {
         is_set_last_use = false;
+        for (IR::Inst* const old_inst : values) {
+            old_inst->reg_alloc_loc = IR::Inst::NoHostLoc;
+        }
         values.clear();
     }
     values.push_back(inst);
+    inst->reg_alloc_loc = static_cast<u8>(loc);
 
     ASSERT(size_t(total_uses) + inst->UseCount() < (std::numeric_limits<decltype(total_uses)>::max)());
     total_uses += inst->UseCount();
@@ -369,12 +376,12 @@ void RegAlloc::HostCall(
     constexpr std::array<HostLoc, args_count> args_hostloc = {ABI_PARAM1, ABI_PARAM2, ABI_PARAM3, ABI_PARAM4};
     const std::array<std::optional<Argument::copyable_reference>, args_count> args = {arg0, arg1, arg2, arg3};
 
-    static const std::bitset<32> other_caller_save = [args_hostloc]() noexcept {
+    static const u32 other_caller_save_mask = [args_hostloc]() noexcept {
         std::bitset<32> ret = ABI_ALL_CALLER_SAVE;
         ret.reset(size_t(ABI_RETURN));
         for (auto const hostloc : args_hostloc)
             ret.reset(size_t(hostloc));
-        return ret;
+        return static_cast<u32>(ret.to_ulong());
     }();
 
     ScratchGpr(code, ABI_RETURN);
@@ -388,13 +395,14 @@ void RegAlloc::HostCall(
             ScratchGpr(code, args_hostloc[i]); // TODO: Force spill
         }
     }
-    // Must match with with ScratchImpl
-    for (size_t i = 0; i < other_caller_save.size(); ++i) {
-        if (other_caller_save[i]) {
-            MoveOutOfTheWay(code, HostLoc(i));
-            LocInfo(HostLoc(i)).WriteLock();
-            MarkDirty(i);
-        }
+    // Must match with ScratchImpl
+    u32 mask = other_caller_save_mask;
+    while (mask) {
+        const size_t i = std::countr_zero(mask);
+        mask &= mask - 1;
+        MoveOutOfTheWay(code, HostLoc(i));
+        LocInfo(HostLoc(i)).WriteLock();
+        MarkDirty(i);
     }
     for (size_t i = 0; i < args.size(); i++) {
         if (args[i] && !args[i]->get().IsVoid()) {
@@ -445,36 +453,29 @@ HostLoc RegAlloc::SelectARegister(std::bitset<32> desired_locations) const noexc
     auto it_candidate = HostLoc::FirstSpill; //default fallback if everything fails
     auto it_rex_candidate = HostLoc::FirstSpill;
     auto it_empty_candidate = HostLoc::FirstSpill;
-    for (HostLoc i = HostLoc(0); i < HostLoc(desired_locations.size()); i = HostLoc(size_t(i) + 1)) {
-        if (desired_locations.test(size_t(i))) {
-            auto const& loc_info = LocInfo(i);
-            DEBUG_ASSERT(i != ABI_JIT_PTR);
-            // Abstain from using upper registers unless absolutely nescesary
-            if (loc_info.IsLocked()) {
-                // skip, not suitable for allocation
-            // While R13 and R14 are technically available, we avoid allocating for them
-            // at all costs, because theoretically skipping them is better than spilling
-            // all over the place - i also fixes bugs with high reg pressure
-            // %rbp must not be trashed, so skip it as well
-            } else if (i == HostLoc::RBP || (i >= HostLoc::R13 && i <= HostLoc::R15)) {
-                // skip, do not touch
-            // Intel recommends to reuse registers as soon as they're overwritable (DO NOT SPILL)
-            } else if (loc_info.IsEmpty()) {
-                it_empty_candidate = i;
-                break;
-            // No empty registers for some reason (very evil) - just do normal LRU
-            } else if (loc_info.lru_counter < min_lru_counter) {
-                // Otherwise a "quasi"-LRU
-                min_lru_counter = loc_info.lru_counter;
-                if (i >= HostLoc::R8 && i <= HostLoc::R15) {
-                    it_rex_candidate = i;
-                } else {
-                    it_candidate = i;
-                }
-                // There used to be a break here - DO NOT BREAK away you MUST
-                // evaluate ALL of the registers BEFORE making a decision on when to take
-                // otherwise reg pressure will get high and bugs will seep :)
-                // TODO(lizzie): Investigate these god awful annoying reg pressure issues
+    // Skip %rbp and R13..R15 (fixed/reserved registers).
+    constexpr u32 kForbiddenMask = (u32(1) << size_t(HostLoc::RBP)) |
+                                   (u32(1) << size_t(HostLoc::R13)) |
+                                   (u32(1) << size_t(HostLoc::R14)) |
+                                   (u32(1) << size_t(HostLoc::R15));
+    u32 mask = static_cast<u32>(desired_locations.to_ulong()) & ~kForbiddenMask;
+    while (mask) {
+        const size_t idx = std::countr_zero(mask);
+        mask &= mask - 1;
+        const HostLoc i = HostLoc(idx);
+        auto const& loc_info = LocInfo(i);
+        DEBUG_ASSERT(i != ABI_JIT_PTR);
+        if (loc_info.IsLocked()) {
+            // skip, not suitable for allocation
+        } else if (loc_info.IsEmpty()) {
+            it_empty_candidate = i;
+            break;
+        } else if (loc_info.lru_counter < min_lru_counter) {
+            min_lru_counter = loc_info.lru_counter;
+            if (i >= HostLoc::R8 && i <= HostLoc::R15) {
+                it_rex_candidate = i;
+            } else {
+                it_candidate = i;
             }
         }
     }
@@ -495,23 +496,12 @@ HostLoc RegAlloc::SelectARegister(std::bitset<32> desired_locations) const noexc
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const noexcept {
-    u64 lo = occupied_lo;
-    while (lo) {
-        const size_t i = std::countr_zero(lo);
-        lo &= lo - 1;
-        if (hostloc_info[i].ContainsValue(value)) {
-            return HostLoc(i);
-        }
+    const u8 loc = value->reg_alloc_loc;
+    if (loc == IR::Inst::NoHostLoc) {
+        return std::nullopt;
     }
-    u64 hi = occupied_hi;
-    while (hi) {
-        const size_t i = 64 + std::countr_zero(hi);
-        hi &= hi - 1;
-        if (hostloc_info[i].ContainsValue(value)) {
-            return HostLoc(i);
-        }
-    }
-    return std::nullopt;
+    DEBUG_ASSERT(hostloc_info[loc].ContainsValue(value));
+    return static_cast<HostLoc>(loc);
 }
 
 // The checks that scan every location for def_inst are debug-only: per IR instruction they cost as
@@ -544,6 +534,9 @@ void RegAlloc::Move(BlockOfCode& code, HostLoc to, HostLoc from) noexcept {
     ASSERT(!LocInfo(from).IsEmpty() && "Mov eliminated");
     EmitMove(code, bit_width, to, from);
     LocInfo(to) = std::exchange(LocInfo(from), {});
+    for (IR::Inst* const inst : LocInfo(to).values) {
+        inst->reg_alloc_loc = static_cast<u8>(to);
+    }
     MarkDirty(to);
     SetOccupied(to, !LocInfo(to).values.empty());
     SetOccupied(from, false);
@@ -568,6 +561,12 @@ void RegAlloc::Exchange(BlockOfCode& code, HostLoc a, HostLoc b) noexcept {
     } else {
         EmitExchange(code, a, b);
         std::swap(LocInfo(a), LocInfo(b));
+        for (IR::Inst* const inst : LocInfo(a).values) {
+            inst->reg_alloc_loc = static_cast<u8>(a);
+        }
+        for (IR::Inst* const inst : LocInfo(b).values) {
+            inst->reg_alloc_loc = static_cast<u8>(b);
+        }
         MarkDirty(a);
         MarkDirty(b);
         SetOccupied(a, !LocInfo(a).values.empty());
@@ -592,15 +591,25 @@ void RegAlloc::SpillRegister(BlockOfCode& code, HostLoc loc) noexcept {
     ASSERT(!LocInfo(loc).IsLocked() && "Registers that have been allocated must not be spilt");
     if (spill_to_gpr && HostLocIsGPR(loc)) {
         // Park the value in a free callee-saved GPR (survives host calls) instead of the stack.
-        for (size_t i = 0; i < 16; ++i) {
+        static const u32 kCalleeSaveGprs = []() noexcept {
+            u32 m = static_cast<u32>(ABI_ALL_CALLEE_SAVE.to_ulong()) & 0xFFFFu;
+            m &= ~((u32(1) << size_t(HostLoc::RSP)) |
+                   (u32(1) << size_t(HostLoc::RBP)) |
+                   (u32(1) << size_t(HostLoc::R13)) |
+                   (u32(1) << size_t(HostLoc::R14)) |
+                   (u32(1) << size_t(HostLoc::R15)));
+            return m;
+        }();
+        u32 mask = kCalleeSaveGprs & static_cast<u32>(gpr_order.to_ulong()) &
+                   ~static_cast<u32>(occupied_lo) & ~(u32(1) << size_t(loc));
+        while (mask) {
+            const size_t i = std::countr_zero(mask);
+            mask &= mask - 1;
             const auto candidate = HostLoc(i);
-            if (candidate == loc || candidate == HostLoc::RSP || candidate == HostLoc::RBP ||
-                (candidate >= HostLoc::R13 && candidate <= HostLoc::R15) || !gpr_order.test(i) ||
-                !ABI_ALL_CALLEE_SAVE.test(i) || !LocInfo(candidate).IsEmpty()) {
-                continue;
+            if (!LocInfo(candidate).IsLocked()) {
+                Move(code, candidate, loc);
+                return;
             }
-            Move(code, candidate, loc);
-            return;
         }
     }
     auto const new_loc = FindFreeSpill(HostLocIsXMM(loc));

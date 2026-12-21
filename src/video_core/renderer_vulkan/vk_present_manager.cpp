@@ -456,6 +456,9 @@ void PresentManager::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
+    if (Settings::values.pin_gpu_threads.GetValue()) {
+        Common::PinCurrentThread(Common::PinnedRole::GuestCore);
+    }
     while (!token.stop_requested()) {
         std::unique_lock lock{queue_mutex};
         // Wait for presentation frames
@@ -478,7 +481,20 @@ void PresentManager::PresentThread(std::stop_token token) {
             // speed (#1772).
             const auto start = (std::max)(next_present, ready);
             SleepUntil(start);
-            CopyToSwapchain(frame);
+            try {
+                CopyToSwapchain(frame);
+            } catch (const vk::Exception& exception) {
+                LOG_ERROR(Render_Vulkan, "Present failed with {}, discarding frame",
+                          exception.what());
+                if (RecoverableAtPresent(exception.GetResult())) {
+                    swapchain.MarkSurfaceLost();
+                } else {
+                    swapchain.MarkOutdated();
+                }
+                // Only recycle the frame if discarding succeeds (signalling present_done);
+                // otherwise propagate so GetRenderFrame never deadlocks on an unsignalled fence.
+                DiscardFrame(frame);
+            }
             next_present = start + frame->present_spacing;
             if (Common::DkbFrameTrace::Enabled()) {
                 const auto presented = std::chrono::steady_clock::now();

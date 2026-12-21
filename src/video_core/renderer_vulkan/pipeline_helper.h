@@ -587,25 +587,28 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
     const u32 num_image_buffers = Shader::NumDescriptors(info.image_buffer_descriptors);
     views += num_texture_buffers;
     views += num_image_buffers;
+    const bool rescaling_active = texture_cache.IsRescaling();
     using SampledEntry = SampledDescriptorMemo::Entry;
     for (const auto& desc : info.texture_descriptors) {
         bool is_rescaled{};
         const auto resolve = [&](VideoCommon::ImageViewId image_view_id,
                                  VideoCommon::SamplerId sampler_id) -> SampledEntry {
+            ImageView* image_view{&texture_cache.GetImageView(image_view_id)};
             if (desc.is_depth && image_view_id != VideoCommon::NULL_IMAGE_VIEW_ID &&
-                IsUncomparable(texture_cache.GetImageView(image_view_id),
-                               desc.handle_program != ~0U)) {
-                image_view_id = VideoCommon::NULL_IMAGE_VIEW_ID;
+                IsUncomparable(*image_view, desc.handle_program != ~0U)) {
+                image_view = &texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID);
             }
-            ImageView& image_view{texture_cache.GetImageView(image_view_id)};
-            VkImageView vk_image_view{image_view.Handle(desc.type)};
+            VkImageView vk_image_view{image_view->Handle(desc.type)};
             if (vk_image_view == VK_NULL_HANDLE) {
-                const VkImageView null_image_view{texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID).Handle(desc.type)};
-                if (null_image_view != VK_NULL_HANDLE) vk_image_view = null_image_view;
+                const VkImageView null_image_view{
+                    texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID).Handle(desc.type)};
+                if (null_image_view != VK_NULL_HANDLE) {
+                    vk_image_view = null_image_view;
+                }
             }
             Sampler& sampler{texture_cache.GetSampler(sampler_id)};
-            return {vk_image_view, sampler.HandleFor(image_view, desc.is_depth),
-                    texture_cache.IsRescaling(image_view)};
+            return {vk_image_view, sampler.HandleFor(*image_view, desc.is_depth),
+                    rescaling_active && texture_cache.IsRescaling(*image_view)};
         };
         if (Shader::IsSeparateTextureArray(desc)) {
             const bool stable_samplers = texture_cache.GetRuntime().OcarinaFsrLodBias() == 0.0f;
@@ -750,8 +753,9 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 texture_cache.MarkStorageWrite(image_view_id);
             }
             guest_descriptor_queue.AddImage(vk_image_view);
-            const bool element_rescaled{texture_cache.IsRescaling(image_view)};
-            is_rescaled |= element_rescaled;
+            if (rescaling_active) {
+                is_rescaled |= texture_cache.IsRescaling(image_view);
+            }
         }
         rescaling.PushImage(is_rescaled);
     }

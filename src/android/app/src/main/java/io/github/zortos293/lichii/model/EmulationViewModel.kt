@@ -2,12 +2,31 @@
 
 package io.github.zortos293.lichii.model
 
+import android.content.Intent
 import androidx.lifecycle.ViewModel
+import io.github.zortos293.lichii.features.input.GameplayInput
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class EmulationViewModel : ViewModel() {
+internal class PendingRomSwap<T : Any>(var target: T?, session: EmulationSession? = null) {
+    var nativeStopped = session?.hasPendingProgram == true
+    var workerStopped = false
+
+    fun takeReady(): T? {
+        if (!nativeStopped || !workerStopped) return null
+        return target.also { target = null }
+    }
+}
+
+class EmulationViewModel internal constructor(
+    internal val gameplayInput: GameplayInput
+) : ViewModel() {
+    constructor() : this(GameplayInput())
+
+    internal var session: EmulationSession? = null
+    internal var pendingSwap: PendingRomSwap<Intent>? = null
+
     val emulationStarted: StateFlow<Boolean> get() = _emulationStarted
     private val _emulationStarted = MutableStateFlow(false)
 
@@ -33,11 +52,12 @@ class EmulationViewModel : ViewModel() {
     val drawerOpen = _drawerOpen.asStateFlow()
 
     fun setEmulationStarted(started: Boolean) {
-        _emulationStarted.value = started
+        _emulationStarted.value = started && !_isEmulationStopping.value
     }
 
     fun setIsEmulationStopping(value: Boolean) {
         _isEmulationStopping.value = value
+        if (value) _emulationStarted.value = false
     }
 
     fun setEmulationStopped(value: Boolean) {
@@ -70,6 +90,7 @@ class EmulationViewModel : ViewModel() {
     }
 
     fun setDrawerOpen(value: Boolean) {
+        if (value && !_drawerOpen.value) gameplayInput.release()
         _drawerOpen.value = value
     }
 }

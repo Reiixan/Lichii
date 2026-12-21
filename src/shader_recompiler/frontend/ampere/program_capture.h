@@ -13,6 +13,8 @@ public:
     Result Observe(const Instruction& instruction, u32 index) {
         const u32 opcode = instruction.Bits(0, 12);
         const bool unconditional = instruction.Bits(12, 4) == 7;
+        const bool after_unconditional_backward_branch = previous_unconditional_backward_branch;
+        previous_unconditional_backward_branch = false;
         if (index < exit_setup.size()) {
             exit_setup[index] = instruction;
             if (index + 1 == exit_setup.size() &&
@@ -55,20 +57,30 @@ public:
             // shader.
             const bool noinc_jump = opcode == 0x944 && (instruction.words[2] & 0x400000) != 0 &&
                                     instruction.Bits(12, 4) != 7;
+            const u32 prior_forward_target = last_forward_target;
             if (opcode == 0x944 && !noinc_jump) {
                 last_call_target = std::max(last_call_target, static_cast<u32>(target / 16));
             } else if (!diverged_only) {
                 last_forward_target = std::max(last_forward_target, static_cast<u32>(target / 16));
             }
+            const bool unreachable_after_predicated_exit =
+                predicated_exit_seen && after_unconditional_backward_branch &&
+                prior_forward_target < index;
             if (opcode == 0x947 && unconditional && !diverged_only &&
                 instruction.Bits(87, 4) == 7 && target == s64{index} * 16 &&
                 (computed_branch ||
-                 (exit_seen && index >= last_forward_target && index >= last_call_target)))
+                 ((exit_seen || unreachable_after_predicated_exit) &&
+                  index >= last_forward_target && index >= last_call_target)))
                 return Result::Complete;
+            if (opcode == 0x947 && unconditional && !diverged_only &&
+                instruction.Bits(87, 4) == 7 && target < s64{index} * 16)
+                previous_unconditional_backward_branch = true;
         }
-        const bool unconditional_exit = opcode == 0x94d && unconditional &&
-                                        instruction.Bits(87, 4) == 7 && !instruction.Bits(84, 2);
+        const bool any_exit = opcode == 0x94d && !instruction.Bits(84, 2);
+        const bool unconditional_exit =
+            any_exit && unconditional && instruction.Bits(87, 4) == 7;
         exit_seen |= unconditional_exit;
+        predicated_exit_seen |= any_exit && !unconditional_exit;
         if (opcode == 0x949 || opcode == 0x958) computed_branch = true;
         if (computed_branch) return Result::Continue;
         if (unconditional_exit && index >= last_forward_target) {
@@ -92,5 +104,7 @@ private:
     bool main_exited{};
     bool computed_branch{};
     bool exit_seen{};
+    bool predicated_exit_seen{};
+    bool previous_unconditional_backward_branch{};
 };
 } // namespace Shader::Ampere

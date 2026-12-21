@@ -29,10 +29,13 @@
 #include "video_core/command_fetch_order.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/engine_upload.h"
+#include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/kepler_memory.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
+#include "video_core/surface.h"
+#include "video_core/textures/decoders.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_mme_capture.h"
@@ -212,6 +215,7 @@ private:
 
     void Loop(std::stop_token token) {
         Common::SetCurrentThreadName("GPUSnapshot");
+        Common::PinCurrentThread(Common::PinnedRole::GuestCore);
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         u64 done = 0;
         while (!token.stop_requested()) {
@@ -309,11 +313,12 @@ VideoCommon::GpuSplit::Writes EngineWrites(const Engines::EngineInterface& engin
     }
     switch (type) {
     case Engines::EngineTypes::MaxwellDMA:
+    case Engines::EngineTypes::Fermi2D:
         return Writes::Caches;
     case Engines::EngineTypes::KeplerMemory:
         return Writes::Noted;
     default:
-        // Blits and the engines without a front: where they write, the front does not know.
+        // Engines without a front: where they write, the front does not know.
         return Writes::Unplaced;
     }
 }
@@ -525,8 +530,6 @@ bool DmaPusher::Step() {
         if (fetch_drain && g_nx2_ampere.load(std::memory_order_relaxed)) {
             VideoCommon::GpuSplit::Get().Drain(VideoCommon::DrainSite::FetchDrain);
         }
-        bool gpu_written = IsGpuWrittenCommands(dma_state.dma_get,
-                                                 size_t{header.size} * sizeof(u32));
         if (subchannels[dma_state.subchannel] && dma_state.method_count) {
             const auto engine = subchannel_type[dma_state.subchannel];
             const bool kepler_payload = engine == Engines::EngineTypes::KeplerCompute && dma_state.method == ComputeInline && dma_state.non_incrementing;
@@ -601,15 +604,27 @@ bool DmaPusher::Step() {
         // it (nor for draws, which write memory too; draw-written lists wait for the last sync).
         // Safe reads wait for all of the work before that wait, draws included: a queued draw may
         // write the list's page for the first time.
-        if (auto& split = VideoCommon::GpuSplit::Get();
-            split.Active() && (safe_reads || !gpu_written)) {
+        bool gpu_written = false;
+        if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
             if (safe_reads) {
                 split.WaitForSync();
+                gpu_written =
+                    IsGpuWrittenCommands(dma_state.dma_get, size_t{header.size} * sizeof(u32));
+            } else if (!split.SyncedWritersPending()) {
+                gpu_written =
+                    IsGpuWrittenCommands(dma_state.dma_get, size_t{header.size} * sizeof(u32));
             } else {
-                split.WaitForSyncedWriters();
+                gpu_written =
+                    IsGpuWrittenCommands(dma_state.dma_get, size_t{header.size} * sizeof(u32));
+                if (!gpu_written) {
+                    split.WaitForSyncedListWrites(memory_manager, dma_state.dma_get,
+                                                  size_t{header.size} * sizeof(u32));
+                    gpu_written = IsGpuWrittenCommands(dma_state.dma_get,
+                                                       size_t{header.size} * sizeof(u32));
+                }
             }
-            gpu_written =
-                IsGpuWrittenCommands(dma_state.dma_get, size_t{header.size} * sizeof(u32));
+        } else {
+            gpu_written = IsGpuWrittenCommands(dma_state.dma_get, size_t{header.size} * sizeof(u32));
         }
         // Resume and GPU-written entries need live words, even after a flush cleared dirty state.
         bool submitted = (command_list.snapshot_suspensions & 1) == 0 &&
@@ -819,9 +834,8 @@ LICHII_NO_INLINE bool DmaPusher::RunIncreasing3D(std::span<const CommandHeader> 
         return false;
     }
     auto& split = VideoCommon::GpuSplit::Get();
-    for (u32 i = 0; i < count; ++i) {
-        maxwell3d->FrontCallMethod(system, split, method + i, words[i].argument, i + 1 == count);
-    }
+    maxwell3d->FrontCallIncreasing(system, split, method,
+                                   reinterpret_cast<const u32*>(words.data()), count, count);
     dma_state.dma_word_offset = u64((word_offset + count - 1) * sizeof(u32));
     dma_state.is_last_call = true;
     dma_state.method = method + count;
@@ -846,6 +860,9 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                         dma_state.subchannel, dma_state.non_incrementing, dma_increment_once,
                         fmt::join(shown, " ")));
     }
+    auto& split = VideoCommon::GpuSplit::Get();
+    const bool split_active = split.Active();
+    const bool split_front_macros = split_active && split.FrontMacros();
     for (size_t index = 0; index < commands.size();) {
         // Data word of methods command
         if (dma_state.method_count && dma_state.non_incrementing) {
@@ -864,32 +881,55 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
             dma_state.is_last_call = true;
             index += max_write;
         } else if (dma_state.method_count) {
-            // Fast-path batching for consecutive non-execution methods in increasing mode
             if (!dma_state.non_incrementing && !dma_increment_once &&
-                dma_state.method >= non_puller_methods &&
-                !VideoCommon::GpuSplit::Get().Active() &&
-                semaphore_watch == 0) {
-                auto subchannel = subchannels[dma_state.subchannel];
-                if (subchannel != nullptr) {
-                    const size_t available = std::min<size_t>(dma_state.method_count, commands.size() - index);
-                    u32 batch_count = 0;
-                    while (batch_count < available &&
-                           (dma_state.method + batch_count) < subchannel->execution_mask.size() &&
-                           !subchannel->execution_mask[dma_state.method + batch_count]) {
-                        ++batch_count;
+                dma_state.method >= non_puller_methods && semaphore_watch == 0) {
+                if (split_front_macros && !VideoCommon::MmeCapture::active &&
+                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
+                    if (auto* const subchannel = subchannels[dma_state.subchannel]) {
+                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
+                        const u32 batch = static_cast<u32>(
+                            std::min<std::size_t>(dma_state.method_count, commands.size() - index));
+                        if (maxwell3d->GetNativeMacroEngine().native_turing &&
+                            dma_state.method + batch <= MacroRegistersStart) {
+                            maxwell3d->FrontCallIncreasing(
+                                system, split, dma_state.method,
+                                reinterpret_cast<const u32*>(&commands[index]), batch,
+                                dma_state.method_count);
+                            dma_state.dma_word_offset =
+                                u64((word_offset + index + batch - 1) * sizeof(u32));
+                            dma_state.method += batch;
+                            dma_state.method_count -= batch;
+                            dma_state.is_last_call = dma_state.method_count == 0;
+                            index += batch;
+                            continue;
+                        }
                     }
-                    if (batch_count > 1) {
-                        if (!subchannel->reports_fast_draw_breaks) {
-                            VideoCommon::Nx2FastDraw::BreakUnsplit(
-                                VideoCommon::Nx2FastDraw::Reason::OtherEngine);
+                } else if (!split_active) {
+                    auto subchannel = subchannels[dma_state.subchannel];
+                    if (subchannel != nullptr) {
+                        const size_t available =
+                            std::min<size_t>(dma_state.method_count, commands.size() - index);
+                        u32 batch_count = 0;
+                        while (batch_count < available &&
+                               (dma_state.method + batch_count) <
+                                   subchannel->execution_mask.size() &&
+                               !subchannel->execution_mask[dma_state.method + batch_count]) {
+                            ++batch_count;
                         }
-                        for (u32 i = 0; i < batch_count; ++i) {
-                            subchannel->method_sink.emplace_back(dma_state.method + i, commands[index + i].argument);
+                        if (batch_count > 1) {
+                            if (!subchannel->reports_fast_draw_breaks) {
+                                VideoCommon::Nx2FastDraw::BreakUnsplit(
+                                    VideoCommon::Nx2FastDraw::Reason::OtherEngine);
+                            }
+                            for (u32 i = 0; i < batch_count; ++i) {
+                                subchannel->method_sink.emplace_back(dma_state.method + i,
+                                                                     commands[index + i].argument);
+                            }
+                            dma_state.method += batch_count;
+                            dma_state.method_count -= batch_count;
+                            index += batch_count;
+                            continue;
                         }
-                        dma_state.method += batch_count;
-                        dma_state.method_count -= batch_count;
-                        index += batch_count;
-                        continue;
                     }
                 }
             }
@@ -914,23 +954,78 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 SetState(command_header);
                 dma_state.non_incrementing = false;
                 dma_increment_once = false;
-                auto& split = VideoCommon::GpuSplit::Get();
                 const u32 count = dma_state.method_count;
-                if (split.Active() && split.FrontMacros() && count > 1 &&
-                    RunIncreasing3D(commands.subspan(index + 1), word_offset + index + 1)) {
-                    index += count;
+                if (split_front_macros && count != 0 &&
+                    index + 1 + count <= commands.size() &&
+                    dma_state.method >= non_puller_methods &&
+                    dma_state.method + count <= MacroRegistersStart && semaphore_watch == 0 &&
+                    !VideoCommon::MmeCapture::active &&
+                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
+                    if (auto* const engine = subchannels[dma_state.subchannel]) {
+                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
+                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
+                            maxwell3d->FrontCallIncreasing(
+                                system, split, dma_state.method,
+                                reinterpret_cast<const u32*>(&commands[index + 1]), count, count);
+                            dma_state.dma_word_offset =
+                                u64((word_offset + index + count) * sizeof(u32));
+                            dma_state.is_last_call = true;
+                            dma_state.method += count;
+                            dma_state.method_count = 0;
+                            index += count + 1;
+                            continue;
+                        }
+                    }
                 }
                 break;
             }
-            case SubmissionMode::NonIncreasing:
+            case SubmissionMode::NonIncreasing: {
                 SetState(command_header);
                 dma_state.non_incrementing = true;
                 dma_increment_once = false;
+                const u32 count = dma_state.method_count;
+                if (split_front_macros && count != 0 &&
+                    index + 1 + count <= commands.size() &&
+                    dma_state.method >= non_puller_methods && semaphore_watch == 0 &&
+                    !VideoCommon::MmeCapture::active &&
+                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
+                    if (auto* const engine = subchannels[dma_state.subchannel]) {
+                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
+                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
+                            dma_state.dma_word_offset =
+                                u64((word_offset + index + 1) * sizeof(u32));
+                            maxwell3d->FrontCallMultiMethod(
+                                system, split, dma_state.method,
+                                reinterpret_cast<const u32*>(&commands[index + 1]), count, count);
+                            dma_state.method_count = 0;
+                            dma_state.is_last_call = true;
+                            index += count + 1;
+                            continue;
+                        }
+                    }
+                }
                 break;
+            }
             case SubmissionMode::Inline:
                 dma_state.method = command_header.method;
                 dma_state.subchannel = command_header.subchannel;
                 dma_state.dma_word_offset = u64(-s64(dma_state.dma_get)); // negate to set address as 0
+                if (split_front_macros && semaphore_watch == 0 && !VideoCommon::MmeCapture::active &&
+                    dma_state.method >= non_puller_methods &&
+                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
+                    if (auto* const engine = subchannels[dma_state.subchannel]) {
+                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
+                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
+                            maxwell3d->FrontCallMethod(system, split, dma_state.method,
+                                                       command_header.arg_count,
+                                                       dma_state.is_last_call);
+                            dma_state.non_incrementing = true;
+                            dma_increment_once = false;
+                            index++;
+                            continue;
+                        }
+                    }
+                }
                 if (VideoCommon::MmeCapture::active) {
                     const u32 argument = command_header.arg_count;
                     CaptureMmeWords({&argument, 1}, word_offset + index, source, snapshot,
@@ -940,11 +1035,35 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 dma_state.non_incrementing = true;
                 dma_increment_once = false;
                 break;
-            case SubmissionMode::IncreaseOnce:
+            case SubmissionMode::IncreaseOnce: {
                 SetState(command_header);
                 dma_state.non_incrementing = false;
                 dma_increment_once = true;
+                const u32 count = dma_state.method_count;
+                if (split_front_macros && count != 0 &&
+                    index + 1 + count <= commands.size() &&
+                    dma_state.method >= MacroRegistersStart && semaphore_watch == 0 &&
+                    !VideoCommon::MmeCapture::active &&
+                    subchannel_type[dma_state.subchannel] == Engines::EngineTypes::Maxwell3D) {
+                    if (auto* const engine = subchannels[dma_state.subchannel]) {
+                        auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(engine);
+                        if (maxwell3d->GetNativeMacroEngine().native_turing) [[likely]] {
+                            maxwell3d->FrontCallMacroDirect(
+                                system, split, dma_state.method,
+                                reinterpret_cast<const u32*>(&commands[index + 1]), count);
+                            dma_state.dma_word_offset =
+                                u64((word_offset + index + count) * sizeof(u32));
+                            dma_state.method += 1;
+                            dma_state.non_incrementing = true;
+                            dma_state.method_count = 0;
+                            dma_state.is_last_call = true;
+                            index += count + 1;
+                            continue;
+                        }
+                    }
+                }
                 break;
+            }
             default:
                 break;
             }
@@ -1083,8 +1202,22 @@ void DmaPusher::CallMethod(u32 argument) {
             return;
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
+        if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
+            split.FrontMacros()) {
+            auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
+            if (maxwell3d->GetNativeMacroEngine().native_turing) {
+                maxwell3d->FrontCallMethod(system, split, dma_state.method, argument,
+                                           dma_state.is_last_call);
+                return;
+            }
+        }
         ShadowEngineMethod(engine_type, dma_state.method, argument);
-        const bool writer = split.Active() &&
+        const bool placed_on_front =
+            (engine_type == Engines::EngineTypes::MaxwellDMA &&
+             dma_state.method == Engines::MaxwellDMA::LaunchDmaMethod) ||
+            (engine_type == Engines::EngineTypes::KeplerCompute && split.FrontMacros() &&
+             static_cast<const Engines::KeplerCompute*>(subchannel)->FrontRunsMacros());
+        const bool writer = split.Active() && !placed_on_front &&
                             IsMemoryWriter(*subchannel, engine_type, dma_state.method);
         SCOPE_EXIT {
             if (writer) {
@@ -1093,22 +1226,12 @@ void DmaPusher::CallMethod(u32 argument) {
         };
         if (split.Active()) {
             const GPUVAddr segment = dma_state.dma_get + dma_state.dma_word_offset;
-            if (split.FrontMacros()) {
-                const auto type = subchannel_type[dma_state.subchannel];
-                if (type == Engines::EngineTypes::Maxwell3D) {
-                    auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
-                    if (maxwell3d->GetNativeMacroEngine().native_turing) {
-                        maxwell3d->FrontCallMethod(system, split, dma_state.method, argument,
-                                                   dma_state.is_last_call);
-                        return;
-                    }
-                } else if (type == Engines::EngineTypes::KeplerCompute) {
-                    auto* const compute = static_cast<Engines::KeplerCompute*>(subchannel);
-                    if (compute->FrontRunsMacros()) {
-                        compute->FrontCallMethod(system, split, dma_state.method, argument,
-                                                 dma_state.is_last_call, &segment);
-                        return;
-                    }
+            if (split.FrontMacros() && engine_type == Engines::EngineTypes::KeplerCompute) {
+                auto* const compute = static_cast<Engines::KeplerCompute*>(subchannel);
+                if (compute->FrontRunsMacros()) {
+                    compute->FrontCallMethod(system, split, dma_state.method, argument,
+                                             dma_state.is_last_call, &segment);
+                    return;
                 }
             }
             split.Method(subchannel, dma_state.method, argument, dma_state.is_last_call,
@@ -1147,7 +1270,21 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
             return;
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
-        const bool writer = split.Active() &&
+        if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
+            split.FrontMacros()) {
+            auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
+            if (maxwell3d->GetNativeMacroEngine().native_turing) {
+                maxwell3d->FrontCallMultiMethod(system, split, dma_state.method, base_start,
+                                                num_methods, dma_state.method_count);
+                return;
+            }
+        }
+        const bool placed_on_front =
+            (engine_type == Engines::EngineTypes::MaxwellDMA &&
+             dma_state.method == Engines::MaxwellDMA::LaunchDmaMethod) ||
+            (engine_type == Engines::EngineTypes::KeplerCompute && split.FrontMacros() &&
+             static_cast<const Engines::KeplerCompute*>(subchannel)->FrontRunsMacros());
+        const bool writer = split.Active() && !placed_on_front &&
                             IsMemoryWriter(*subchannel, engine_type, dma_state.method);
         SCOPE_EXIT {
             if (writer) {
@@ -1156,22 +1293,12 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
         };
         if (split.Active()) {
             const GPUVAddr segment = dma_state.dma_get + dma_state.dma_word_offset;
-            if (split.FrontMacros()) {
-                const auto type = subchannel_type[dma_state.subchannel];
-                if (type == Engines::EngineTypes::Maxwell3D) {
-                    auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
-                    if (maxwell3d->GetNativeMacroEngine().native_turing) {
-                        maxwell3d->FrontCallMultiMethod(system, split, dma_state.method, base_start,
-                                                        num_methods, dma_state.method_count);
-                        return;
-                    }
-                } else if (type == Engines::EngineTypes::KeplerCompute) {
-                    auto* const compute = static_cast<Engines::KeplerCompute*>(subchannel);
-                    if (compute->FrontRunsMacros()) {
-                        compute->FrontCallMultiMethod(system, split, dma_state.method, base_start,
-                                                      num_methods, dma_state.method_count, &segment);
-                        return;
-                    }
+            if (split.FrontMacros() && engine_type == Engines::EngineTypes::KeplerCompute) {
+                auto* const compute = static_cast<Engines::KeplerCompute*>(subchannel);
+                if (compute->FrontRunsMacros()) {
+                    compute->FrontCallMultiMethod(system, split, dma_state.method, base_start,
+                                                  num_methods, dma_state.method_count, &segment);
+                    return;
                 }
             }
             split.MultiMethod(subchannel, dma_state.method, base_start, num_methods,
@@ -1213,11 +1340,43 @@ void DmaPusher::ShadowEngineMethod(Engines::EngineTypes type, u32 method, u32 ar
         if (method < inline_to_memory_registers.size()) {
             inline_to_memory_registers[method] = argument;
         }
+    } else if (type == Engines::EngineTypes::Fermi2D) {
+        constexpr u32 dst_first = FERMI2D_REG_INDEX(dst);
+        if (method >= dst_first && method < dst_first + fermi2d_dst_registers.size()) {
+            fermi2d_dst_registers[method - dst_first] = argument;
+        }
     }
 }
 
 void DmaPusher::NoteEngineWrites(Engines::EngineTypes type, u32 method) {
     auto& split = VideoCommon::GpuSplit::Get();
+    if (type == Engines::EngineTypes::Fermi2D) {
+        constexpr u32 blit_trigger = FERMI2D_REG_INDEX(pixels_from_memory.src_y0) + 1;
+        if (method != blit_trigger) {
+            return;
+        }
+        Engines::Fermi2D::Surface dst;
+        static_assert(sizeof(dst) == sizeof(fermi2d_dst_registers));
+        std::memcpy(&dst, fermi2d_dst_registers.data(), sizeof(dst));
+        const auto fmt = VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(dst.format);
+        if (!fmt) {
+            if (dst.Address() != 0) {
+                split.NoteUnplacedWrite();
+            }
+            return;
+        }
+        const u32 bpp = VideoCore::Surface::BytesPerBlock(*fmt);
+        const u64 dst_size =
+            dst.linear == Engines::Fermi2D::MemoryLayout::Pitch
+                ? u64{dst.pitch} * dst.height
+                : Tegra::Texture::CalculateSize(true, bpp, dst.width, dst.height,
+                                                (std::max<u32>)(dst.depth, 1), dst.block_height,
+                                                dst.block_depth);
+        if (dst_size != 0 && dst.Address() != 0) {
+            split.NoteWrite(memory_manager, dst.Address(), dst_size);
+        }
+        return;
+    }
     if (type == Engines::EngineTypes::KeplerMemory) {
         if (method != KEPLERMEMORY_REG_INDEX(data)) {
             return;
@@ -1237,12 +1396,14 @@ void DmaPusher::NoteEngineWrites(Engines::EngineTypes type, u32 method) {
     }
     const auto writes = MaxwellDMA::WritesOfLaunch(dma_registers);
     split.NoteWrite(memory_manager, writes.destination.address, writes.destination.size);
+    split.NotePlacedWriter(memory_manager, writes.destination.address, writes.destination.size);
     if (writes.semaphore.size == 0) {
         return;
     }
     // As MaxwellDMA::ReleaseSemaphore writes it: fence-flagged reports, which land once their
     // fence ran.
-    split.NoteWrite(memory_manager, writes.semaphore.address, writes.semaphore.size);
+    split.NoteSemaphoreRelease(memory_manager, writes.semaphore.address, writes.semaphore.size);
+    split.NotePlacedWriter(memory_manager, writes.semaphore.address, writes.semaphore.size);
     const auto device = memory_manager.GpuToCpuAddress(writes.semaphore.address);
     if (!device) {
         return;
@@ -1294,11 +1455,13 @@ bool DmaPusher::IsGpuWrittenCommands(GPUVAddr address, size_t size) {
     if (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) || size == 0) {
         return false;
     }
-    for (GPUVAddr page = address & ~GPUVAddr{0xfff}; page < address + size; page += 0x1000) {
-        if (const auto device = memory_manager.GpuToCpuAddress(page);
-            device && Tegra::Nx2IsGpuWritten(*device)) {
+    const GPUVAddr end = address + size;
+    for (GPUVAddr begin = address; begin < end;) {
+        const auto [device, step] = memory_manager.GpuToCpuSpan(begin, end - begin);
+        if (device && Tegra::Nx2MayBeGpuWritten(*device, step)) {
             return true;
         }
+        begin += step;
     }
     return false;
 }
@@ -1333,7 +1496,7 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
     // meanwhile too.
     const bool resumed = std::exchange(resumed_list_read, false);
     if (split.Active() && !resumed) {
-        split.WaitForWriters();
+        split.WaitForListCopyWriters(memory_manager, address, u64{count} * sizeof(u32));
     }
     bool past_sync = !split.Active();
     using GpuWrittenList = VideoCore::RasterizerInterface::GpuWrittenList;

@@ -125,4 +125,23 @@ void EmitIR<IR::Opcode::A64ExclusiveWriteMemory128>(oaknut::CodeGenerator& code,
     EmitExclusiveWriteMemory<128>(code, ctx, inst);
 }
 
+#define UNIMPLEMENTED_ATOMIC(op)                                                      \
+    template<>                                                                        \
+    void EmitIR<IR::Opcode::op>(oaknut::CodeGenerator&, EmitContext&, IR::Inst*) {    \
+        ASSERT(false && "Unimplemented instruction");                                 \
+    }
+UNIMPLEMENTED_ATOMIC(A64AtomicAdd8)
+UNIMPLEMENTED_ATOMIC(A64AtomicAdd16)
+UNIMPLEMENTED_ATOMIC(A64AtomicAdd32)
+UNIMPLEMENTED_ATOMIC(A64AtomicAdd64)
+UNIMPLEMENTED_ATOMIC(A64AtomicSwap8)
+UNIMPLEMENTED_ATOMIC(A64AtomicSwap16)
+UNIMPLEMENTED_ATOMIC(A64AtomicSwap32)
+UNIMPLEMENTED_ATOMIC(A64AtomicSwap64)
+UNIMPLEMENTED_ATOMIC(A64AtomicCas8)
+UNIMPLEMENTED_ATOMIC(A64AtomicCas16)
+UNIMPLEMENTED_ATOMIC(A64AtomicCas32)
+UNIMPLEMENTED_ATOMIC(A64AtomicCas64)
+#undef UNIMPLEMENTED_ATOMIC
+
 }  // namespace Dynarmic::Backend::Arm64

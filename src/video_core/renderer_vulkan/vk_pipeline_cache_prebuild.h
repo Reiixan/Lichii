@@ -190,6 +190,37 @@ public:
         return pipeline;
     }
 
+    /// Nonblocking lookup used when the caller will build `key` live if not ready: returns the
+    /// built pipeline when ready, otherwise cancels any pending job and drops the entry without
+    /// waiting so a duplicate build is not retained unclaimed.
+    [[nodiscard]] std::unique_ptr<Pipeline> TakeIfReadyOrCancel(const Key& key) {
+        std::shared_ptr<Entry> entry;
+        {
+            std::scoped_lock lock{mutex};
+            const auto it = entries.find(key);
+            if (it == entries.end()) {
+                return nullptr;
+            }
+            if (it->second->job.Ready()) {
+                auto pipeline = std::move(it->second->pipeline);
+                entries.erase(it);
+                return pipeline;
+            }
+            entry = std::move(it->second);
+            entries.erase(it);
+        }
+        if (const auto cancelled = jobs.CancelQueued(entry->job)) {
+            if (*cancelled == VideoCommon::ShaderJobStatus::Queued) {
+                Translated();
+            }
+        } else {
+            jobs.Cancel(entry->job);
+        }
+        std::scoped_lock lock{mutex};
+        ++taken_unfinished;
+        return nullptr;
+    }
+
     /// Calls `done` once every build added so far was translated, on the thread that translated
     /// the last one, or now when none is left. Never once Stop() returned.
     void AfterTranslations(Common::UniqueFunction<void> done) {

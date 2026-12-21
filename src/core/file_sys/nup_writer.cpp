@@ -33,8 +33,10 @@
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/scope_exit.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/nup_container.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/loader/deconstructed_rom_directory.h"
 
@@ -72,6 +74,17 @@ constexpr u16 TlvPublisher = 0x0006;
 constexpr u16 TlvBuildId = 0x0007;
 constexpr u16 TlvSourceDump = 0x0008;
 constexpr u16 TlvLocalizedTitles = 0x0009;
+
+using MetadataLayout = NupContainer::MetadataLayout;
+
+u16 StoredTag(u16 tag, MetadataLayout layout) {
+    return layout == MetadataLayout::Standard ? tag : static_cast<u16>(tag - 1);
+}
+
+bool IconWouldReplaceControl(std::span<const u8> icon, MetadataLayout layout) {
+    return !icon.empty() &&
+           NupContainer::MetadataTag(StoredTag(TlvIcon, layout), icon, layout) == TlvNacp;
+}
 
 constexpr int JournalVersion = 1;
 constexpr u64 ProgressStep = 64ULL * 1024 * 1024;
@@ -120,9 +133,61 @@ fs::path FindDirectory(const fs::path& parent, std::string_view name) {
         return {};
     }
     const auto wanted = Lower(std::string{name});
+    fs::path folded_match;
     for (const auto& entry : fs::directory_iterator(parent, ec)) {
-        if (entry.is_directory(ec) && Lower(ToUtf8(entry.path().filename())) == wanted) {
+        if (!entry.is_directory(ec)) {
+            continue;
+        }
+        const auto filename = ToUtf8(entry.path().filename());
+        if (filename == name) {
             return entry.path();
+        }
+        if (folded_match.empty() && Lower(filename) == wanted) {
+            folded_match = entry.path();
+        }
+    }
+    return folded_match;
+}
+
+std::optional<u64> ReadNpdmProgramId(const VirtualFile& file, bool native_only = false) {
+    ProgramMetadata metadata;
+    if (!file || metadata.Load(file) != Loader::ResultStatus::Success ||
+        (native_only && !metadata.IsSwitch2())) {
+        return std::nullopt;
+    }
+    return metadata.GetTitleID();
+}
+
+u64 ReadLooseProgramId(const fs::path& exefs, bool native_only = false) {
+    if (exefs.empty()) {
+        return 0;
+    }
+    RealVfsFilesystem vfs;
+    return ReadNpdmProgramId(vfs.OpenFile(ToUtf8(exefs / "main.npdm"), OpenMode::Read), native_only)
+        .value_or(0);
+}
+
+fs::path FindEditionProgram(const fs::path& update, u64 base_id) {
+    const auto expected_id = NupContainer::GetEditionProgramId(base_id);
+    if (base_id != 0 &&
+        (!expected_id || (base_id != *expected_id &&
+                          base_id != GetBaseTitleID(GetSwitch1ApplicationID(*expected_id))))) {
+        return {};
+    }
+    for (const auto path : NupContainer::EditionProgramPaths) {
+        const auto separator = path.find('/');
+        auto program = FindDirectory(update, path.substr(0, separator));
+        if (separator != std::string_view::npos) {
+            program = FindDirectory(program, path.substr(separator + 1));
+        }
+        const auto exefs = FindDirectory(program, "exefs");
+        if (exefs.empty() || !IsFile(exefs / "main")) {
+            continue;
+        }
+        const auto program_id = ReadLooseProgramId(exefs, true);
+        if (NupContainer::GetEditionProgramId(program_id) == program_id &&
+            (!expected_id || *expected_id == program_id)) {
+            return program;
         }
     }
     return {};
@@ -145,19 +210,32 @@ bool HasBootableExeFS(const fs::path& root) {
         return !exefs.empty() && IsFile(exefs / "main") && IsFile(exefs / "main.npdm");
     };
     fs::path exefs;
+    fs::path update_dir;
     std::optional<u64> best_version;
+    const auto base = FindDirectory(root, "base");
+    std::optional<u64> base_id;
     if (const auto updates = FindDirectory(root, "updates"); !updates.empty()) {
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(updates, ec)) {
             const auto version = ParseDecimal(ToUtf8(entry.path().filename()));
-            const auto candidate = FindDirectory(entry.path(), "exefs");
-            if (version && bootable(candidate) && (!best_version || *version > *best_version)) {
+            if (!version) {
+                continue;
+            }
+            auto candidate = FindDirectory(entry.path(), "exefs");
+            if (!bootable(candidate)) {
+                if (!base_id) {
+                    base_id =
+                        ReadLooseProgramId(FindDirectory(base.empty() ? root : base, "exefs"));
+                }
+                candidate = FindDirectory(FindEditionProgram(entry.path(), *base_id), "exefs");
+            }
+            if (bootable(candidate) && (!best_version || *version > *best_version)) {
                 best_version = version;
                 exefs = candidate;
+                update_dir = entry.path();
             }
         }
     }
-    const auto base = FindDirectory(root, "base");
     if (exefs.empty()) {
         exefs = FindDirectory(base, "exefs");
     }
@@ -168,7 +246,8 @@ bool HasBootableExeFS(const fs::path& root) {
         return false;
     }
     return !FindDirectory(exefs.parent_path(), "romfs").empty() ||
-           !FindDirectory(base, "romfs").empty();
+           !FindDirectory(update_dir, "romfs").empty() || !FindDirectory(base, "romfs").empty() ||
+           (base.empty() && !FindDirectory(root, "romfs").empty());
 }
 
 std::optional<u64> ParseTitleId(const std::string& name) {
@@ -218,8 +297,8 @@ std::vector<u8> ReadWholeFile(const fs::path& path) {
     return data;
 }
 
-// Same as pack.py: the program ID at ACI0 + 0x10, whatever the NPDM header revision.
-std::optional<u64> NpdmProgramId(std::span<const u8> npdm) {
+// Legacy pack.py fallback when the full NPDM cannot be parsed.
+std::optional<u64> FindRawNpdmProgramId(std::span<const u8> npdm) {
     static constexpr std::array<u8, 4> aci0{'A', 'C', 'I', '0'};
     const auto it = std::search(npdm.begin(), npdm.end(), aci0.begin(), aci0.end());
     const auto offset = static_cast<size_t>(it - npdm.begin());
@@ -565,7 +644,7 @@ public:
         std::optional<u64> base_title_id;
         if (!base.empty() && HasContent(base)) {
             base_title_id = AddPackage(KindBase, base, 0, {});
-        } else if (updates.empty() && HasContent(dump_root)) {
+        } else if (HasContent(dump_root)) {
             base_title_id = AddPackage(KindBase, dump_root, 0, {"base", "updates", "dlc"});
         }
 
@@ -574,7 +653,9 @@ public:
         if (!updates.empty()) {
             for (const auto& entry : fs::directory_iterator(updates, ec)) {
                 const auto version = ParseDecimal(ToUtf8(entry.path().filename()));
-                if (version && entry.is_directory(ec) && HasContent(entry.path())) {
+                if (version && entry.is_directory(ec) &&
+                    (HasContent(entry.path()) ||
+                     !FindEditionProgram(entry.path(), base_title_id.value_or(0)).empty())) {
                     if (*version > std::numeric_limits<u32>::max()) {
                         throw PackError(PackResult::InvalidSource,
                                         "update version out of range: " + ToUtf8(entry.path()));
@@ -652,10 +733,23 @@ private:
         if (!IsFile(npdm_path)) {
             npdm_path = dir / "main.npdm";
         }
+        fs::path probe_dir = dir;
+        if (kind == KindUpdate && !IsFile(npdm_path)) {
+            if (const auto edition = FindEditionProgram(dir, fallback_id); !edition.empty()) {
+                npdm_path = FindDirectory(edition, "exefs") / "main.npdm";
+                probe_dir = edition;
+            }
+        }
         if (IsFile(npdm_path)) {
             auto npdm = ReadWholeFile(npdm_path);
-            if (const auto id = NpdmProgramId(npdm); kind != KindAddon && id && *id != 0) {
-                package.title_id = *id;
+            if (kind != KindAddon) {
+                auto id = ReadNpdmProgramId(vfs.OpenFile(ToUtf8(npdm_path), OpenMode::Read));
+                if (!id) {
+                    id = FindRawNpdmProgramId(npdm);
+                }
+                if (id && *id != 0) {
+                    package.title_id = *id;
+                }
             }
             tlvs.emplace_back(TlvNpdm, std::move(npdm));
         }
@@ -679,7 +773,7 @@ private:
         }
 
         if (kind != KindAddon) {
-            if (auto loader = OpenLoader(vfs, dir)) {
+            if (auto loader = OpenLoader(vfs, probe_dir)) {
                 std::string display_version;
                 if (loader->ReadDisplayVersion(display_version) == Loader::ResultStatus::Success &&
                     !display_version.empty()) {
@@ -1517,8 +1611,21 @@ std::optional<fs::path> DumpRootFromMain(const fs::path& main) {
     const auto name = Lower(ToUtf8(root.filename()));
     if (name == "base") {
         root = root.parent_path();
-    } else if (ParseDecimal(name) && Lower(ToUtf8(root.parent_path().filename())) == "updates") {
-        root = root.parent_path().parent_path();
+    } else {
+        auto version = root;
+        if (name == "program1" || name == "1") {
+            const auto parent = root.parent_path();
+            if (Lower(ToUtf8(parent.filename())) == "program") {
+                version = parent.parent_path();
+            } else if (name == "program1") {
+                version = parent;
+            }
+        }
+        const auto storage = version.parent_path();
+        if (ParseDecimal(ToUtf8(version.filename())) &&
+            Lower(ToUtf8(storage.filename())) == "updates") {
+            root = storage.parent_path();
+        }
     }
     if (!IsLooseDump(root)) {
         return std::nullopt;
@@ -1543,11 +1650,17 @@ Metadata ProbeMetadata(const fs::path& dump_root) {
         }
     }
     std::ranges::sort(update_dirs, std::greater<>{});
-    const fs::path base_dir = !base.empty() ? base : (updates.empty() ? dump_root : fs::path{});
+    const fs::path base_dir = !base.empty() ? base : dump_root;
+    const auto base_id = ReadLooseProgramId(FindDirectory(base_dir, "exefs"));
 
     Metadata result;
     const auto probe = [&](const fs::path& dir, const std::string& label, bool names) {
-        const auto loader = OpenLoader(vfs, dir);
+        auto loader = OpenLoader(vfs, dir);
+        if (!loader) {
+            if (const auto edition = FindEditionProgram(dir, base_id); !edition.empty()) {
+                loader = OpenLoader(vfs, edition);
+            }
+        }
         if (!loader) {
             return;
         }
@@ -1763,6 +1876,7 @@ PackResult UpdateMetadata(const fs::path& archive, const MetadataUpdate& update,
     }
     const u32 target_index = target.value_or(0);
     std::vector<u8> replacement;
+    auto layout = MetadataLayout::Standard;
     for (u32 i = 0; i < package_count; ++i) {
         const size_t pos = static_cast<size_t>(TocHeaderSize + u64{i} * PackageRecordSize);
         const u64 offset = read_le(toc, pos + 0x20, 8);
@@ -1771,6 +1885,9 @@ PackResult UpdateMetadata(const fs::path& archive, const MetadataUpdate& update,
         if (size && (!file.Seek(static_cast<s64>(offset)) ||
                      file.ReadSpan(std::span{metadata}) != size)) {
             return fail(PackResult::IoError, "cannot read NUP package metadata");
+        }
+        if (i == target_index) {
+            layout = NupContainer::DetectMetadataLayout(metadata);
         }
         size_t cursor = 0;
         while (cursor < metadata.size()) {
@@ -1783,8 +1900,10 @@ PackResult UpdateMetadata(const fs::path& archive, const MetadataUpdate& update,
                 return fail(PackResult::InvalidSource, "truncated NUP metadata payload");
             }
             const size_t next = cursor + 8 + static_cast<size_t>(length);
-            if (i == target_index && !(update.title_name && type == TlvTitleName) &&
-                !(update.icon && type == TlvIcon)) {
+            const auto tag = NupContainer::MetadataTag(
+                type, std::span{metadata}.subspan(cursor + 8, static_cast<size_t>(length)), layout);
+            if (i == target_index && !(update.title_name && tag == TlvTitleName) &&
+                !(update.icon && tag == TlvIcon)) {
                 replacement.insert(replacement.end(), metadata.begin() + cursor,
                                    metadata.begin() + next);
             }
@@ -1806,10 +1925,16 @@ PackResult UpdateMetadata(const fs::path& archive, const MetadataUpdate& update,
         replacement.insert(replacement.end(), bytes.begin(), bytes.end());
     };
     if (update.title_name && !update.title_name->empty()) {
-        append_tlv(TlvTitleName, StringBytes(*update.title_name));
+        append_tlv(StoredTag(TlvTitleName, layout), StringBytes(*update.title_name));
     }
     if (update.icon && !update.icon->empty()) {
-        append_tlv(TlvIcon, *update.icon);
+        if (IconWouldReplaceControl(*update.icon, layout)) {
+            return fail(PackResult::InvalidSource, "icon would be read as NUP control data");
+        }
+        append_tlv(StoredTag(TlvIcon, layout), *update.icon);
+    }
+    if (!replacement.empty() && NupContainer::DetectMetadataLayout(replacement) != layout) {
+        return fail(PackResult::InvalidSource, "edit would change NUP metadata numbering");
     }
     const size_t target_pos = static_cast<size_t>(TocHeaderSize + u64{target_index} * PackageRecordSize);
     const u64 old_metadata_size = read_le(toc, target_pos + 0x28, 4);
@@ -2161,14 +2286,16 @@ std::vector<std::pair<u16, std::vector<u8>>> ParseTlvs(const std::vector<u8>& bl
     return out;
 }
 
-void SetOrRemoveTlv(std::vector<std::pair<u16, std::vector<u8>>>& tlvs, u16 type,
-                    const std::optional<std::vector<u8>>& value) {
+void SetOrRemoveTlv(std::vector<std::pair<u16, std::vector<u8>>>& tlvs, MetadataLayout layout,
+                    u16 type, const std::optional<std::vector<u8>>& value) {
     if (!value) {
         return;
     }
-    std::erase_if(tlvs, [type](const auto& tlv) { return tlv.first == type; });
+    std::erase_if(tlvs, [type, layout](const auto& tlv) {
+        return NupContainer::MetadataTag(tlv.first, tlv.second, layout) == type;
+    });
     if (!value->empty()) {
-        tlvs.emplace_back(type, *value);
+        tlvs.emplace_back(StoredTag(type, layout), *value);
     }
 }
 
@@ -2216,6 +2343,14 @@ size_t NupEditTargetIndex(const std::vector<FileSys::NupContainer::PackageInfo>&
     return 0;
 }
 
+std::string EditorPublisher(const NupContainer::PackageInfo& package) {
+    if (package.publisher.empty() && package.nacp.empty() && package.legacy_build_id) {
+        const auto& id = *package.legacy_build_id;
+        return {reinterpret_cast<const char*>(id.data()), id.size()};
+    }
+    return package.publisher;
+}
+
 } // namespace
 
 Metadata ProbeNupMetadata(const fs::path& archive) {
@@ -2235,15 +2370,10 @@ Metadata ProbeNupMetadata(const fs::path& archive) {
     const auto& package = packages[target];
     out.title_name = package.title_name;
     out.icon = package.icon;
-    out.publisher = package.publisher;
+    out.publisher = EditorPublisher(package);
     out.localized_titles = package.localized_titles;
     // Prefill the version the loader actually displays: the newest update's when one exists.
-    if (const auto update = NewestUpdateIndex(packages);
-        update && !packages[*update].display_version.empty()) {
-        out.display_version = packages[*update].display_version;
-    } else {
-        out.display_version = package.display_version;
-    }
+    out.display_version = packages[NewestUpdateIndex(packages).value_or(target)].DisplayVersion();
     out.version_source = "NUP";
     return out;
 }
@@ -2301,7 +2431,7 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
         const auto& current = packages[target];
         cur_title = current.title_name;
         cur_version = current.display_version;
-        cur_publisher = current.publisher;
+        cur_publisher = EditorPublisher(current);
         constexpr size_t ModuleIdOffset = 0x40;
         constexpr size_t ModuleIdSize = 0x20;
         if (edit.publisher && *edit.publisher != cur_publisher &&
@@ -2414,10 +2544,11 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
             }
         }
         if (i == target || (edit.display_version && update != NoUpdate && i == update)) {
+            const auto layout = NupContainer::DetectMetadataLayout(block);
             auto tlvs = ParseTlvs(block);
             if (i == target) {
                 if (edit.title_name) {
-                    SetOrRemoveTlv(tlvs, TlvTitleName, StringBytes(*edit.title_name));
+                    SetOrRemoveTlv(tlvs, layout, TlvTitleName, StringBytes(*edit.title_name));
                 }
                 if (edit.publisher) {
                     if (publisher_matches_module_id &&
@@ -2431,20 +2562,26 @@ EditResult EditNupMetadata(const fs::path& archive, const MetadataEdit& edit,
                                     "cannot edit Publisher: this NUP stores its Build ID in the "
                                     "Publisher record");
                     }
-                    SetOrRemoveTlv(tlvs, TlvPublisher, StringBytes(*edit.publisher));
+                    SetOrRemoveTlv(tlvs, layout, TlvPublisher, StringBytes(*edit.publisher));
                 }
                 if (edit.icon) {
-                    SetOrRemoveTlv(tlvs, TlvIcon, *edit.icon);
+                    if (IconWouldReplaceControl(*edit.icon, layout)) {
+                        return fail(EditResult::InvalidSource, "icon would be read as NUP control data");
+                    }
+                    SetOrRemoveTlv(tlvs, layout, TlvIcon, *edit.icon);
                 }
                 if (edit.localized_titles) {
-                    SetOrRemoveTlv(tlvs, TlvLocalizedTitles,
+                    SetOrRemoveTlv(tlvs, layout, TlvLocalizedTitles,
                                    SerializeLocalizedTitles(*edit.localized_titles));
                 }
             }
             if (edit.display_version) {
-                SetOrRemoveTlv(tlvs, TlvDisplayVersion, StringBytes(*edit.display_version));
+                SetOrRemoveTlv(tlvs, layout, TlvDisplayVersion, StringBytes(*edit.display_version));
             }
             block = SerializeTlvs(std::move(tlvs));
+            if (!block.empty() && NupContainer::DetectMetadataLayout(block) != layout) {
+                return fail(EditResult::InvalidSource, "edit would change NUP metadata numbering");
+            }
         }
         new_metas[i] = std::move(block);
     }

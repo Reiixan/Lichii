@@ -80,10 +80,13 @@ SPDX-License-Identifier: GPL-3.0-or-later
         <activity
             android:name="io.github.zortos293.lichii.activities.EmulationActivity"
             android:theme="@style/Theme.Lichii.Main"
+            android:screenOrientation="sensorLandscape"
             android:launchMode="singleTop"
             android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="true">
+            <property android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+                android:value="true" />
             <intent-filter>
                 <action android:name="android.nfc.action.TECH_DISCOVERED" />
                 <category android:name="android.intent.category.DEFAULT" />

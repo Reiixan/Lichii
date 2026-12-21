@@ -7,7 +7,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <exception>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,6 +23,7 @@
 #include "common/common_types.h"
 #include <ranges>
 #include "video_core/control/channel_state_cache.h"
+#include "video_core/dirty_flags.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/shader_environment.h"
@@ -149,10 +153,53 @@ protected:
     std::array<const ShaderInfo*, NUM_PROGRAMS> shader_infos{};
     bool last_shaders_valid = false;
 
+    /// True when no shader register, mapping, or removal changed since the last valid RefreshStages.
+    [[nodiscard]] bool StagesClean() const noexcept {
+        return !maxwell3d->dirty.flags[VideoCommon::Dirty::Shaders] && last_shaders_valid &&
+               removal_serial.load(std::memory_order_acquire) == seen_removal_serial &&
+               gpu_memory == seen_gpu_memory;
+    }
+
     /// The v2 cache that records the native programs lowered here, while one is open
     ShaderCacheV2::Cache* shader_cache_v2{};
 
+    struct AsyncRange {
+        VAddr addr{};
+        size_t size{};
+    };
+
+    /// Tracks guest device ranges accessed by an offloaded async translation CPU stage so
+    /// overlapping invalidations and unmaps wait for it (or cancel it if still queued) without
+    /// waiting on non-overlapping builds or Vulkan driver compiles.
+    struct AsyncTranslationActivity {
+        AsyncTranslationActivity(std::vector<AsyncRange> tracked_ranges_, bool unbounded_reads_)
+            : tracked_ranges{std::move(tracked_ranges_)}, unbounded_reads{unbounded_reads_} {}
+
+        std::vector<AsyncRange> tracked_ranges;
+        bool unbounded_reads{false};
+
+        mutable std::mutex mutex;
+        std::condition_variable cv;
+        std::function<void()> cancel_callback;
+        bool stop_requested{false};
+        bool invalidated{false};
+        bool cpu_done{false};
+
+        [[nodiscard]] bool Overlaps(VAddr addr, size_t size) const noexcept;
+        void SetCancelCallback(std::function<void()> callback);
+        void ClearCancelCallback() noexcept;
+        void MarkCpuDone() noexcept;
+        [[nodiscard]] bool IsCpuDone() const noexcept;
+        [[nodiscard]] bool IsInvalidated() const noexcept;
+    };
+
+    std::shared_ptr<AsyncTranslationActivity> RegisterAsyncTranslation(
+        std::vector<AsyncRange> tracked_ranges, bool unbounded_reads);
+    void WaitForInvalidatedAsyncTranslations(std::span<const std::pair<DAddr, size_t>> ranges);
+    void ClearAsyncTranslationCallbacks();
+
 private:
+    static void CoalesceRanges(std::vector<AsyncRange>& ranges);
     friend struct ShaderCacheTestAccess;
 
     /// @brief Tries to obtain a cached shader starting in a given address
@@ -238,6 +285,17 @@ private:
     std::atomic<u64> removal_serial{};
     u64 seen_removal_serial{};
     u64 seen_map_serial{};
+    const Tegra::MemoryManager* seen_gpu_memory{};
+
+    struct StageAddrEntry {
+        GPUVAddr gpu_addr{};
+        const ShaderInfo* info{};
+    };
+    static constexpr size_t StageAddrCacheSize = 1024;
+    std::array<StageAddrEntry, StageAddrCacheSize> stage_addr_cache{};
+
+    std::mutex async_translations_mutex;
+    std::vector<std::shared_ptr<AsyncTranslationActivity>> async_translations;
 };
 
 } // namespace VideoCommon

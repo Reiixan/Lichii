@@ -5,7 +5,10 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <sirit/sirit.h>
@@ -118,7 +121,7 @@ Id EmitLoadGlobal64(EmitContext& ctx, IR::Inst* inst, Id address);
 Id EmitLoadGlobal128(EmitContext& ctx, IR::Inst* inst, Id address);
 void EmitWriteGlobalU8(EmitContext& ctx);
 void EmitWriteGlobalS8(EmitContext& ctx);
-void EmitWriteGlobalU16(EmitContext& ctx);
+void EmitWriteGlobalU16(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
 void EmitWriteGlobalS16(EmitContext& ctx);
 void EmitWriteGlobal32(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
 void EmitWriteGlobal64(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
@@ -660,8 +663,19 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
 void PatchCooperativeHmma(std::vector<u32>& code, const CooperativeHmmaTypes& types);
 /// Whether a program's K=16 HMMA runs on 16x8x16 cooperative matrices.
 bool UsesCooperativeHmma(const Profile& profile, const IR::Program& program);
-/// Appends the shared memory of the 16x16x16 HMMA path to a program that runs it, and returns the
-/// word where it starts.
+/// Appends the shared memory of the 16x16x16 or 8x16x16 HMMA path to a program that runs it, and
+/// returns the word where it starts.
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program);
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program);
+std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results);
+std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
+    const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs);
+/// Whether every multiply-add is emitted after the ones it takes a matrix from (the analyses above
+/// assume it; when it does not hold the shader keeps the plain cooperative path).
+bool HmmaEmissionOrderHolds(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results,
+    const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs,
+    const std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>>& operand_sources);
 
 } // namespace Shader::Backend::SPIRV

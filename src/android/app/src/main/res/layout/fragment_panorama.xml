@@ -1,0 +1,340 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/panorama_background">
+
+    <ImageView
+        android:id="@+id/artwork"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/panorama_backdrop"
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop" />
+
+    <androidx.core.widget.NestedScrollView
+        android:id="@+id/content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:id="@+id/header"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="@dimen/panorama_margin"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:id="@+id/brand"
+                    style="@style/PanoramaText"
+                    android:drawableStart="@drawable/panorama_fruit"
+                    android:drawablePadding="6dp"
+                    android:letterSpacing="-0.05"
+                    android:text="@string/panorama_brand"
+                    android:textSize="@dimen/panorama_wordmark"
+                    android:textStyle="bold" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:id="@+id/search"
+                    style="@style/PanoramaAction"
+                    android:contentDescription="@string/home_search_games"
+                    android:drawableStart="@drawable/panorama_magnifying_glass"
+                    android:paddingHorizontal="12dp" />
+
+                <ImageButton
+                    android:id="@+id/add"
+                    style="@style/PanoramaIcon"
+                    android:contentDescription="@string/add_game_folder"
+                    android:src="@drawable/panorama_plus" />
+
+                <ImageButton
+                    android:id="@+id/settings"
+                    style="@style/PanoramaIcon"
+                    android:contentDescription="@string/preferences_settings"
+                    android:src="@drawable/panorama_gear_six" />
+            </LinearLayout>
+
+            <FrameLayout
+                android:id="@+id/feature"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="@dimen/panorama_margin"
+                android:layout_weight="1">
+
+                <LinearLayout
+                    android:id="@+id/details"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="bottom"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical">
+
+                        <TextView
+                            android:id="@+id/badge"
+                            style="@style/PanoramaText"
+                            android:background="@drawable/panorama_primary"
+                            android:paddingHorizontal="13dp"
+                            android:paddingVertical="5dp"
+                            android:textColor="@color/panorama_on_accent"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/history"
+                            style="@style/PanoramaText"
+                            android:layout_marginStart="14dp"
+                            android:drawableStart="@drawable/panorama_clock"
+                            android:drawablePadding="6dp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/title"
+                        style="@style/PanoramaText"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/panorama_title_height"
+                        android:accessibilityLiveRegion="polite"
+                        android:gravity="start|center_vertical"
+                        android:letterSpacing="-0.045"
+                        android:textSize="@dimen/panorama_title_size"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:id="@+id/actions"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/panorama_action_size"
+                        android:layout_marginTop="@dimen/panorama_actions_gap">
+
+                        <LinearLayout
+                            android:id="@+id/play"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1"
+                            android:background="@drawable/panorama_primary"
+                            android:contentDescription="@string/play"
+                            android:focusable="true"
+                            android:stateListAnimator="@animator/panorama_press"
+                            android:gravity="center">
+
+                            <TextView
+                                style="@style/PanoramaText"
+                                android:drawableStart="@drawable/panorama_play_fill"
+                                android:drawablePadding="7dp"
+                                android:drawableTint="@color/panorama_on_accent"
+                                android:importantForAccessibility="no"
+                                android:text="@string/play"
+                                android:textColor="@color/panorama_on_accent"
+                                android:textSize="18sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <ImageButton
+                            android:id="@+id/favorite"
+                            style="@style/PanoramaIcon"
+                            android:layout_width="@dimen/panorama_action_size"
+                            android:layout_height="match_parent"
+                            android:contentDescription="@string/panorama_favorite"
+                            android:src="@drawable/panorama_star" />
+
+                        <ImageButton
+                            android:id="@+id/options"
+                            style="@style/PanoramaIcon"
+                            android:layout_width="@dimen/panorama_action_size"
+                            android:layout_height="match_parent"
+                            android:contentDescription="@string/panorama_options"
+                            android:src="@drawable/panorama_dots_three" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/empty"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <ImageView
+                        android:id="@+id/emptyIcon"
+                        android:layout_width="108dp"
+                        android:layout_height="108dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/panorama_logo" />
+
+                    <TextView
+                        android:id="@+id/emptyTitle"
+                        style="@style/PanoramaText"
+                        android:layout_marginTop="14dp"
+                        android:letterSpacing="-0.035"
+                        android:maxLines="2"
+                        android:textSize="28sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/emptyDetail"
+                        style="@style/PanoramaText"
+                        android:layout_marginTop="8dp"
+                        android:maxLines="3"
+                        android:text="@string/panorama_empty_detail"
+                        android:textColor="@color/panorama_muted" />
+
+                    <TextView
+                        android:id="@+id/emptyAction"
+                        style="@style/PanoramaAction"
+                        android:layout_marginTop="24dp"
+                        android:background="@drawable/panorama_primary"
+                        android:paddingHorizontal="28dp"
+                        android:text="@string/add_game_folder"
+                        android:textColor="@color/panorama_on_accent"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </FrameLayout>
+
+            <LinearLayout
+                android:id="@+id/shelf"
+                android:layout_width="match_parent"
+                android:layout_height="50dp"
+                android:layout_marginHorizontal="@dimen/panorama_margin"
+                android:layout_marginTop="@dimen/panorama_shelf_gap"
+                android:gravity="center_vertical">
+
+                <LinearLayout
+                    android:id="@+id/filters"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:background="@drawable/panorama_button"
+                    android:padding="5dp">
+
+                    <TextView
+                        android:id="@+id/all"
+                        style="@style/PanoramaFilter"
+                        android:layout_weight="0.65"
+                        android:text="@string/panorama_all" />
+
+                    <TextView
+                        android:id="@+id/switchTwo"
+                        style="@style/PanoramaFilter"
+                        android:text="@string/panorama_switch_two" />
+
+                    <TextView
+                        android:id="@+id/switchOne"
+                        style="@style/PanoramaFilter"
+                        android:text="@string/panorama_switch_one" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/libraryLabel"
+                    style="@style/PanoramaText"
+                    android:letterSpacing="-0.035"
+                    android:text="@string/panorama_library"
+                    android:textSize="24sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/count"
+                    style="@style/PanoramaText"
+                    android:layout_marginStart="12dp"
+                    android:textColor="@color/panorama_muted" />
+
+                <Space
+                    android:id="@+id/spacer"
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:id="@+id/sort"
+                    style="@style/PanoramaAction"
+                    android:layout_marginStart="8dp"
+                    android:contentDescription="@string/panorama_sort"
+                    android:drawableStart="@drawable/panorama_arrows_down_up"
+                    android:paddingHorizontal="12dp" />
+
+                <TextView
+                    android:id="@+id/allGames"
+                    style="@style/PanoramaAction"
+                    android:layout_marginStart="12dp"
+                    android:drawableStart="@drawable/panorama_squares_four"
+                    android:paddingHorizontal="18dp"
+                    android:text="@string/panorama_all_games" />
+            </LinearLayout>
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/rail"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/panorama_rail_height"
+                android:clipToPadding="false"
+                android:descendantFocusability="blocksDescendants"
+                android:focusable="true"
+                android:overScrollMode="never" />
+
+            <LinearLayout
+                android:id="@+id/tabs"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/panorama_footer_height"
+                android:background="@color/panorama_background">
+
+                <TextView
+                    android:id="@+id/home"
+                    style="@style/PanoramaTab"
+                    android:drawableTop="@drawable/panorama_game_controller_fill"
+                    android:drawableTint="@color/panorama_accent"
+                    android:text="@string/panorama_home"
+                    android:textColor="@color/panorama_accent" />
+
+                <TextView
+                    android:id="@+id/library"
+                    style="@style/PanoramaTab"
+                    android:drawableTop="@drawable/panorama_squares_four"
+                    android:text="@string/panorama_library" />
+
+                <TextView
+                    android:id="@+id/settingsTab"
+                    style="@style/PanoramaTab"
+                    android:drawableTop="@drawable/panorama_gear_six"
+                    android:text="@string/preferences_settings" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/shortcuts"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/panorama_footer_height"
+                android:layout_marginHorizontal="@dimen/panorama_margin"
+                android:gravity="center_vertical">
+
+                <TextView
+                    style="@style/PanoramaText"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:drawableStart="@drawable/panorama_game_controller_fill"
+                    android:drawablePadding="10dp"
+                    android:drawableTint="@color/panorama_muted"
+                    android:gravity="start|center_vertical"
+                    android:text="@string/panorama_browse"
+                    android:textColor="@color/panorama_muted" />
+
+                <TextView
+                    android:id="@+id/hints"
+                    style="@style/PanoramaText" />
+            </LinearLayout>
+        </LinearLayout>
+    </androidx.core.widget.NestedScrollView>
+</FrameLayout>

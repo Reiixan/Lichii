@@ -95,3 +95,30 @@ TEST_CASE("Vulkan staging: follower threads can reuse and retire the same pool",
     pool.ReleaseMemory();
     REQUIRE(pool.CachedBytes(usage) == 0);
 }
+
+TEST_CASE("StreamRing: ExtendTick protects regions across mid-configure flushes", "[video_core]") {
+    constexpr size_t RegionSize = 4096;
+    constexpr size_t NumRegions = 4;
+    Vulkan::StreamRing<NumRegions> ring(RegionSize * NumRegions, 256);
+
+    u64 gpu_done = 0;
+    const auto is_free = [&](u64 tick) { return gpu_done >= tick; };
+
+    // Allocate across regions 0..3 at tick 1.
+    REQUIRE(ring.Allocate(RegionSize, 1, is_free) == 0);
+    REQUIRE(ring.Allocate(RegionSize, 1, is_free) == RegionSize);
+    REQUIRE(ring.Allocate(RegionSize, 1, is_free) == RegionSize * 2);
+    REQUIRE(ring.Allocate(RegionSize - 256, 1, is_free) == RegionSize * 3);
+
+    // Mid-configure flush moved the draw to tick 2: extend tick 1 regions to tick 2.
+    ring.ExtendTick(1, 2);
+
+    // Once GPU finishes tick 1 only, region 0 must still NOT be recycled.
+    gpu_done = 1;
+    REQUIRE_FALSE(ring.Allocate(256, 3, is_free).has_value());
+
+    // Once GPU finishes tick 2, wrapping into region 0 succeeds.
+    gpu_done = 2;
+    const auto wrapped = ring.Allocate(RegionSize - 256, 3, is_free);
+    REQUIRE(wrapped == 0);
+}

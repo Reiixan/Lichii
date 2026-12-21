@@ -571,7 +571,8 @@ void EmitContext::DefineHelperFunctions() {
         header += DefineGlobalMemoryFunctions();
     }
     if (info.loads_indexed_attributes) {
-        const bool is_array{stage == Stage::Geometry};
+        // The inputs are arrays of vertices where InputArrayDecorator declares them so.
+        const bool is_array{!InputArrayDecorator(stage).empty()};
         const auto vertex_arg{is_array ? ",uint vertex" : ""};
         std::string func{
             fmt::format("float IndexedAttrLoad(int offset{}){{int base_index=offset>>2;uint "

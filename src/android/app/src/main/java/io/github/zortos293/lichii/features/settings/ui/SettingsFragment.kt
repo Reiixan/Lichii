@@ -18,22 +18,27 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
+import androidx.lifecycle.Lifecycle
 import androidx.navigation.findNavController
 import androidx.navigation.fragment.navArgs
+import androidx.navigation.navOptions
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.transition.MaterialSharedAxis
+import com.google.android.material.divider.MaterialDividerItemDecoration
 import io.github.zortos293.lichii.R
+import io.github.zortos293.lichii.SettingsNavigationDirections
 import io.github.zortos293.lichii.databinding.FragmentSettingsBinding
 import io.github.zortos293.lichii.features.input.NativeInput
 import io.github.zortos293.lichii.features.settings.model.Settings
+import io.github.zortos293.lichii.features.settings.model.Settings.MenuTag
+import io.github.zortos293.lichii.features.settings.model.view.HeaderSetting
 import io.github.zortos293.lichii.features.settings.model.view.PathSetting
 import io.github.zortos293.lichii.fragments.MessageDialogFragment
 import io.github.zortos293.lichii.utils.PathUtil
-import io.github.zortos293.lichii.utils.ViewUtils.updateMargins
 import io.github.zortos293.lichii.utils.*
 import java.io.File
 import androidx.core.net.toUri
@@ -65,10 +70,7 @@ class SettingsFragment : Fragment() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enterTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
-        returnTransition = MaterialSharedAxis(MaterialSharedAxis.X, false)
-        reenterTransition = MaterialSharedAxis(MaterialSharedAxis.X, false)
-        exitTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
+        useSettingsMotion(savedInstanceState != null)
 
         val playerIndex = getPlayerIndex()
         if (playerIndex != -1) {
@@ -89,7 +91,8 @@ class SettingsFragment : Fragment() {
     @SuppressLint("NotifyDataSetChanged")
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        settingsAdapter = SettingsAdapter(this, requireContext())
+        val graphics = args.menuTag == MenuTag.SECTION_RENDERER
+        settingsAdapter = SettingsAdapter(this, requireContext(), graphics)
         presenter = SettingsFragmentPresenter(
             settingsViewModel,
             settingsAdapter!!,
@@ -97,12 +100,19 @@ class SettingsFragment : Fragment() {
             activity
         )
 
-        val toolbarTitle = resolveToolbarTitle()
-        configureToolbar(toolbarTitle)
+        binding.toolbarSettings.title = resolveToolbarTitle()
+        configureGameSettings()
 
         binding.listSettings.apply {
             adapter = settingsAdapter
             layoutManager = LinearLayoutManager(requireContext())
+            if (graphics) {
+                addItemDecoration(MaterialDividerItemDecoration(context, LinearLayoutManager.VERTICAL).apply {
+                    dividerThickness = 1
+                    dividerColor = context.getColor(R.color.panorama_outline)
+                    isLastItemDecorated = false
+                })
+            }
         }
 
         binding.toolbarSettings.setNavigationOnClickListener {
@@ -179,7 +189,8 @@ class SettingsFragment : Fragment() {
         presenter.onViewCreated()
         setInsets()
     }
-private fun getPlayerIndex(): Int =
+
+    private fun getPlayerIndex(): Int =
         when (args.menuTag) {
             Settings.MenuTag.SECTION_INPUT_PLAYER_ONE -> 0
             Settings.MenuTag.SECTION_INPUT_PLAYER_TWO -> 1
@@ -209,26 +220,91 @@ private fun getPlayerIndex(): Int =
         }
     }
 
-    private fun configureToolbar(title: String) {
-        binding.toolbarSettings.title = title
+    private fun configureGameSettings() {
+        val game = settingsViewModel.game ?: return
+        val wide = resources.getBoolean(R.bool.panorama_settings_wide)
+        val tablet = resources.getBoolean(R.bool.panorama_settings_tablet)
+        if (args.menuTag == MenuTag.SECTION_RENDERER) {
+            binding.panoramaSettingsUseGlobal.apply {
+                isVisible = true
+                if (!wide) {
+                    text = null
+                    iconPadding = 0
+                }
+                setOnClickListener { confirmUseGlobal(game.title) }
+            }
+        }
+        if (!wide || args.menuTag !in gameSections) {
+            if (args.menuTag != MenuTag.SECTION_ROOT) binding.toolbarSettings.subtitle = game.title
+            return
+        }
+        binding.toolbarSettings.navigationIcon = null
+        binding.panoramaSettingsSidebar.isVisible = true
+        binding.panoramaSettingsGame.text = game.title
+        binding.panoramaSettingsBack.setOnClickListener { settingsViewModel.setShouldNavigateBack(true) }
+        if (tablet) {
+            binding.panoramaSettingsCurrentGame.isVisible = true
+            GameIconUtils.loadGameIcon(game, binding.panoramaSettingsGameIcon)
+            binding.panoramaSettingsScope.isVisible = true
+            binding.panoramaSettingsScope.text = getString(R.string.panorama_settings_scope, game.title)
+        }
+        for ((section, icon) in gameSections) {
+            val selected = section == args.menuTag
+            val title = if (section == MenuTag.SECTION_POST_PROCESSING) {
+                R.string.panorama_settings_post_processing
+            } else {
+                section.titleId
+            }
+            binding.panoramaSettingsDestinations.addSettingsDestination(title, icon, selected) {
+                if (selected) {
+                    binding.listSettings.scrollToPosition(0)
+                } else {
+                    val nav = binding.root.findNavController()
+                    if (nav.currentBackStackEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED) {
+                        val action = SettingsNavigationDirections.actionGlobalSettingsFragment(section, game)
+                        nav.navigate(action, navOptions { launchSingleTop = true })
+                    }
+                }
+            }
+        }
+    }
+
+    private fun confirmUseGlobal(title: String) {
+        val overrides = settingsAdapter?.currentList.orEmpty().filter {
+            it !is HeaderSetting && it.clearable && it.isEditable
+        }
+        if (overrides.isEmpty()) {
+            Toast.makeText(requireContext(), R.string.panorama_settings_no_overrides, Toast.LENGTH_SHORT).show()
+            return
+        }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.panorama_settings_use_global)
+            .setMessage(getString(R.string.panorama_settings_use_global_confirm, title))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.confirm) { _, _ ->
+                overrides.forEach { it.setting.global = true }
+                presenter.loadSettingsList(true)
+            }
+            .show()
     }
 
     private fun setInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(
             binding.root
         ) { _: View, windowInsets: WindowInsetsCompat ->
-            val barInsets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val cutoutInsets = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
-
-            val leftInsets = barInsets.left + cutoutInsets.left
-            val rightInsets = barInsets.right + cutoutInsets.right
-
-            binding.listSettings.updateMargins(left = leftInsets, right = rightInsets)
-            binding.listSettings.updatePadding(bottom = barInsets.bottom)
-
-            binding.appbarSettings.updateMargins(left = leftInsets, right = rightInsets)
+            val safe = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            binding.root.updatePadding(safe.left, safe.top, safe.right, safe.bottom)
             windowInsets
         }
+    }
+
+    override fun onDestroyView() {
+        binding.listSettings.adapter = null
+        settingsAdapter = null
+        _binding = null
+        super.onDestroyView()
     }
 
     private fun hasAllFilesPermission(): Boolean {
@@ -424,5 +500,15 @@ private fun getPlayerIndex(): Int =
                 // just dismiss
             }
             .show()
+    }
+
+    private companion object {
+        val gameSections = mapOf(
+            MenuTag.SECTION_RENDERER to R.drawable.panorama_settings_monitor,
+            MenuTag.SECTION_SYSTEM to R.drawable.panorama_settings_cpu,
+            MenuTag.SECTION_AUDIO to R.drawable.panorama_settings_audio,
+            MenuTag.SECTION_INPUT to R.drawable.panorama_settings_controls,
+            MenuTag.SECTION_POST_PROCESSING to R.drawable.panorama_settings_layers
+        )
     }
 }

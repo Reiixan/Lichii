@@ -241,14 +241,22 @@ void AndroidKeyboard::SubmitInlineKeyboardInput(int key_code) {
         submit_inline_callback(Service::AM::Frontend::SwkbdReplyType::DecidedEnter, m_current_text,
                                static_cast<s32>(m_current_text.size()));
         break;
-    case KEYCODE_DEL:
+    case KEYCODE_DEL: {
         if (m_current_text.empty()) {
             return;
         }
-        m_current_text.pop_back();
+        // A character outside the BMP is a surrogate pair: remove both units, so no lone high
+        // surrogate is left behind.
+        const auto is_high = [](char16_t unit) { return unit >= 0xD800 && unit <= 0xDBFF; };
+        const auto is_low = [](char16_t unit) { return unit >= 0xDC00 && unit <= 0xDFFF; };
+        const std::size_t size = m_current_text.size();
+        const bool pair =
+            size >= 2 && is_low(m_current_text[size - 1]) && is_high(m_current_text[size - 2]);
+        m_current_text.resize(size - (pair ? 2 : 1));
         submit_inline_callback(Service::AM::Frontend::SwkbdReplyType::ChangedString, m_current_text,
                                static_cast<int>(m_current_text.size()));
         break;
+    }
     }
 }
 

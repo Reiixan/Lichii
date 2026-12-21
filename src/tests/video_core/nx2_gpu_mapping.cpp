@@ -13,6 +13,79 @@
 
 #include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 
+TEST_CASE("Camera aliases reuse the parent's device range, including on replay",
+          "[video_core][nx2_mapping]") {
+    using Service::Nvidia::Devices::Nx2GpuMemoryRegistry;
+    using Service::Nvidia::Devices::Nx2ImageAliasAddress;
+    struct Range {
+        u64 address;
+    };
+    constexpr u64 Parent = 0x2200000000;
+    constexpr u64 Device = 0x100000;
+    constexpr u64 Alias = 0xB000000000;
+    constexpr u64 Size = 0x258000;
+    for (bool replay : {false, true}) {
+        Nx2GpuMemoryRegistry registry;
+        std::map<std::pair<u64, u64>, Range> ranges;
+        std::map<u64, u64> addresses;
+        const auto attach = [&] {
+            registry.AddListener(
+                &ranges,
+                [&](u64 gpu, u64 cpu, u64 size) {
+                    ranges[{cpu, size}] = {Device};
+                    registry.RecordDeviceRange(cpu, size, Device);
+                    addresses[gpu] = Device;
+                },
+                [&](u64 gpu, u64) { addresses.erase(gpu); }, {}, {}, {}, {},
+                [&](u64 gpu, u64 cpu, u64 size) {
+                    addresses[gpu] = Nx2ImageAliasAddress(ranges, cpu, size).value_or(0);
+                });
+        };
+        if (!replay) {
+            attach();
+        }
+        registry.Register(Parent, 3 * Size);
+        registry.MapAt(Alias, Parent + Size, Size, true);
+        registry.Register(Parent, 3 * Size);
+        if (replay) {
+            attach();
+        }
+        REQUIRE(addresses.at(Alias) == Device + Size);
+        CHECK(registry.DeviceAddressOfGpu(Alias) == addresses.at(Alias));
+        CHECK_FALSE(Nx2ImageAliasAddress(ranges, Parent + 2 * Size, Size + 1));
+        registry.Unmap(Alias, Size);
+        CHECK_FALSE(addresses.contains(Alias));
+        CHECK(addresses.at(Parent) == Device);
+        CHECK(ranges.size() == 1);
+        registry.RemoveListener(&ranges);
+    }
+}
+
+TEST_CASE("A camera can borrow only a complete identity mapping", "[video_core][nx2_mapping]") {
+    Service::Nvidia::Devices::Nx2GpuMemoryRegistry registry;
+    constexpr u64 Base = 0x2200003000;
+    constexpr u64 Size = 0x258000;
+    registry.Register(Base, 3 * Size);
+    registry.RecordDeviceRange(Base, 3 * Size, 0x1000000);
+    const u64 image = Base + Size;
+    REQUIRE(registry.HasImageIdentity(image, Size));
+    SECTION("interior gap") {
+        registry.Unmap(image + 0x1000, 0x1000);
+        REQUIRE(registry.DeviceAddressOfGpu(image + Size - 1));
+    }
+    SECTION("missing final page") {
+        registry.Unmap(image + Size - 0x1000, 0x1000);
+    }
+    SECTION("different memory in the middle") {
+        registry.MapAt(image + 0x1000, Base, 0x1000);
+    }
+    SECTION("device backing ends before the image") {
+        registry.RecordDeviceRange(Base, Size + 0x1000, 0x1000000);
+    }
+    CHECK(registry.DeviceAddressOfGpu(image));
+    CHECK_FALSE(registry.HasImageIdentity(image, Size));
+}
+
 TEST_CASE("NX2 presentation resolves parent handles and image offsets", "[video_core][nx2_mapping]") {
     Service::Nvidia::Devices::Nx2GpuMemoryRegistry registry;
     registry.MapAt(7, 0x1000, 0x8000, 0x4000, 0x3000);
@@ -380,4 +453,36 @@ TEST_CASE("NX2 released memory loses the device addresses of the ranges inside i
     REQUIRE_FALSE(registry.DeviceAddressOf(0x11000));
     REQUIRE(registry.DeviceAddressOf(0x13800) == 0x300800U);
     REQUIRE(registry.DeviceAddressOf(0x14000) == 0x400000U);
+}
+
+TEST_CASE("NX2 sparse regions replay before overlaid maps and destroy trims them",
+          "[video_core][nx2_mapping]") {
+    Nx2GpuMemoryRegistry registry;
+    registry.CreateSparse(0x81'0000'0000ULL, 0x20'0000ULL);
+    registry.MapAt(0x81'0001'0000ULL, 0x20'0000'0000ULL, 0x1'0000ULL);
+
+    Recorder recorder;
+    registry.AddListener(
+        &recorder,
+        [&](u64 gpu_address, u64, u64) { recorder.Add("map " + std::to_string(gpu_address)); },
+        [](u64, u64) {}, {},
+        [&](u64 gpu_address, u64, bool create) {
+            recorder.Add((create ? "sparse+ " : "sparse- ") + std::to_string(gpu_address));
+        });
+    const std::vector<std::string> expected{
+        "sparse+ " + std::to_string(0x81'0000'0000ULL),
+        "map " + std::to_string(0x81'0001'0000ULL),
+    };
+    REQUIRE(recorder.Get() == expected);
+
+    registry.DestroySparse(0x81'0000'0000ULL, 0x20'0000ULL);
+    Recorder after;
+    registry.AddListener(
+        &after,
+        [&](u64 gpu_address, u64, u64) { after.Add("map " + std::to_string(gpu_address)); },
+        [](u64, u64) {}, {},
+        [&](u64 gpu_address, u64, bool create) {
+            after.Add((create ? "sparse+ " : "sparse- ") + std::to_string(gpu_address));
+        });
+    REQUIRE(after.Get().empty());
 }

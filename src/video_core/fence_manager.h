@@ -129,6 +129,47 @@ private:
         skipped_fences = 0;
         should_flush |= query_cache.HasUncommittedFlushes();
         query_cache.CommitAsyncFlushes();
+        if constexpr (can_async_check) {
+            if (!should_flush && committed_flushes == 0 && !forced_wait) {
+                OperationList inline_ops;
+                VideoCommon::GpuSplit::FencedHold inline_hold;
+                bool inline_ok = false;
+                {
+                    std::scoped_lock lock{guard};
+                    if (fences.empty() && fence_thread_waiting) {
+                        std::scoped_lock ulock{uncommitted_guard};
+                        inline_ops = std::move(uncommitted_operations);
+                        inline_hold = std::move(uncommitted_hold);
+                        if (!spare_operations.empty()) {
+                            uncommitted_operations = std::move(spare_operations.back());
+                            spare_operations.pop_back();
+                        } else {
+                            uncommitted_operations = OperationList{};
+                            uncommitted_operations.reserve(64);
+                        }
+                        inline_ok = true;
+                    }
+                }
+                if (inline_ok) {
+                    query_cache.PopAsyncFlushes();
+                    for (auto& operation : inline_ops) {
+                        operation();
+                    }
+                    func();
+                    inline_hold.Release();
+                    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+                    if (inline_ops.capacity() != 0) {
+                        inline_ops.clear();
+                        std::scoped_lock ulock{uncommitted_guard};
+                        if (spare_operations.size() < MaxSpareOperationLists) {
+                            spare_operations.push_back(std::move(inline_ops));
+                        }
+                    }
+                    rasterizer.InvalidateGPUCache();
+                    return;
+                }
+            }
+        }
         TFence new_fence = CreateFence(!should_flush);
         if constexpr (can_async_check) {
             guard.lock();
@@ -164,10 +205,13 @@ private:
             const bool wake = fence_thread_waiting;
             guard.unlock();
             if (wake) {
-                cv.notify_all();
+                cv.notify_one();
             }
         }
         // A forced wait's caller submits the deferred work itself right after this returns.
+        // Stubbed fences on an empty queue already returned inline above; if we reached here,
+        // either should_flush is true or an earlier real fence sits ahead of us in `fences`
+        // and may still be awaiting a deferred submit.
         if (delay_by_setting) {
             SubmitDeferredWork();
         }
@@ -195,6 +239,87 @@ public:
         fence_thread_sleep_hook = std::move(hook);
     }
 
+    void KickPendingFences() {
+        if constexpr (!can_async_check) {
+            TryReleasePendingFences<false>();
+        } else {
+            const bool delay_by_setting =
+                VideoCore::g_signaling_query_report_fence ||
+                (Settings::IsGPUFenceBehaviorDefault()
+                     ? Settings::IsGPULevelHigh()
+                     : Settings::IsGPUFenceBehaviorBalanced() ||
+                           Settings::IsGPUFenceBehaviorAccurate());
+            const bool query_uncommitted = HasQueryFenceWork();
+            bool has_cache_flushes = query_uncommitted;
+            if (!has_cache_flushes) {
+                std::scoped_lock lock{texture_cache.mutex};
+                has_cache_flushes =
+                    texture_cache.HasUncommittedFlushes() || texture_cache.HasAsyncFlushWork();
+            }
+            if (!has_cache_flushes && !skip_buffer_half) {
+                std::scoped_lock lock{buffer_cache.mutex};
+                has_cache_flushes = buffer_cache.HasUncommittedFlushes();
+            }
+            if (!delay_by_setting && !has_cache_flushes) {
+                OperationList inline_ops;
+                VideoCommon::GpuSplit::FencedHold inline_hold;
+                bool inline_ok = false;
+                {
+                    std::scoped_lock lock{guard};
+                    if (fences.empty() && fence_thread_waiting) {
+                        std::scoped_lock ulock{uncommitted_guard};
+                        inline_ops = std::move(uncommitted_operations);
+                        inline_hold = std::move(uncommitted_hold);
+                        if (!spare_operations.empty()) {
+                            uncommitted_operations = std::move(spare_operations.back());
+                            spare_operations.pop_back();
+                        } else {
+                            uncommitted_operations = OperationList{};
+                            uncommitted_operations.reserve(64);
+                        }
+                        inline_ok = true;
+                    }
+                }
+                if (inline_ok) {
+                    for (auto& operation : inline_ops) {
+                        operation();
+                    }
+                    inline_hold.Release();
+                    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+                    if (inline_ops.capacity() != 0) {
+                        inline_ops.clear();
+                        std::scoped_lock ulock{uncommitted_guard};
+                        if (spare_operations.size() < MaxSpareOperationLists) {
+                            spare_operations.push_back(std::move(inline_ops));
+                        }
+                    }
+                    SubmitDeferredWork();
+                    rasterizer.InvalidateGPUCache();
+                    return;
+                }
+            }
+            bool has_uncommitted_ops = false;
+            {
+                std::scoped_lock ulock{uncommitted_guard};
+                has_uncommitted_ops = !uncommitted_operations.empty();
+            }
+            if (has_cache_flushes || has_uncommitted_ops) {
+                SignalReference();
+                SubmitDeferredWork();
+                return;
+            }
+            SubmitDeferredWork();
+            bool wake = false;
+            {
+                std::scoped_lock lock{guard};
+                wake = !fences.empty() && fence_thread_waiting;
+            }
+            if (wake) {
+                cv.notify_one();
+            }
+        }
+    }
+
     void WaitPendingFences([[maybe_unused]] bool force) {
         if constexpr (!can_async_check) {
             TryReleasePendingFences<true>();
@@ -202,13 +327,72 @@ public:
             if (!force) {
                 return;
             }
+            // Fast path when fences are not delayed by setting and nothing is queued on the
+            // fencing thread or pending a GPU flush: finish inline without waking/sleeping on
+            // the fencing thread.
+            const bool delay_by_setting =
+                VideoCore::g_signaling_query_report_fence ||
+                (Settings::IsGPUFenceBehaviorDefault()
+                     ? Settings::IsGPULevelHigh()
+                     : Settings::IsGPUFenceBehaviorBalanced() ||
+                           Settings::IsGPUFenceBehaviorAccurate());
+            if (!delay_by_setting && !HasQueryFenceWork()) {
+                bool no_cache_flushes = false;
+                {
+                    std::scoped_lock lock{texture_cache.mutex};
+                    no_cache_flushes = !texture_cache.HasUncommittedFlushes() &&
+                                       !texture_cache.HasAsyncFlushWork();
+                }
+                if (no_cache_flushes && !skip_buffer_half) {
+                    std::scoped_lock lock{buffer_cache.mutex};
+                    no_cache_flushes = !buffer_cache.HasUncommittedFlushes();
+                }
+                if (no_cache_flushes) {
+                    OperationList inline_ops;
+                    VideoCommon::GpuSplit::FencedHold inline_hold;
+                    bool inline_ok = false;
+                    {
+                        std::scoped_lock lock{guard};
+                        if (fences.empty() && fence_thread_waiting) {
+                            std::scoped_lock ulock{uncommitted_guard};
+                            inline_ops = std::move(uncommitted_operations);
+                            inline_hold = std::move(uncommitted_hold);
+                            if (!spare_operations.empty()) {
+                                uncommitted_operations = std::move(spare_operations.back());
+                                spare_operations.pop_back();
+                            } else {
+                                uncommitted_operations = OperationList{};
+                                uncommitted_operations.reserve(64);
+                            }
+                            inline_ok = true;
+                        }
+                    }
+                    if (inline_ok) {
+                        for (auto& operation : inline_ops) {
+                            operation();
+                        }
+                        inline_hold.Release();
+                        VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+                        if (inline_ops.capacity() != 0) {
+                            inline_ops.clear();
+                            std::scoped_lock ulock{uncommitted_guard};
+                            if (spare_operations.size() < MaxSpareOperationLists) {
+                                spare_operations.push_back(std::move(inline_ops));
+                            }
+                        }
+                        SubmitDeferredWork();
+                        rasterizer.InvalidateGPUCache();
+                        return;
+                    }
+                }
+            }
             std::mutex wait_mutex;
             std::condition_variable wait_cv;
             std::atomic<bool> wait_finished{};
             std::function<void()> func([&] {
                 std::scoped_lock lk(wait_mutex);
                 wait_finished.store(true, std::memory_order_relaxed);
-                wait_cv.notify_all();
+                wait_cv.notify_one();
             });
             SignalFenceImpl(std::move(func), true);
             // The fence's commands can be held back by a deferred flush that only this thread
@@ -319,6 +503,9 @@ private:
         Common::SetCurrentThreadName("GPUFencingThread");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         Common::SetCurrentThreadToPerformanceCores();
+        if (Settings::values.pin_gpu_threads.GetValue()) {
+            Common::PinCurrentThread(Common::PinnedRole::GuestCore);
+        }
 
         // Every fence the host GPU has already passed is released together: Switch 2 titles
         // signal thousands a second and the host GPU completes them in bursts, so each cache's
@@ -537,6 +724,14 @@ private:
                  counts[4] / window, counts[5] / window);
         counts = {};
         since = now;
+    }
+
+    bool HasQueryFenceWork() {
+        if constexpr (requires { query_cache.HasPendingFenceWork(); }) {
+            return query_cache.HasPendingFenceWork();
+        } else {
+            return query_cache.HasUncommittedFlushes();
+        }
     }
 
     bool SkipEmptyFence() {

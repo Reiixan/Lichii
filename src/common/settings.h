@@ -298,6 +298,12 @@ struct Values {
                                            true,
                                            &use_custom_cpu_ticks};
 
+    // Give the host core away while a guest thread spins on yields that find nothing to switch to.
+    SwitchableSetting<bool> yield_backoff{linkage, false, "yield_backoff", Category::Cpu};
+#ifdef ARCHITECTURE_x86_64
+    SwitchableSetting<bool> static_cpu{linkage, false, "static_cpu", Category::Cpu};
+#endif
+
     Setting<bool> cpuopt_page_tables{linkage, true, "cpuopt_page_tables", Category::CpuDebug};
     Setting<bool> cpuopt_block_linking{linkage, true, "cpuopt_block_linking", Category::CpuDebug};
     Setting<bool> cpuopt_return_stack_buffer{linkage, true, "cpuopt_return_stack_buffer",
@@ -561,6 +567,24 @@ struct Values {
                                                           false,
                                                           &frame_gen};
 
+    SwitchableSetting<bool> frame_gen_flyhigh_precise_motion{linkage,
+                                                             false,
+                                                             "frame_gen_flyhigh_precise_motion",
+                                                             Category::Renderer,
+                                                             Specialization::Default,
+                                                             true,
+                                                             false,
+                                                             &frame_gen};
+
+    SwitchableSetting<bool> frame_gen_flyhigh_gpu_priority{linkage,
+                                                           false,
+                                                           "frame_gen_flyhigh_gpu_priority",
+                                                           Category::Renderer,
+                                                           Specialization::Default,
+                                                           true,
+                                                           false,
+                                                           &frame_gen};
+
     SwitchableSetting<bool> frame_gen_dump_flow{linkage, false, "frame_gen_dump_flow",
                                                 Category::Renderer};
 
@@ -771,9 +795,9 @@ struct Values {
                                                   true};
 
     // The GPU render thread (video_core/gpu_split.cpp, the render follower): records Vulkan
-    // commands off the GPU back thread. Experimental, so off by default; EDEN_NX2_RENDER_FOLLOWER
-    // overrides it either way.
-    SwitchableSetting<bool> render_thread{linkage, false, "render_thread",
+    // commands off the GPU back thread on supported drivers. On by default;
+    // EDEN_NX2_RENDER_FOLLOWER overrides it either way.
+    SwitchableSetting<bool> render_thread{linkage, true, "render_thread",
                                           Category::RendererAdvanced};
 
 #ifdef __ANDROID__
@@ -876,7 +900,7 @@ struct Values {
     Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
     Setting<bool> renderer_shader_feedback{linkage, false, "shader_feedback",
                                            Category::RendererDebug};
-    Setting<bool> use_graphics_pipeline_library{linkage, false, "use_graphics_pipeline_library",
+    Setting<bool> use_graphics_pipeline_library{linkage, true, "use_graphics_pipeline_library",
                                                Category::RendererDebug};
     Setting<bool> enable_nsight_aftermath{linkage, false, "nsight_aftermath",
                                           Category::RendererDebug};
@@ -958,12 +982,15 @@ struct Values {
     };
     Setting<bool> controller_navigation{linkage, true, "controller_navigation", Category::Controls};
     Setting<bool> enable_joycon_driver{linkage, true, "enable_joycon_driver", Category::Controls};
+    Setting<bool> enable_joycon2link_direct{linkage, false, "enable_joycon2link_direct",
+                                          Category::Controls};
     Setting<bool> enable_procon_driver{linkage, false, "enable_procon_driver", Category::Controls};
 
     SwitchableSetting<bool> vibration_enabled{linkage, true, "vibration_enabled",
                                               Category::Controls};
     SwitchableSetting<bool> enable_accurate_vibrations{linkage, false, "enable_accurate_vibrations",
                                                        Category::Controls};
+    Setting<bool> enable_renhdrum{linkage, false, "enable_renhdrum", Category::Controls};
     // Only tested on Windows so far; on Linux (PipeWire) the haptics play through the speaker
     Setting<bool> enable_dualsense_haptics{linkage,
 #ifdef _WIN32

@@ -1,0 +1,3 @@
+<resources>
+    <dimen name="panorama_setup_margin">32dp</dimen>
+</resources>

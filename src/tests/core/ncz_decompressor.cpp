@@ -9,6 +9,7 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -684,3 +685,57 @@ TEST_CASE("Solid NCZ large decoded data does not become private process memory",
     CHECK(after.PrivateUsage < before.PrivateUsage + 64 * 1024 * 1024);
 }
 #endif
+
+TEST_CASE("A solid NCZ read stops decoding once its limit is cancelled", "[ncz][limit]") {
+    std::atomic_bool cancel{};
+    class CancellingCache final : public Core::Crypto::NczCache {
+    public:
+        explicit CancellingCache(std::atomic_bool& cancel_) : cancel{cancel_} {}
+        bool Write(std::span<const u8> bytes, u64 offset) override {
+            ++writes;
+            if (offset >= Header) {
+                cancel = true;
+            }
+            return Core::Crypto::NczCache::Write(bytes, offset);
+        }
+        std::atomic_bool& cancel;
+        std::size_t writes{};
+    };
+    auto cache = std::make_unique<CancellingCache>(cancel);
+    auto* const counted = cache.get();
+    auto fixture = MakeSolid(0x800007, 3);
+    auto file = Core::Crypto::DecompressNCZ(fixture.source, "synthetic.nca", std::move(cache));
+    REQUIRE(file);
+    REQUIRE(counted->writes == 1);
+    std::array<u8, 7> out{};
+    {
+        const Core::Crypto::SolidDecodeLimit limit{cancel, ~u64{}};
+        // The first chunk sets the flag, and the read gives up before the next one.
+        CHECK(file->Read(out.data(), out.size(), Header + 0x600000) == 0);
+        CHECK(counted->writes == 2);
+        CHECK(limit.Refused() == 0);
+    }
+    CHECK(file->IsReadable());
+    CheckRead(file, fixture.expected, Header + 0x600000, 7);
+    CheckRead(file, fixture.expected, Header + 3, 7);
+}
+
+TEST_CASE("A solid NCZ read refuses to decode past its limit and keeps the reader usable",
+          "[ncz][limit]") {
+    const std::atomic_bool cancel{};
+    auto fixture = MakeSolid(0x400007, 3);
+    auto file = Core::Crypto::DecompressNCZ(fixture.source, "synthetic.nca");
+    REQUIRE(file);
+    std::array<u8, 7> out{};
+    {
+        const Core::Crypto::SolidDecodeLimit limit{cancel, 0x100000};
+        CHECK(file->Read(out.data(), out.size(), Header + 0x300000) == 0);
+        CHECK(limit.Refused() == 1);
+        CheckRead(file, fixture.expected, Header + 0x80000, 7);
+        // What is decoded already costs nothing, so the limit counts from there.
+        CheckRead(file, fixture.expected, Header + 0x150000, 7);
+        CHECK(limit.Refused() == 1);
+    }
+    CHECK(file->IsReadable());
+    CheckRead(file, fixture.expected, Header + 0x300000, 7);
+}

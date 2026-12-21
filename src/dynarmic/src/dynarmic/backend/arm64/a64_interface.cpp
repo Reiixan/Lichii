@@ -319,6 +319,10 @@ bool Jit::IsExecuting() const {
     return impl->IsExecuting();
 }
 
+std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
+    return nullptr;
+}
+
 std::string Jit::Disassemble() const {
     return impl->Disassemble();
 }

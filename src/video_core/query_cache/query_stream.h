@@ -104,6 +104,10 @@ public:
         accumulation_value = new_value;
     }
 
+    [[nodiscard]] bool CounterMatches(bool enabled) const noexcept {
+        return tracks_counter_state && counter_started == enabled;
+    }
+
 protected:
     void MakeDependent(StreamerInterface* depend_on) {
         dependence_mask |= 1ULL << depend_on->id;
@@ -115,6 +119,8 @@ protected:
     u64 dependent_mask;
     u64 amend_value{};
     u64 accumulation_value{};
+    bool tracks_counter_state{};
+    bool counter_started{};
 };
 
 template <typename QueryType>

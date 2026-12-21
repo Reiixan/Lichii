@@ -27,6 +27,7 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSortFilterProxyModel>
+#include <QTimer>
 #include <QVariantAnimation>
 #include <QtConcurrent/QtConcurrentRun>
 #include <qlayoutitem.h>
@@ -41,6 +42,7 @@
 #endif
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
+#include "frontend_common/content_manager.h"
 #include "lichii/game/carousel.h"
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
@@ -203,6 +205,14 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
             });
 
     connect(item_model, &GameListModel::RowsReady, this, &GameList::OnRowsReady);
+    connect(item_model, &GameListModel::RowsAdded, this, [this] {
+        if (!std::exchange(library_update_pending, true)) {
+            QTimer::singleShot(250, this, [this] {
+                library_update_pending = false;
+                UpdateLibrary();
+            });
+        }
+    });
     connect(item_model, &GameListModel::PopulatingCompleted, this,
             &GameList::PopulatingCompleted);
 
@@ -403,7 +413,7 @@ bool GameList::IsPopulating() const {
 }
 
 bool GameList::IsVerifyingVisibleRows() const {
-    return !m_populating && item_model->IsVerifying();
+    return !m_populating && item_model->IsVerifying() && !item_model->IsContentReady();
 }
 
 void GameList::OnPopulate() {
@@ -433,6 +443,10 @@ void GameList::OnPopulate() {
 
 void GameList::PopulateAsync(QVector<UISettings::GameDir>& game_dirs) {
     item_model->PopulateAsync(game_dirs);
+}
+
+bool GameList::IsScanEnabled() const {
+    return item_model->IsScanEnabled();
 }
 
 void GameList::SetScanEnabled(bool enabled, bool stop_worker) {
@@ -993,6 +1007,10 @@ void GameList::SetReportableProgramId(u64 program_id) {
     reportable_program_id = program_id;
 }
 
+void GameList::SetInstallAction(QAction* action) {
+    install_action = action;
+}
+
 void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const std::string& path) {
     const auto group = [](Spotlight::Menu& parent, const QString& label, QStringView icon,
                           const QColor& color = Spotlight::Color::MenuInk()) {
@@ -1019,8 +1037,27 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
         open_folder->addAction(tr("Transferable pipeline cache"));
     QMenu* updates = group(context_menu, tr("Updates and DLC"), u"cloud-arrow-down");
     updates->menuAction()->setVisible(program_id != 0);
+    QAction* install_content = updates->addAction(tr("Install update or DLC…"));
+    updates->addSeparator();
     QAction* remove_update = updates->addAction(tr("Remove installed update"));
     QAction* remove_dlc = updates->addAction(tr("Remove all installed DLC"));
+    // While an install writes the NAND, its contents can't be read or removed here.
+    const bool installing = install_action != nullptr && !install_action->isEnabled();
+    if (install_action != nullptr) {
+        install_content->setEnabled(install_action->isEnabled());
+        connect(install_action, &QAction::changed, install_content,
+                [install_content, source = install_action] {
+                    install_content->setEnabled(source->isEnabled());
+                });
+    }
+    if (program_id != 0 && !installing) {
+        remove_update->setEnabled(
+            ContentManager::HasInstalledUpdate(system.GetFileSystemController(), program_id));
+        remove_dlc->setEnabled(ContentManager::HasInstalledDLC(system, program_id));
+    } else {
+        remove_update->setEnabled(false);
+        remove_dlc->setEnabled(false);
+    }
     // NUP and NX archives: conversion, and the title and icon stored in the file.
     const bool is_loose_dump =
         FileSys::Nup::DumpRootFromMain(std::filesystem::path{Common::FS::ToU8String(path)})
@@ -1165,6 +1202,8 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
     connect(remove_all_content, &QAction::triggered, this, [this, program_id]() {
         emit RemoveInstalledEntryRequested(program_id, QtCommon::Game::InstalledEntryType::Game);
     });
+    connect(install_content, &QAction::triggered, this,
+            [this, program_id]() { emit InstallContentRequested(program_id); });
     connect(remove_update, &QAction::triggered, this, [this, program_id]() {
         emit RemoveInstalledEntryRequested(program_id, QtCommon::Game::InstalledEntryType::Update);
     });

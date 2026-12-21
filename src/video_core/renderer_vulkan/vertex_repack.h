@@ -111,4 +111,22 @@ inline u32 RepackedVertexStride(u32 mask, u32 binding, u32 stride) {
     return mask & (1U << binding) ? 72U : stride;
 }
 
+struct UnlentVertexRepackPlan {
+    bool lend{};
+    bool clear_mask{};
+};
+
+/// Decides how GPUBack handles a vertex repack layout check during TryUnlendDraw without racing
+/// GPURender's concurrent BuildVertexInput / VertexInputKeyOf reads of vertex_repack_mask.
+/// Repacked draws always lend, so GPURender only ever plays unlent draws with mask == 0; GPUBack
+/// must never store a non-zero mask before lending, and only clears an old non-zero mask (left by
+/// a prior lent draw after GPURender was already idle) when the next draw needs no repacking.
+constexpr UnlentVertexRepackPlan PlanUnlentVertexRepackUpdate(u32 current_mask,
+                                                              u32 next_mask) noexcept {
+    if (next_mask != 0) {
+        return {.lend = true, .clear_mask = false};
+    }
+    return {.lend = false, .clear_mask = current_mask != 0};
+}
+
 } // namespace Vulkan

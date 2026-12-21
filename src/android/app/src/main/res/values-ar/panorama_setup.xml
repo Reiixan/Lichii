@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">الخطوة %1$d من %2$d</string>
+    <string name="panorama_setup_welcome">مرحبًا بك في Lichii</string>
+    <string name="panorama_setup_welcome_body">أضف ألعابك الآن أو أعدّ مكتبتك لاحقًا من الإعدادات.</string>
+    <string name="panorama_setup_notifications">اختياري. اضغط على الإشعار للعودة إلى اللعبة.</string>
+    <string name="panorama_setup_notifications_on">مفعّلة</string>
+    <string name="panorama_setup_files">ملفات الألعاب</string>
+    <string name="panorama_setup_files_body">اختر مجلد ألعابك واستورد الملفات التي تحتاج إليها.</string>
+    <string name="panorama_setup_firmware">تحتاج بعض الألعاب إلى برنامج ثابت بصيغة ZIP.</string>
+    <string name="panorama_setup_games">حدّد مكان البحث عن الألعاب.</string>
+    <string name="panorama_setup_scaling">اختياري. أضف Lossless.dll لتوليد الإطارات.</string>
+    <string name="panorama_setup_ready">اكتمل الإعداد</string>
+    <string name="panorama_setup_ready_body">يمكنك إضافة مجلدات وإدارة ملفاتك في أي وقت من الإعدادات.</string>
+    <string name="panorama_setup_open">فتح المكتبة</string>
+</resources>

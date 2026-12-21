@@ -288,6 +288,14 @@ public:
     }
 
     /**
+     * Positional binary read at `offset` without modifying CRT stream buffering or taking a
+     * caller-side lock. Intended for concurrent reads on immutable/read-only binary files.
+     * On Windows, calling ReadAt on a non-Read IOFile uses the synchronous CRT handle and must not
+     * be interleaved with stateful FILE* operations.
+     */
+    [[nodiscard]] size_t ReadAt(u64 offset, std::span<u8> data) const;
+
+    /**
      * Writes a span of T data to a file sequentially.
      * This function writes from the current position of the file pointer and
      * advances it by the (count of T * sizeof(T)) bytes successfully written.
@@ -454,6 +462,10 @@ private:
     FileType file_type{};
 
     std::FILE* file = nullptr;
+#ifdef _WIN32
+    // Secondary overlapped handle for concurrent lock-free ReadAt on read-only binary files.
+    void* overlapped_handle = nullptr;
+#endif
 };
 
 } // namespace Common::FS

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="panorama_settings_wide">true</bool>
+    <dimen name="panorama_settings_margin">32dp</dimen>
+    <dimen name="panorama_settings_gap">35dp</dimen>
+    <dimen name="panorama_settings_detail_top">20dp</dimen>
+</resources>

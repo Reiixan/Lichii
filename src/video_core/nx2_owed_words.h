@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -70,6 +71,9 @@ class OwedWords {
         if (Empty() || Outside(address, size)) {
             return false;
         }
+        if (flat_count <= MaxFlat) {
+            return true;
+        }
         const auto it = words.lower_bound(address >= 3 ? address - 3 : 0);
         return it != words.end() && it->first < address + size;
     }
@@ -92,7 +96,7 @@ class OwedWords {
         {
             std::scoped_lock lock{mutex};
             words.insert_or_assign(address, Entry{value, tick});
-            count.store(words.size(), std::memory_order_relaxed);
+            UpdateFilterLocked();
         }
         order.push_back({address, value, tick});
     }
@@ -111,7 +115,7 @@ class OwedWords {
             taken.push_back({it->first, it->second.value, it->second.tick});
             it = words.erase(it);
         }
-        count.store(words.size(), std::memory_order_relaxed);
+        UpdateFilterLocked();
     }
 
     /// The back: moves the words whose tick `done(tick)` says the host GPU ran to `taken`.
@@ -127,7 +131,7 @@ class OwedWords {
             }
             std::scoped_lock lock{mutex};
             words.erase(it);
-            count.store(words.size(), std::memory_order_relaxed);
+            UpdateFilterLocked();
             taken.push_back(word);
         }
     }
@@ -148,7 +152,7 @@ class OwedWords {
             }
             std::scoped_lock lock{mutex};
             it = words.erase(it);
-            count.store(words.size(), std::memory_order_relaxed);
+            UpdateFilterLocked();
             dropped.push_back(word);
         }
     }
@@ -158,15 +162,86 @@ class OwedWords {
         u32 value;
         u64 tick;
     };
-    /// No word overlaps [address, +size): the first and last keys bound them without a search
-    /// (the lookups run on every uniform buffer bind).
-    [[nodiscard]] bool Outside(DAddr address, u64 size) const {
-        return words.empty() || words.begin()->first >= address + size ||
-               words.rbegin()->first + 3 < address;
+    static constexpr size_t MaxFlat = 32;
+    static constexpr u32 PageBit(DAddr page) noexcept {
+        return static_cast<u32>(((page * 0x9E3779B97F4A7C15ULL) >> 58) & 63U);
+    }
+    void UpdateFilterLocked() noexcept {
+        const size_t n = words.size();
+        count.store(n, std::memory_order_relaxed);
+        if (n == 0) {
+            min_addr = ~DAddr{0};
+            max_end = 0;
+            page_bloom = 0;
+            flat_count = 0;
+            return;
+        }
+        min_addr = words.begin()->first;
+        max_end = words.rbegin()->first + 4;
+        u64 bloom = 0;
+        u8 flat = 0;
+        for (const auto& [addr, _] : words) {
+            bloom |= u64{1} << PageBit(addr >> Core::DEVICE_PAGEBITS);
+            bloom |= u64{1} << PageBit((addr + 3) >> Core::DEVICE_PAGEBITS);
+            if (flat < MaxFlat) {
+                flat_addrs[flat++] = addr;
+            }
+        }
+        page_bloom = bloom;
+        flat_count = n <= MaxFlat ? flat : static_cast<u8>(MaxFlat + 1);
+    }
+    /// No word overlaps [address, +size): inline bounds, bloom filter (1-8 pages), and binary
+    /// search over sorted inline addresses avoid std::map RB-tree walks on every buffer bind.
+    [[nodiscard]] bool Outside(DAddr address, u64 size) const noexcept {
+        if (size == 0 || address + size <= min_addr || address >= max_end) {
+            return true;
+        }
+        const DAddr end = address + size;
+        const DAddr first_page = address >> Core::DEVICE_PAGEBITS;
+        const DAddr last_page = (end - 1) >> Core::DEVICE_PAGEBITS;
+        if (first_page == last_page) [[likely]] {
+            if (((page_bloom >> PageBit(first_page)) & 1ULL) == 0) {
+                return true;
+            }
+        } else if (last_page - first_page < 8) {
+            bool any_hit = false;
+            for (DAddr p = first_page; p <= last_page; ++p) {
+                if (((page_bloom >> PageBit(p)) & 1ULL) != 0) {
+                    any_hit = true;
+                    break;
+                }
+            }
+            if (!any_hit) {
+                return true;
+            }
+        }
+        if (flat_count <= MaxFlat) {
+            if (flat_count <= 8) {
+                for (u8 i = 0; i < flat_count; ++i) {
+                    if (flat_addrs[i] >= end) {
+                        return true;
+                    }
+                    if (flat_addrs[i] + 4 > address) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            const DAddr key = address >= 3 ? address - 3 : 0;
+            const auto it = std::lower_bound(flat_addrs.begin(), flat_addrs.begin() + flat_count,
+                                             key);
+            return it == flat_addrs.begin() + flat_count || *it >= end;
+        }
+        return false;
     }
     mutable std::mutex mutex; ///< Held by the back's changes and by other threads' reads
     std::map<DAddr, Entry> words;
     std::atomic<size_t> count{};
+    DAddr min_addr{~DAddr{0}};
+    DAddr max_end{};
+    u64 page_bloom{};
+    std::array<DAddr, MaxFlat> flat_addrs{};
+    u8 flat_count{};
     std::deque<Word> order; ///< As noted (the back's): ticks never go down
 };
 

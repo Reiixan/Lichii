@@ -32,7 +32,7 @@ enum class SwkbdAppletVersion : u32_le {
     Version327689 = 0x50009, // 5.0.0 - 5.1.0
     Version393227 = 0x6000B, // 6.0.0 - 7.0.1
     Version524301 = 0x8000D, // 8.0.0+
-    Version1310736 = 0x140010, // Switch 2 (Pokemon Pokopia): 0x530-byte config, UTF-8 text
+    Version1310736 = 0x140010, // Switch 2: 0x4C8-byte (8.0.0) or 0x530-byte (UTF-8) config
     Version1441810 = 0x160012, // Switch 2 (Fire Emblem: Fortune's Weave): native 0x530-byte config
 };
 
@@ -243,6 +243,20 @@ inline bool DecodeNativeSwkbdConfig(std::span<const u8> data, SwkbdConfigCommon&
     config.total_customized_dictionary_set_entries = native.total_customized_dictionary_set_entries;
     config.disable_cancel_button = native.disable_cancel_button;
     return true;
+}
+
+// Revision 0x140010 configs come in two known sizes. Pokemon Pokopia's is 0x530 bytes and
+// exchanges UTF-8 text whatever its use_utf8 byte holds: a UTF-16 result reached it as its first
+// letter only. Others, such as Harvest Moon: Echoes of Taredea's 0x4C8-byte config, keep the
+// game's own use_utf8, and their text-check request stays UTF-16.
+inline constexpr std::size_t SwkbdConfig140010Utf8Size = 0x530;
+
+constexpr bool SwkbdConfig140010ExchangesUtf8(std::size_t config_size) {
+    return config_size == SwkbdConfig140010Utf8Size;
+}
+
+constexpr bool SwkbdConfig140010UsesUtf8(std::size_t config_size, bool use_utf8) {
+    return use_utf8 || SwkbdConfig140010ExchangesUtf8(config_size);
 }
 
 struct SwkbdTextCheck {

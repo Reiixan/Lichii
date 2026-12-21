@@ -867,7 +867,7 @@ private:
             return Common::Nextendo::NetworkServiceAccountId(
                 system.GetApplicationProcessProgramID(), *account);
         }
-        return profile_manager->GetLastOpenedUser().Hash();
+        return profile.Hash();
     }
 
     void GetAccountId(HLERequestContext& ctx) {

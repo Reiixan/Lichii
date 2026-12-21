@@ -9,6 +9,10 @@
 #include "core/frontend/applets/applet.h"
 #include "core/hle/service/am/frontend/applet_profile_select.h"
 
+namespace Service::Account {
+class ProfileManager;
+}
+
 namespace Core::Frontend {
 
 struct ProfileSelectParameters {
@@ -30,9 +34,13 @@ public:
 
 class DefaultProfileSelectApplet final : public ProfileSelectApplet {
 public:
+    explicit DefaultProfileSelectApplet(Service::Account::ProfileManager& profile_manager_);
     void Close() const override;
     void SelectProfile(SelectProfileCallback callback,
                        const ProfileSelectParameters& parameters) const override;
+
+private:
+    Service::Account::ProfileManager& profile_manager;
 };
 
 } // namespace Core::Frontend

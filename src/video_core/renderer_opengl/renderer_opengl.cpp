@@ -170,8 +170,19 @@ void RendererOpenGL::AddTelemetryFields() {
     LOG_INFO(Render_OpenGL, "GL_RENDERER: {}", gpu_model);
 }
 
-void RendererOpenGL::RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
+bool RendererOpenGL::RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
                                     const Layout::FramebufferLayout& layout, void* dst) {
+    GLint max_renderbuffer_size = 0;
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_renderbuffer_size);
+    if (layout.width == 0 || layout.height == 0 || max_renderbuffer_size <= 0 ||
+        layout.width > static_cast<u32>(max_renderbuffer_size) ||
+        layout.height > static_cast<u32>(max_renderbuffer_size)) {
+        LOG_ERROR(Render_OpenGL,
+                  "Screenshot dimensions {}x{} exceed GL_MAX_RENDERBUFFER_SIZE ({}); skipping",
+                  layout.width, layout.height, max_renderbuffer_size);
+        return false;
+    }
+
     GLint old_read_fb;
     GLint old_draw_fb;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read_fb);
@@ -187,17 +198,25 @@ void RendererOpenGL::RenderToBuffer(std::span<const Tegra::FramebufferConfig> fr
     glRenderbufferStorage(GL_RENDERBUFFER, GL_SRGB8, layout.width, layout.height);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer);
 
-    blit_screen->DrawScreen(framebuffers, layout, false);
+    const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (complete) {
+        blit_screen->DrawScreen(framebuffers, layout, false);
 
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    glReadPixels(0, 0, layout.width, layout.height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, dst);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glReadPixels(0, 0, layout.width, layout.height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, dst);
+    } else {
+        LOG_ERROR(Render_OpenGL,
+                  "Screenshot framebuffer incomplete for {}x{}; skipping capture",
+                  layout.width, layout.height);
+    }
 
     screenshot_framebuffer.Release();
     glDeleteRenderbuffers(1, &renderbuffer);
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fb);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw_fb);
+    return complete;
 }
 
 void RendererOpenGL::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {
@@ -208,10 +227,10 @@ void RendererOpenGL::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
     const auto screenshot_layers = Tegra::FilterLayerStack(
         framebuffers, renderer_settings.screenshot_layer_stack, screenshot_layer_scratch);
 
-    RenderToBuffer(screenshot_layers, renderer_settings.screenshot_framebuffer_layout,
-                   renderer_settings.screenshot_bits);
-
-    renderer_settings.screenshot_complete_callback(true);
+    if (RenderToBuffer(screenshot_layers, renderer_settings.screenshot_framebuffer_layout,
+                       renderer_settings.screenshot_bits)) {
+        renderer_settings.screenshot_complete_callback(true);
+    }
     renderer_settings.screenshot_requested = false;
 }
 

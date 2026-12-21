@@ -8,6 +8,8 @@
 
 #include <array>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,7 +21,6 @@
 #include <QImageReader>
 #include <QObject>
 #include <QPainter>
-#include <QRegularExpression>
 #include <QStandardItem>
 #include <QString>
 
@@ -117,46 +118,35 @@ public:
     static constexpr int LibraryFolderRole = SortRole + 7;
     /// The library folder's short name, set only when the same game is also in another folder.
     static constexpr int LibraryFolderNameRole = SortRole + 8;
-    static constexpr int VersionTooltipRole = SortRole + 9;
+    static constexpr int VersionRole = SortRole + 9;
 
     GameListItemPath() = default;
     GameListItemPath(const QString& game_path, const std::vector<u8>& picture_data,
                      const QString& game_name, const QString& game_type, u64 program_id,
-                     u64 play_time, const QString& patch_versions) {
+                     u64 play_time, const QString& version) {
         setData(type(), TypeRole);
         setData(game_path, FullPathRole);
         setData(game_name, TitleRole);
         setData(qulonglong(program_id), ProgramIdRole);
         setData(game_type, FileTypeRole);
 
-        const auto enabled_update = [patch_versions]() -> QString {
-            const QStringList lines = patch_versions.split(QLatin1Char('\n'));
-            const QRegularExpression regex{QStringLiteral(R"(^Update \(([0-9\.]+)\))")};
-            for (const QString& line : std::as_const(lines)) {
-                const auto match = regex.match(line);
-                if (match.hasMatch() && match.hasCaptured(1))
-                    return QObject::tr("Version: %1").arg(match.captured(1));
-            }
-            return QObject::tr("Version: 1.0.0");
-        }();
-
-        setData(enabled_update, VersionTooltipRole);
+        setData(version, VersionRole);
         SetPlayTimeTooltip(this, play_time);
 
         SetPicture(this, picture_data);
     }
 
     static void SetPlayTimeTooltip(QStandardItem* item, u64 seconds) {
-        const auto version = item->data(VersionTooltipRole).toString();
-        if (version.isEmpty()) {
-            return;
-        }
+        const auto version = item->data(VersionRole).toString();
         const auto play_time =
             seconds > 0 ? QObject::tr("Play Time: %1")
                               .arg(QString::fromStdString(
                                   PlayTime::PlayTimeManager::GetReadablePlayTime(seconds)))
                         : QObject::tr("Never Played");
-        item->setToolTip(QStringLiteral("%1\n%2").arg(play_time, version));
+        item->setToolTip(version.isEmpty()
+                             ? play_time
+                             : QStringLiteral("%1\n%2").arg(
+                                   play_time, QObject::tr("Version: %1").arg(version)));
     }
 
     /// Shows an image file as a game's picture, or the default art when it is not an image.
@@ -173,6 +163,18 @@ public:
                 reader.setScaledSize(size.scaled(max_size, Qt::KeepAspectRatio).expandedTo({1, 1}));
             }
             picture = QPixmap::fromImage(reader.read());
+            if (picture.isNull()) {
+                // Once per game: every library refresh makes its items again.
+                static std::mutex logged_mutex;
+                static std::set<u64> logged;
+                const u64 program_id = item->data(ProgramIdRole).toULongLong();
+                std::scoped_lock lock{logged_mutex};
+                if (logged.insert(program_id).second) {
+                    LOG_WARNING(Frontend, "The picture for {:016X} ({} bytes) can't be decoded: {}",
+                                program_id, picture_data.size(),
+                                reader.errorString().toStdString());
+                }
+            }
         }
         const bool has_icon = !picture.isNull();
         if (!has_icon) {

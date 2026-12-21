@@ -46,7 +46,7 @@ protected:
     void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override {
         QStyledItemDelegate::initStyleOption(option, index);
         option->displayAlignment = Qt::AlignLeft | Qt::AlignVCenter;
-        QColor color = QColor(0xff, 0xff, 0xff, 0xb8);
+        QColor color = Spotlight::Color::TextSoft();
         if (index.parent().isValid()) {
             option->font = Spotlight::Font(13, 400);
             option->palette.setColor(QPalette::Text, color);
@@ -99,15 +99,6 @@ Lobby::Lobby(QWidget* parent, QStandardItemModel* list,
         Spotlight::Icon(u"arrow-clockwise", Spotlight::Color::OnAccent(), 16));
     ui->refresh_list->setMinimumHeight(40);
     ui->room_list->setObjectName(QStringLiteral("LobbyRooms"));
-    ui->room_list->setStyleSheet(QStringLiteral(
-        "QTreeView#LobbyRooms { background-color: rgba(255, 255, 255, 13); "
-        "border: 1px solid rgba(255, 255, 255, 20); border-radius: 18px; padding: 0 0 4px 0; }"
-        "QTreeView#LobbyRooms::item { padding: 11px 0; border: 0; }"
-        "QTreeView#LobbyRooms::item:selected { background-color: rgba(255, 107, 149, 36); "
-        "color: #ffffff; }"
-        "QTreeView#LobbyRooms QHeaderView::section { background-color: rgba(255, 255, 255, 15); "
-        "color: rgba(255, 255, 255, 158); border: 0; height: 40px; padding: 0 12px; "
-        "font-weight: 600; }"));
 
     // setup the watcher for background connections
     watcher = new QFutureWatcher<void>;

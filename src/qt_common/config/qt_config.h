@@ -18,6 +18,7 @@ public:
     void ReloadAllValues() override;
     void SaveAllValues() override;
     void SaveLastSeenRelease(u32 build);
+    void SaveShowFullscreenHint(bool show);
     bool SetAddonEnabled(u64 title_id, const std::string& name, bool enabled);
     bool IsAutoGraphicsPreset();
     void SetAutoGraphicsPreset(bool enabled);

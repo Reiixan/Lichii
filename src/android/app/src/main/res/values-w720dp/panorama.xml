@@ -1,0 +1,9 @@
+<resources>
+    <dimen name="panorama_margin">36dp</dimen>
+    <dimen name="panorama_title_size">56sp</dimen>
+    <dimen name="panorama_title_height">78dp</dimen>
+    <dimen name="panorama_shelf_gap">40dp</dimen>
+    <dimen name="panorama_rail_height">196dp</dimen>
+    <dimen name="panorama_tile">174dp</dimen>
+    <dimen name="panorama_footer_height">52dp</dimen>
+</resources>

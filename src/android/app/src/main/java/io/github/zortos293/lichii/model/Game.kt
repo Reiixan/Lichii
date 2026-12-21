@@ -8,7 +8,6 @@ package io.github.zortos293.lichii.model
 import android.content.Intent
 import android.net.Uri
 import android.os.Parcelable
-import java.util.HashSet
 import kotlinx.parcelize.Parcelize
 import kotlinx.serialization.Serializable
 import io.github.zortos293.lichii.NativeLibrary
@@ -98,8 +97,7 @@ class Game(
     }
 
     companion object {
-        val extensions: Set<String> = HashSet(
-            listOf("xci", "nsp", "nca", "nro", "nsz", "xcz")
-        )
+        internal val containerExtensions = setOf("xci", "nsp", "nsz", "xcz", "nup")
+        val extensions = containerExtensions + setOf("nca", "nro")
     }
 }

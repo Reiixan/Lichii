@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
@@ -14,7 +15,9 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include "common/container/unordered_map.h"
+#include "common/container/unordered_set.h"
 #include <vector>
 
 #include "common/common_types.h"
@@ -36,6 +39,13 @@ struct ProgramRecord;
 } // namespace VideoCommon::ShaderCacheV2
 
 namespace VideoCommon {
+
+// Detached translation must retry on the GPU thread when a required input was not captured.
+struct DetachedShaderStateRequired final : std::exception {
+    const char* what() const noexcept override {
+        return "Detached shader requires uncaptured guest state";
+    }
+};
 
 class GenericEnvironment : public Shader::Environment {
 public:
@@ -60,6 +70,9 @@ public:
     [[nodiscard]] u32 TranslateProgramAddress(u32 address) const override;
 
     [[nodiscard]] bool IsNativeProgram() const override;
+
+    /// False when a native program's lowering named the bound buffer's bank (InitializeNativeCode).
+    [[nodiscard]] std::optional<bool> TextureBoundBufferIsRegister() const override;
 
     [[nodiscard]] bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
 
@@ -108,6 +121,31 @@ public:
         texture_pool_flushed = true;
     }
 
+    /// Sets an immutable descriptor pool snapshot and capture-time handle-indexing mode on the GPU
+    /// thread so detached background translation reads descriptors without touching live guest
+    /// memory or reading global settings.
+    void SetDetachedTexturePool(std::shared_ptr<const std::vector<u8>> snapshot,
+                                bool uses_header_byte_offset_handles) noexcept {
+        detached_tex_pool = std::move(snapshot);
+        detached_uses_header_byte_offset_handles = uses_header_byte_offset_handles;
+        texture_pool_flushed = true;
+    }
+
+    [[nodiscard]] std::pair<GPUVAddr, size_t> CodeGuestRange() const noexcept {
+        if (native_source_size != 0) {
+            return {program_base, native_source_size};
+        }
+        if (!has_unbound_instructions && cached_highest > cached_lowest) {
+            return {program_base + cached_lowest,
+                    static_cast<size_t>(cached_highest - cached_lowest)};
+        }
+        return {program_base, 0};
+    }
+
+    [[nodiscard]] bool HasUnboundInstructions() const noexcept {
+        return has_unbound_instructions;
+    }
+
     [[nodiscard]] u64 CalculateHash() const;
 
     void Dump(u64 pipeline_hash, u64 shader_hash) override;
@@ -147,6 +185,9 @@ protected:
     ::Common::unordered_map<u32, Shader::TexturePixelFormat> texture_pixel_formats;
     ::Common::unordered_map<u64, u32> cbuf_values;
     ::Common::unordered_map<u64, u8> storage_pointer_types; ///< IsCbufStorageBufferPointer answers
+    ::Common::unordered_set<u64> detached_mapped_pointers;
+    bool detached_reads_only{};
+    bool detached_pointers_preclassified{};
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
 
     u32 local_memory_size{};
@@ -167,6 +208,8 @@ protected:
     bool has_unbound_instructions = false;
     bool has_hle_engine_state = false;
     bool texture_pool_flushed = false;
+    std::shared_ptr<const std::vector<u8>> detached_tex_pool;
+    bool detached_uses_header_byte_offset_handles = false;
 };
 
 class GraphicsEnvironment final : public GenericEnvironment {
@@ -193,9 +236,41 @@ public:
 
     std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32 bank, u32 offset) override;
 
+    /// Captures live Maxwell3D registers, replace table, root tables, texture descriptor pool
+    /// snapshot, and all enabled constant buffers so translation can run on a background worker
+    /// while the GPU thread continues. Returns false if any active state exceeds snapshotting
+    /// limits and synchronous translation is required.
+    [[nodiscard]] bool DetachFromLiveState(
+        std::shared_ptr<const std::vector<u8>> tex_pool_snapshot = {});
+
+    /// After translation, serialization needs only recorded answers, not the input snapshots.
+    void ReleaseDetachedSnapshots();
+
+    [[nodiscard]] size_t DetachedCbufBytes() const noexcept {
+        return detached_cbuf_data.size();
+    }
+
 private:
+    struct DetachedConstBuffer {
+        GPUVAddr address = 0;
+        u32 size = 0;
+        u32 offset = 0;
+        bool enabled = false;
+    };
+
     Tegra::Engines::Maxwell3D* maxwell3d{};
     size_t stage_index{};
+    bool via_header_index{};
+    GPUVAddr tex_header_address{};
+    u32 tex_header_limit{};
+    std::array<DetachedConstBuffer, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>
+        detached_cbufs{};
+    std::vector<u8> detached_cbuf_data;
+    Tegra::Engines::Maxwell3D::RootTables detached_root_tables{};
+    ::Common::unordered_map<u64, Tegra::Engines::Maxwell3D::HLEReplacementAttributeType>
+        detached_replace_table;
+    bool is_detached{};
+    bool detached_snapshots_released{};
 };
 
 class ComputeEnvironment final : public GenericEnvironment {
@@ -231,6 +306,33 @@ private:
 
 std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& compute,
                                          Tegra::MemoryManager& memory, u32 bank, u32 offset);
+
+/// A cache record lacks a value its translation reads (FileEnvironment, without a guess). Not a
+/// translation error, so pipeline creation dumps no program for it: the game's draw or dispatch
+/// translates the program from live state. Where the record was made decides what becomes of it
+/// (ConclusiveFor).
+class MissingRecordedValue final : public Shader::LogicError {
+public:
+    /// `recorded_read_properties` are the record's (FileEnvironment), `dropped` whether the load
+    /// dropped the value as stale.
+    template <typename... Args>
+    explicit MissingRecordedValue(std::optional<u32> recorded_read_properties_, bool dropped_,
+                                  const char* message, Args&&... args)
+        : Shader::LogicError{message, std::forward<Args>(args)...},
+          recorded_read_properties{recorded_read_properties_}, dropped{dropped_} {}
+
+    /// Whether the record is incomplete for a host with these `read_properties`, as
+    /// FileEnvironment::LacksRecordedValue tells after this read: made where translation reads
+    /// the same values, by a build that didn't record where, or the value dropped. Otherwise the
+    /// record was made where translation reads other values, and stays for that host.
+    [[nodiscard]] bool ConclusiveFor(u32 read_properties) const noexcept {
+        return dropped || !recorded_read_properties || *recorded_read_properties == read_properties;
+    }
+
+private:
+    std::optional<u32> recorded_read_properties;
+    bool dropped;
+};
 
 /// A cache record lacks the native compute local memory layout its translation reads: made before
 /// the layout was recorded, or a precache file entry, which records no reads. The game's dispatch
@@ -326,6 +428,11 @@ public:
     /// Whether a native compute translation asked for the local memory layout the record lacks
     [[nodiscard]] bool LacksLocalMemoryLayout() const noexcept {
         return lacks_local_memory_layout;
+    }
+
+    /// Whether the translator asked for a value the record lacks, wherever the record was made
+    [[nodiscard]] bool AskedMissingValue() const noexcept {
+        return lacks_recorded_value || lacks_dropped_value || lacks_local_memory_layout;
     }
 
     /// Whether the translator asked for a constant buffer value, texture or pointer classification
@@ -459,6 +566,43 @@ void CheckGraphicsRecord(std::span<const u64> unique_hashes, size_t num_envs);
 /// shared memory and workgroup sizes of its environment: both are read from the same launch.
 void CheckComputeRecord(const FileEnvironment& env, u32 shared_memory_size,
                         const std::array<u32, 3>& workgroup_size);
+
+/// The refusal CheckComputeHandleBanks throws, with the bank it refused. A bound texture's bank is
+/// the launch's bound-buffer register, which the pipeline caches' lookup keys leave out, so a
+/// cached refusal of that bank is translated again when a dispatch sets a usable one
+/// (RetryableComputeHandleBank, RetryComputeHandleBankRefusal).
+class ComputeHandleBankError final : public Shader::RuntimeError {
+public:
+    explicit ComputeHandleBankError(u32 bank_)
+        : Shader::RuntimeError("Compute program reads a handle from constant buffer {}", bank_),
+          bank{bank_} {}
+
+    u32 bank;
+};
+
+/// Throws ComputeHandleBankError when a compute program's texture or image descriptor reads its
+/// handle from a constant buffer past the eight compute has (KeplerCompute::NumConstBuffers): the
+/// pipeline reads the handle from that bank of the launch's eight at dispatch time.
+void CheckComputeHandleBanks(const Shader::Info& info);
+
+/// The bound-buffer register value a CheckComputeHandleBanks refusal of `refused_bank` was made
+/// with, when another value can change it: the bank is the environment's bound buffer and that
+/// came from the launch's register. None when it came from a native program's lowering (which
+/// names the bank in the instruction) or the bank is another descriptor's (a bindless handle's,
+/// or a secondary handle's), which no register value changes.
+[[nodiscard]] std::optional<u32> RetryableComputeHandleBank(const Shader::Environment& env,
+                                                            u32 refused_bank);
+
+/// How many times a dispatch translates a refused compute program again. A retry with a usable
+/// register either is accepted or is refused for a bank the register doesn't name, which stops the
+/// retries, so the limit is only a safeguard.
+inline constexpr u32 MaxComputeHandleBankRetries = 4;
+
+/// Whether a compute program refused while the bound-buffer register was `refused_bound_buffer`
+/// (RetryableComputeHandleBank) is translated again for a dispatch that sets `bound_buffer`: only
+/// for another register that names one of compute's banks.
+[[nodiscard]] bool RetryComputeHandleBankRefusal(u32 refused_bound_buffer, u32 bound_buffer,
+                                                 u32 retries);
 
 /// Rewrites a cache file without these records (complete records LoadPipelines read from it when
 /// it was `loaded_size` bytes long), keeping every other byte, records appended since included. The

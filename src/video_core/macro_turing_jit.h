@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 // Eden's Xbyak configuration (its hash maps): every translation unit must see the same one.
@@ -26,6 +27,8 @@ class TuringMacroJit {
 public:
     using Word = std::uint32_t;
     using Result = TuringMacroInterpreter::Result;
+
+    enum class EmitResult { Rejected, Accepted, FifoChanged };
 
     struct State {
         std::array<Word, 24> regs;
@@ -54,6 +57,21 @@ public:
         bool (*emit)(State*, Word method, Word value);
         Word (*read)(State*, Word address);
         const std::vector<Word>* fifo;
+        const Word* fast_regs;
+        const Word* fast_shadow;
+        const std::uint8_t* fast_skip_mask;
+        const std::uint8_t* fast_read_mask;
+        Word fast_regs_limit;
+        Word control_method;
+    };
+
+    struct FastAccess {
+        const Word* regs{};
+        const Word* shadow{};
+        const std::uint8_t* skip_mask{};
+        const std::uint8_t* read_mask{};
+        Word regs_limit{};
+        Word control_method{~0U};
     };
 
     enum Error : Word {
@@ -104,8 +122,23 @@ public:
     template <typename Read, typename Emit>
     Result Execute(Word start, std::vector<Word>& parameters, std::span<Word> data_ram, Read read,
                    Emit emit, Word* last_pc = nullptr) {
+        return Execute(start, parameters, data_ram, std::move(read), std::move(emit), last_pc,
+                       FastAccess{});
+    }
+
+    template <typename Read, typename Emit>
+    Result Execute(Word start, std::vector<Word>& parameters, std::span<Word> data_ram, Read read,
+                   Emit emit, Word* last_pc, const FastAccess& fast) {
+        return Execute(start, std::span<const Word>{parameters}, parameters, data_ram,
+                       std::move(read), std::move(emit), last_pc, fast);
+    }
+
+    Result ExecuteRaw(Word start, std::span<const Word> initial_params, std::vector<Word>& fifo,
+                      std::span<Word> data_ram, void* user,
+                      bool (*emit_fn)(State*, Word, Word), Word (*read_fn)(State*, Word),
+                      const FastAccess& fast) {
         State state;
-        state.regs.fill(0);
+        std::memset(state.regs.data(), 0, sizeof(state.regs));
         state.carry = state.method = state.increment = 0;
         state.loop_count = state.loop_start = state.loop_end = 0;
         state.consumed = 0;
@@ -114,10 +147,53 @@ public:
         state.end_next = state.stopped = state.cancel_end = 0;
         state.start = start;
         state.steps = 1000000;
-        state.params = parameters.data();
-        state.params_size = static_cast<Word>(parameters.size());
+        state.params = initial_params.data();
+        state.params_size = static_cast<Word>(initial_params.size());
         state.dram = data_ram.data();
-        state.fifo = &parameters;
+        state.fifo = &fifo;
+        state.fast_regs = fast.regs;
+        state.fast_shadow = fast.shadow;
+        state.fast_skip_mask = fast.skip_mask;
+        state.fast_read_mask = fast.read_mask;
+        state.fast_regs_limit = fast.regs_limit;
+        state.control_method = fast.control_method;
+        state.user = user;
+        state.emit = emit_fn;
+        state.read = read_fn;
+        const Word error = programs[0].program->entry(&state);
+        if (error == None) {
+            return {true, state.fail_pc, state.consumed, {}};
+        }
+        return {false, state.fail_pc, state.consumed, ErrorText(error)};
+    }
+
+    template <typename Read, typename Emit>
+    Result Execute(Word start, std::span<const Word> initial_params, std::vector<Word>& fifo,
+                   std::span<Word> data_ram, Read read, Emit emit, Word* last_pc,
+                   const FastAccess& fast) {
+        State state;
+        // Direct zero loop avoids MSVC STL's non-inlined _Is_all_bits_zero/memset under /Ob1.
+        for (Word& r : state.regs) {
+            r = 0;
+        }
+        state.carry = state.method = state.increment = 0;
+        state.loop_count = state.loop_start = state.loop_end = 0;
+        state.consumed = 0;
+        state.fail_pc = 0;
+        state.last_pc = ~0U;
+        state.end_next = state.stopped = state.cancel_end = 0;
+        state.start = start;
+        state.steps = 1000000;
+        state.params = initial_params.data();
+        state.params_size = static_cast<Word>(initial_params.size());
+        state.dram = data_ram.data();
+        state.fifo = &fifo;
+        state.fast_regs = fast.regs;
+        state.fast_shadow = fast.shadow;
+        state.fast_skip_mask = fast.skip_mask;
+        state.fast_read_mask = fast.read_mask;
+        state.fast_regs_limit = fast.regs_limit;
+        state.control_method = fast.control_method;
         Thunks<Read, Emit> thunks{read, emit};
         state.user = &thunks;
         state.emit = &Thunks<Read, Emit>::CallEmit;
@@ -138,11 +214,24 @@ private:
         Read& read;
         Emit& emit;
         static bool CallEmit(State* state, Word method, Word value) {
-            const bool ok = static_cast<Thunks*>(state->user)->emit(method, value);
-            // MME_DMA_READ_FIFOED appends to the FIFO from inside the emit.
+            auto result = static_cast<Thunks*>(state->user)->emit(method, value);
+            if (method == state->control_method) [[unlikely]] {
+                // Shadow RAM control changed mid-macro: fall back to C++ for remaining emits.
+                state->fast_skip_mask = nullptr;
+                state->fast_shadow = nullptr;
+            }
+            if constexpr (std::is_same_v<decltype(result), EmitResult>) {
+                if (result != EmitResult::FifoChanged) [[likely]] {
+                    return result == EmitResult::Accepted;
+                }
+            }
             state->params = state->fifo->data();
             state->params_size = static_cast<Word>(state->fifo->size());
-            return ok;
+            if constexpr (std::is_same_v<decltype(result), EmitResult>) {
+                return true;
+            } else {
+                return result;
+            }
         }
         static Word CallRead(State* state, Word address) {
             return static_cast<Thunks*>(state->user)->read(address);
@@ -408,10 +497,28 @@ private:
                     Output(eax, d, d.out_emit[lane]);
                     mov(arg2.cvt32(), eax);
                     mov(arg1.cvt32(), dword[st + offsetof(State, method)]);
+                    Xbyak::Label slow_emit, done_emit;
+                    mov(rax, qword[st + offsetof(State, fast_skip_mask)]);
+                    test(rax, rax);
+                    jz(slow_emit);
+                    cmp(arg1.cvt32(), dword[st + offsetof(State, fast_regs_limit)]);
+                    jae(slow_emit);
+                    cmp(byte[rax + arg1], 0);
+                    je(slow_emit);
+                    mov(rax, qword[st + offsetof(State, fast_regs)]);
+                    cmp(dword[rax + arg1 * 4], arg2.cvt32());
+                    jne(slow_emit);
+                    mov(rax, qword[st + offsetof(State, fast_shadow)]);
+                    test(rax, rax);
+                    jz(done_emit);
+                    cmp(dword[rax + arg1 * 4], arg2.cvt32());
+                    je(done_emit);
+                    L(slow_emit);
                     mov(arg0, st);
                     call(ptr[st + offsetof(State, emit)]);
                     test(al, al);
                     jz(fail_emit, T_NEAR);
+                    L(done_emit);
                     mov(eax, dword[st + offsetof(State, increment)]);
                     add(dword[st + offsetof(State, method)], eax);
                 }
@@ -599,13 +706,27 @@ private:
                 Compare(op);
                 neg(eax);
                 return;
-            case 22:
+            case 22: {
                 lea(eax, ptr[rcx + rdx]);
                 and_(eax, 0xffff);
                 mov(arg1.cvt32(), eax);
+                Xbyak::Label slow_read, done_read;
+                mov(rax, qword[st + offsetof(State, fast_read_mask)]);
+                test(rax, rax);
+                jz(slow_read);
+                cmp(arg1.cvt32(), dword[st + offsetof(State, fast_regs_limit)]);
+                jae(slow_read);
+                cmp(byte[rax + arg1], 0);
+                je(slow_read);
+                mov(rax, qword[st + offsetof(State, fast_regs)]);
+                mov(eax, dword[rax + arg1 * 4]);
+                jmp(done_read);
+                L(slow_read);
                 mov(arg0, st);
                 call(ptr[st + offsetof(State, read)]);
+                L(done_read);
                 return;
+            }
             case 23: {
                 if (imm < 2) {
                     jmp(fail_loop, T_NEAR);

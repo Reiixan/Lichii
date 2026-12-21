@@ -109,6 +109,7 @@ public:
     }
 
 signals:
+    void GlobalSettingsRequested(bool profiles);
     void BrowseModsRequested();
     void OpenSaveDataRequested();
 
@@ -181,10 +182,7 @@ private:
     std::shared_ptr<std::atomic_bool> detect_cancel;
 
     Spotlight::SettingsPage* settings_page = nullptr;
-    QLabel* game_banner_icon = nullptr;
-    QLabel* game_banner_title = nullptr;
-    QLabel* game_banner_summary = nullptr;
-    QLabel* game_banner_version = nullptr;
+    QString game_title;
     int artwork_category = -1;
     QLabel* artwork_image = nullptr;
     static constexpr QSize BannerPreviewSize{372, 120};

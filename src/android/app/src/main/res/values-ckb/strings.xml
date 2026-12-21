@@ -155,7 +155,7 @@
 
     <!-- Setup strings -->
     <string name="welcome">بەخێربێیت!</string>
-    <string name="welcome_description">فێربە چۆن &lt;b>Eden&lt;/b> ڕێکبخەیت و بچییە ناو ئیمولەیشن.</string>
+    <string name="welcome_description">فێربە چۆن &lt;b>Lichii&lt;/b> ڕێکبخەیت و بچییە ناو ئیمولەیشن.</string>
     <string name="get_started">دەست پێبکە</string>
     <string name="keys">کلیلەکان</string>
     <string name="keys_description">فایلی &lt;b>prod.keys&lt;/b> هەڵبژێرە بە دوگمەی خوارەوە.</string>
@@ -177,7 +177,7 @@
     <string name="home_search">گەڕان</string>
     <string name="home_settings">ڕێکخستنەکان</string>
     <string name="empty_gamelist">تا ئێستا هیچ فایلێک نەدۆزراوەتەوە یان هیچ ناونیشانێکی یاری هەڵنەبژێردراوە.</string>
-    <string name="select_games_folder_description">ڕێگە بە یوزو دەدات بۆ پڕکردنەوەی لیستی یارییەکان</string>
+    <string name="select_games_folder_description">ڕێگە بە Lichii دەدات بۆ پڕکردنەوەی لیستی یارییەکان</string>
     <string name="add_games_warning">هەڵبژاردنی فۆڵدەری یارییەکان تێپەڕدەکەیت؟</string>
     <string name="add_games_warning_description">یارییەکان لە لیستی یارییەکاندا پیشان نادرێن ئەگەر فۆڵدەرێک هەڵنەبژێردرێت.</string>
     <string name="home_search_games">گەڕان بەدوای یارییەکاندا</string>
@@ -205,10 +205,10 @@
     <string name="settings_description">سازدانی ڕێکخستنەکانی ئیمولەیتەر</string>
     <string name="search_recently_played">بەم دواییە یاری کردووە</string>
     <string name="search_recently_added">بەم دواییە زیادکرا</string>
-    <string name="open_user_folder">کردنەوەی فۆڵدەری یوزو</string>
-    <string name="open_user_folder_description">بەڕێوەبردنی فایلە ناوخۆییەکانی یوزو</string>
+    <string name="open_user_folder">کردنەوەی فۆڵدەری Lichii</string>
+    <string name="open_user_folder_description">بەڕێوەبردنی فایلە ناوخۆییەکانی Lichii</string>
     <string name="no_file_manager">هیچ فایل بەڕێوەبەرێک نەدۆزرایەوە</string>
-    <string name="notification_no_directory_link">نەتوانرا ناونیشانی یوزو بکرێتەوە</string>
+    <string name="notification_no_directory_link">نەتوانرا ناونیشانی Lichii بکرێتەوە</string>
     <string name="notification_no_directory_link_description">تکایە شوێنی فۆڵدەری بەکارهێنەر لەگەڵ پانێڵی لایەنی فایل بەڕێوەبارەکان بە دەست بدۆزەرەوە.</string>
     <string name="manage_save_data">بەڕێوەبردنی داتای پاشەکەوتکراو</string>
     <string name="manage_save_data_description">داتای پاشەکەوتکراو دۆزراوە. تکایە لە خوارەوە بژاردەیەک هەڵبژێرە.</string>
@@ -220,7 +220,7 @@
     <string name="firmware_installing">دامەزرانی پتەوواڵا</string>
     <string name="firmware_installed_failure">دامەزراندنی پتەوواڵا شکستی هێنا</string>
     <string name="share_log">هاوبەشی پێکردنی لۆگەکانی چاککردنەوە</string>
-    <string name="share_log_description">فایلە لۆگەکەی یوزو هاوبەش بکە بۆ چاککردنی کێشەکان</string>
+    <string name="share_log_description">فایلە لۆگەکەی Lichii هاوبەش بکە بۆ چاککردنی کێشەکان</string>
     <string name="share_log_missing">هیچ فایلێکی لۆگ نەدۆزراوە</string>
     <string name="install_game_content">دامەزراندنی ناوەڕۆکی یاری</string>
     <string name="install_game_content_description">دامەزراندنی نوێکاری یارییەکان یان DLC</string>
@@ -233,7 +233,7 @@
     <string name="install_game_content_success_install">%1$d بە سەرکەوتوویی دامەزرا</string>
     <string name="install_game_content_success_overwrite">%1$d بە سەرکەوتوویی نوێکرایەوە</string>
     <string name="custom_driver_not_supported">وەگەڕخەری تایبەتمەند پشتگیری ناکرێت</string>
-    <string name="manage_lichii_data">بەڕێوەبردنی داتای eden</string>
+    <string name="manage_lichii_data">بەڕێوەبردنی داتای Lichii</string>
     <string name="manage_lichii_data_description">هاوردە/هەناردەکردنی پتەوواڵا، کلیل، داتای بەکارهێنەر و زیاتر!</string>
     <string name="game_folders">فۆڵدەری یارییەکان</string>
     <string name="deep_scan">گەڕانی قووڵ</string>
@@ -289,7 +289,7 @@
     <string name="copied_to_clipboard">کۆپی کرا بۆ تەختەی نووسین</string>
     <string name="about_app_description">ئیمۆلیتەرێکی سەرچاوە-کراوەی سویچ</string>
     <string name="contributors">بەشداربووان</string>
-    <string name="licenses_description">ئەو پڕۆژانەی کە یوزوی بۆ ئەندرۆید ڕەخساند</string>
+    <string name="licenses_description">ئەو پڕۆژانەی کە Lichii بۆ ئەندرۆید ڕەخساند</string>
     <string name="build">بونیات</string>
     <!-- General settings strings -->
     <string name="frame_limit_enable">سنووردارکردنی خێرایی</string>

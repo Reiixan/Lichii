@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginBottom="6dp"
+    android:background="@drawable/panorama_settings_highlight"
+    android:clickable="true"
+    android:drawablePadding="13dp"
+    android:focusable="true"
+    android:fontFamily="sans-serif-medium"
+    android:gravity="center_vertical"
+    android:minHeight="@dimen/panorama_settings_destination_height"
+    android:paddingHorizontal="14dp"
+    android:paddingVertical="8dp"
+    android:textSize="16sp" />

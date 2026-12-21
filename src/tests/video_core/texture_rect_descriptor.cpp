@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include <utility>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -9,7 +10,7 @@
 namespace {
 namespace IR = Shader::IR;
 
-class RectEnvironment final : public Shader::Environment {
+class RectEnvironment : public Shader::Environment {
 public:
     bool rectangle{true};
 
@@ -38,6 +39,60 @@ public:
     }
     void Dump(u64, u64) override {}
 };
+
+class NullTextureEnvironment final : public RectEnvironment {
+public:
+    bool IsNativeProgram() const override { return true; }
+    Shader::TextureType ReadTextureType(u32) override { return Shader::TextureType::Color1D; }
+};
+}
+
+TEST_CASE("A native size query uses the 2D sample at the same empty binding", "[shader][za_txq]") {
+    for (const auto& [offset, conflicting] :
+         {std::pair{0U, false}, std::pair{4U, false}, std::pair{0U, true}}) {
+        for (const bool query_first : {false, true}) {
+            CAPTURE(offset, query_first, conflicting);
+            Shader::ObjectPool<IR::Inst> pool{256};
+            IR::Block block{pool};
+            IR::Program program;
+            program.stage = Shader::Stage::Fragment;
+            program.blocks = {&block};
+            program.post_order_blocks = {&block};
+            NullTextureEnvironment env;
+            IR::IREmitter ir{block};
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(Shader::TextureType::Color2D);
+            const auto coords = ir.CompositeConstruct(ir.Imm32(0.5f), ir.Imm32(0.5f));
+            const auto query = [&] {
+                return ir.ImageQueryDimension(ir.Imm32(0), ir.Imm32(0), ir.Imm1(false));
+            };
+            IR::Value size;
+            if (query_first) {
+                size = query();
+            }
+            const auto sample = query_first
+                                    ? ir.ImageSampleExplicitLod(ir.Imm32(offset), coords,
+                                                                ir.Imm32(0.0f), {}, flags)
+                                    : ir.ImageSampleImplicitLod(ir.Imm32(offset), coords,
+                                                                ir.Imm32(0.0f), {}, {}, flags);
+            if (!query_first) {
+                size = query();
+            }
+            if (conflicting) {
+                flags.type.Assign(Shader::TextureType::Color1D);
+                (void)ir.ImageSampleExplicitLod(ir.Imm32(offset), ir.Imm32(0.5f),
+                                                ir.Imm32(0.0f), {}, flags);
+            }
+            Shader::HostTranslateInfo host;
+            host.ApplyDescriptorLimitPolicy();
+            Shader::Optimization::TexturePass(env, program, host);
+            const auto info = size.Inst()->Flags<IR::TextureInstInfo>();
+            const bool use_2d = offset == 0 && !conflicting;
+            CHECK(info.type == (use_2d ? Shader::TextureType::Color2D : Shader::TextureType::Color1D));
+            const auto sampled = sample.Inst()->Flags<IR::TextureInstInfo>();
+            CHECK((info.descriptor_index == sampled.descriptor_index) == use_2d);
+        }
+    }
 }
 
 TEST_CASE("Rectangle size queries use the sampled descriptor", "[shader][upstream_rect]") {

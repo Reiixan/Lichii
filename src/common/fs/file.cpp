@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <limits>
 #include <vector>
 
 #include "common/assert.h"
@@ -14,6 +16,13 @@
 #include "common/logging.h"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <io.h>
 #include <share.h>
 #else
@@ -221,6 +230,9 @@ IOFile::IOFile(IOFile&& other) noexcept {
     std::swap(file_access_mode, other.file_access_mode);
     std::swap(file_type, other.file_type);
     std::swap(file, other.file);
+#ifdef _WIN32
+    std::swap(overlapped_handle, other.overlapped_handle);
+#endif
 }
 
 IOFile& IOFile::operator=(IOFile&& other) noexcept {
@@ -228,6 +240,9 @@ IOFile& IOFile::operator=(IOFile&& other) noexcept {
     std::swap(file_access_mode, other.file_access_mode);
     std::swap(file_type, other.file_type);
     std::swap(file, other.file);
+#ifdef _WIN32
+    std::swap(overlapped_handle, other.overlapped_handle);
+#endif
     return *this;
 }
 
@@ -257,6 +272,20 @@ void IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, File
         file = _wfsopen(path.c_str(), AccessModeToWStr(mode, type), ToWindowsFileShareFlag(flag));
     } else {
         _wfopen_s(&file, path.c_str(), AccessModeToWStr(mode, type));
+    }
+    if (file != nullptr && mode == FileAccessMode::Read && type == FileType::BinaryFile &&
+        (flag == FileShareFlag::ShareReadOnly || flag == FileShareFlag::ShareReadWrite)) {
+        const DWORD share =
+            flag == FileShareFlag::ShareReadWrite
+                ? (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                : (FILE_SHARE_READ | FILE_SHARE_DELETE);
+        const HANDLE ov = CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
+                                          FILE_FLAG_RANDOM_ACCESS,
+                                      nullptr);
+        if (ov != INVALID_HANDLE_VALUE) {
+            overlapped_handle = ov;
+        }
     }
 #elif __ANDROID__
     if (Android::IsContentUri(path)) {
@@ -295,6 +324,12 @@ void IOFile::Open(std::string_view path, FileAccessMode mode, FileType type, Fil
 }
 
 bool IOFile::Close() {
+#ifdef _WIN32
+    if (overlapped_handle != nullptr) {
+        CloseHandle(static_cast<HANDLE>(overlapped_handle));
+        overlapped_handle = nullptr;
+    }
+#endif
     if (!IsOpen()) {
         return true;
     }
@@ -319,6 +354,119 @@ bool IOFile::IsOpen() const {
 
 bool IOFile::HasError() const {
     return IsOpen() && std::ferror(file) != 0;
+}
+
+size_t IOFile::ReadAt(u64 offset, std::span<u8> data) const {
+    if (!IsOpen() || data.empty()) {
+        return 0;
+    }
+    const int fd = fileno(file);
+    if (fd < 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    constexpr u64 max_off = static_cast<u64>((std::numeric_limits<s64>::max)());
+    if (overlapped_handle != nullptr) {
+        struct ThreadOverlappedEvent {
+            HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ~ThreadOverlappedEvent() {
+                if (handle != nullptr) {
+                    CloseHandle(handle);
+                }
+            }
+        };
+        thread_local ThreadOverlappedEvent event;
+        if (event.handle != nullptr) {
+            const HANDLE ov_handle = static_cast<HANDLE>(overlapped_handle);
+            size_t total_read = 0;
+            while (total_read < data.size()) {
+                if (offset > max_off || total_read > max_off - offset) {
+                    break;
+                }
+                const u64 current_offset = offset + total_read;
+                OVERLAPPED overlapped{};
+                overlapped.Offset = static_cast<DWORD>(current_offset & 0xFFFFFFFFULL);
+                overlapped.OffsetHigh = static_cast<DWORD>(current_offset >> 32);
+                overlapped.hEvent = event.handle;
+                const DWORD to_read = static_cast<DWORD>(
+                    (std::min<size_t>)(data.size() - total_read, 0x40000000U));
+                DWORD bytes_read = 0;
+                if (!ReadFile(ov_handle, data.data() + total_read, to_read, &bytes_read,
+                              &overlapped)) {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_IO_PENDING) {
+                        if (!GetOverlappedResult(ov_handle, &overlapped, &bytes_read, TRUE)) {
+                            if (GetLastError() == ERROR_HANDLE_EOF) {
+                                total_read += bytes_read;
+                            }
+                            break;
+                        }
+                    } else {
+                        if (err == ERROR_HANDLE_EOF) {
+                            total_read += bytes_read;
+                        }
+                        break;
+                    }
+                }
+                if (bytes_read == 0) {
+                    break;
+                }
+                total_read += bytes_read;
+            }
+            return total_read;
+        }
+    }
+    const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (handle == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    size_t total_read = 0;
+    while (total_read < data.size()) {
+        if (offset > max_off || total_read > max_off - offset) {
+            break;
+        }
+        const u64 current_offset = offset + total_read;
+        OVERLAPPED overlapped{};
+        overlapped.Offset = static_cast<DWORD>(current_offset & 0xFFFFFFFFULL);
+        overlapped.OffsetHigh = static_cast<DWORD>(current_offset >> 32);
+        const DWORD to_read = static_cast<DWORD>(
+            (std::min<size_t>)(data.size() - total_read, 0x40000000U));
+        DWORD bytes_read = 0;
+        if (!ReadFile(handle, data.data() + total_read, to_read, &bytes_read, &overlapped)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) {
+                total_read += bytes_read;
+            }
+            break;
+        }
+        if (bytes_read == 0) {
+            break;
+        }
+        total_read += bytes_read;
+    }
+    return total_read;
+#else
+    constexpr u64 max_off = static_cast<u64>((std::numeric_limits<s64>::max)());
+    size_t total_read = 0;
+    while (total_read < data.size()) {
+        if (offset > max_off || total_read > max_off - offset) {
+            break;
+        }
+        const size_t chunk = (std::min<size_t>)(data.size() - total_read, 0x40000000U);
+        const ssize_t n = ::pread(fd, data.data() + total_read, chunk,
+                                  static_cast<off_t>(offset + total_read));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total_read += static_cast<size_t>(n);
+    }
+    return total_read;
+#endif
 }
 
 std::string IOFile::ReadString(size_t length) const {

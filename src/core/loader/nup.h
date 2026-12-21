@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "core/file_sys/nup_container.h"
 #include "core/loader/loader.h"
@@ -47,6 +48,8 @@ public:
     ResultStatus VerifyIntegrity(std::function<bool(size_t, size_t)> progress_callback) override;
 
     ResultStatus ReadRomFS(FileSys::VirtualFile& out_file) override;
+    ResultStatus ReadProgramRomFS(
+        std::unordered_map<u64, FileSys::VirtualFile>& out_files) override;
     bool IsRomFSUpdatable() const override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadProgramIds(std::vector<u64>& out_program_ids) override;
@@ -58,7 +61,7 @@ public:
     ResultStatus ReadNSOModules(Modules& modules) override;
     ResultStatus ReadMainBuildId(Core::System& system, std::array<u8, 0x20>& build_id) override;
 
-    std::optional<std::string> ReadContainerUpdateVersion() const;
+    std::optional<std::string> ReadContainerUpdateVersion() const override;
 
 private:
     std::unique_ptr<FileSys::NupContainer> nup;
@@ -66,7 +69,9 @@ private:
 
     std::unique_ptr<FileSys::NACP> nacp_file;
     FileSys::VirtualFile icon_file;
-    std::optional<std::size_t> embedded_program_package;
+    std::size_t boot_program_package{};
+    std::optional<std::size_t> boot_base_package;
+    std::string_view embedded_program_path;
     u64 base_title_id{};
     u64 upgrade_program_id{};
     std::string display_title;

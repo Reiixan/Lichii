@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -48,6 +49,11 @@ enum class PoolPartition : u32 {
 class ProgramMetadata {
 public:
     using KernelCapabilityDescriptors = std::vector<u32>;
+
+    /// The most kernel capability bytes Load accepts. Atmosphere's loader reads a whole NPDM into
+    /// a 0x8000-byte buffer and refuses a larger one (stratosphere/loader/source/ldr_meta.cpp,
+    /// MetaCacheBufferSize), so no NPDM it loads holds more; real ones hold a few hundred bytes.
+    static constexpr std::size_t MaxKernelCapabilityBytes = 0x8000;
 
     ProgramMetadata();
     ~ProgramMetadata();

@@ -86,6 +86,25 @@ FlyHighDialog::FlyHighDialog(QWidget* parent) : QDialog(parent) {
                                "are shown as they are instead of being interpolated."));
     Row(rows, tr("Keep HUD still"))->addWidget(protect_hud);
 
+    Divider(rows);
+    precise_motion = new Spotlight::ToggleSwitch;
+    precise_motion->setAccessibleName(tr("Precise motion"));
+    precise_motion->setChecked(Settings::values.frame_gen_flyhigh_precise_motion.GetValue());
+    precise_motion->setToolTip(tr("Refines fast motion above 1280 px wide on 800 lines instead of "
+                                  "400. Costs more GPU time per pair."));
+    Row(rows, tr("Precise motion"))->addWidget(precise_motion);
+
+#ifdef _WIN32
+    Divider(rows);
+    gpu_priority = new Spotlight::ToggleSwitch;
+    gpu_priority->setAccessibleName(tr("GPU priority"));
+    gpu_priority->setChecked(Settings::values.frame_gen_flyhigh_gpu_priority.GetValue());
+    gpu_priority->setToolTip(tr("Windows only: Lichii's GPU work goes ahead of other programs', so "
+                                "the generated frames reach the screen in time. Needs no "
+                                "administrator rights."));
+    Row(rows, tr("GPU priority"))->addWidget(gpu_priority);
+#endif
+
     auto* footer = new QHBoxLayout;
     footer->setContentsMargins(0, 6, 0, 0);
     footer->setSpacing(10);
@@ -111,6 +130,14 @@ void FlyHighDialog::Apply() {
     if (settings.frame_gen_flyhigh_protect_hud.GetValue() != protect_hud->isChecked()) {
         settings.frame_gen_flyhigh_protect_hud.SetValue(protect_hud->isChecked());
     }
+    if (settings.frame_gen_flyhigh_precise_motion.GetValue() != precise_motion->isChecked()) {
+        settings.frame_gen_flyhigh_precise_motion.SetValue(precise_motion->isChecked());
+    }
+#ifdef _WIN32
+    if (settings.frame_gen_flyhigh_gpu_priority.GetValue() != gpu_priority->isChecked()) {
+        settings.frame_gen_flyhigh_gpu_priority.SetValue(gpu_priority->isChecked());
+    }
+#endif
     if (settings.frame_gen_type.GetValue() != Settings::FrameGenType::FlyHigh) {
         settings.frame_gen_type.SetValue(Settings::FrameGenType::FlyHigh);
     }

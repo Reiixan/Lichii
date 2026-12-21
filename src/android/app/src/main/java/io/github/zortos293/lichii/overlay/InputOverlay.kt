@@ -79,6 +79,12 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     private lateinit var windowInsets: WindowInsets
 
     var layout = OverlayLayout.Landscape
+    var temporarilyHidden = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!inEditMode) refreshControls()
+        }
 
     // External listener for EmulationFragment joypad overlay auto-hide
     var touchEventListener: ((MotionEvent) -> Unit)? = null
@@ -106,10 +112,29 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                repeat(beforeLength.coerceAtLeast(0)) {
+                // The keyboard counts UTF-16 units (an emoji is two), while native removes one
+                // character, a whole surrogate pair, per KEYCODE_DEL, as for the hardware keyboard
+                // and keyboards that send DEL key events: one DEL per character deleted.
+                repeat(delsForUnitsBeforeCursor(imeEditable, beforeLength)) {
                     NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_DEL)
                 }
                 return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(
+                beforeLength: Int,
+                afterLength: Int
+            ): Boolean {
+                // Already in characters: one DEL each, as for deleteSurroundingText. Not clamped
+                // to the field, which can hold less than native (see delsForUnitsBefore). None
+                // when the field deletes nothing for an invalid surrogate pair in the range.
+                val (start, end) = deleteBounds(imeEditable)
+                if (codePointDeleteValid(imeEditable, start, beforeLength, end, afterLength)) {
+                    repeat(beforeLength.coerceAtLeast(0)) {
+                        NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_DEL)
+                    }
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
@@ -331,7 +356,11 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             }
         }
 
-        if (isActionUp && !isTouchInputConsumed(pointerId)) {
+        if (motionEvent == MotionEvent.ACTION_CANCEL) {
+            for (i in 0 until event.pointerCount) {
+                NativeInput.onTouchReleased(event.getPointerId(i))
+            }
+        } else if (isActionUp && !isTouchInputConsumed(pointerId)) {
             NativeInput.onTouchReleased(pointerId)
         }
 
@@ -372,6 +401,10 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
     }
 
     private fun onTouchWhileEditing(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            refreshControls()
+            return true
+        }
         val pointerIndex = event.actionIndex
         val fingerPositionX = event.getX(pointerIndex).toInt()
         val fingerPositionY = event.getY(pointerIndex).toInt()
@@ -799,13 +832,20 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             gamelessMode = true
         }
 
+        buttonBeingConfigured = null
+        dpadBeingConfigured = null
+        joystickBeingConfigured = null
+        hasMoved = false
+
         // Remove all the overlay buttons from the HashSet.
         overlayButtons.clear()
         overlayDpads.clear()
         overlayJoysticks.clear()
 
         // Add all the enabled overlay items back to the HashSet.
-        if (gamelessMode || BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()) {
+        if (inEditMode || gamelessMode ||
+            (!temporarilyHidden && BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean())
+        ) {
             addOverlayControls(layout)
         }
         invalidate()
@@ -845,7 +885,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             gamelessMode = false
         }
 
-        invalidate()
+        refreshControls()
     }
 
     fun isGamelessMode(): Boolean = gamelessMode
@@ -1027,23 +1067,16 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
         private fun getBitmap(context: Context, drawableId: Int, scale: Float): Bitmap {
             val vectorDrawable = ContextCompat.getDrawable(context, drawableId) as VectorDrawable
 
-            val bitmap = Bitmap.createBitmap(
-                (vectorDrawable.intrinsicWidth * scale).toInt(),
-                (vectorDrawable.intrinsicHeight * scale).toInt(),
-                Bitmap.Config.ARGB_8888
-            )
-
             val dm = context.resources.displayMetrics
-            val minScreenDimension = min(dm.widthPixels, dm.heightPixels)
-
-            val maxBitmapDimension = max(bitmap.width, bitmap.height)
-            val bitmapScale = scale * minScreenDimension / maxBitmapDimension
-
-            val scaledBitmap = Bitmap.createScaledBitmap(
-                bitmap,
-                (bitmap.width * bitmapScale).toInt(),
-                (bitmap.height * bitmapScale).toInt(),
-                true
+            val shortSide = min(dm.widthPixels, dm.heightPixels)
+            val reference = min(shortSide, max(dm.widthPixels, dm.heightPixels) / 2)
+            val width = vectorDrawable.intrinsicWidth
+            val height = vectorDrawable.intrinsicHeight
+            val bitmapScale = scale * reference / max(width, height)
+            val scaledBitmap = Bitmap.createBitmap(
+                (width * bitmapScale).toInt().coerceAtLeast(1),
+                (height * bitmapScale).toInt().coerceAtLeast(1),
+                Bitmap.Config.ARGB_8888
             )
 
             val canvas = Canvas(scaledBitmap)
@@ -1157,19 +1190,20 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             // Decide scale based on button preference ID and user preference
             var scale: Float = when (overlayControlData.id) {
                 OverlayControl.BUTTON_HOME.id,
-                OverlayControl.BUTTON_CAPTURE.id,
+                OverlayControl.BUTTON_CAPTURE.id -> 0.07f
+
                 OverlayControl.BUTTON_PLUS.id,
-                OverlayControl.BUTTON_MINUS.id -> 0.07f
+                OverlayControl.BUTTON_MINUS.id -> 0.116f
 
                 OverlayControl.BUTTON_L.id,
                 OverlayControl.BUTTON_R.id,
                 OverlayControl.BUTTON_ZL.id,
-                OverlayControl.BUTTON_ZR.id -> 0.26f
+                OverlayControl.BUTTON_ZR.id -> 0.184f
 
                 OverlayControl.BUTTON_STICK_L.id,
-                OverlayControl.BUTTON_STICK_R.id -> 0.155f
+                OverlayControl.BUTTON_STICK_R.id -> 0.116f
 
-                else -> 0.11f
+                else -> 0.121f
             }
             scale *= (IntSetting.OVERLAY_SCALE.getInt() + 50).toFloat()
             scale /= 100f
@@ -1244,7 +1278,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             val dpadData = overlayControlData.firstOrNull { it.id == OverlayControl.COMBINED_DPAD.id }
 
             // Decide scale based on button ID and user preference
-            var scale = 0.25f
+            var scale = 0.267f
             scale *= (IntSetting.OVERLAY_SCALE.getInt() + 50).toFloat()
             scale /= 100f
 
@@ -1322,7 +1356,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             val res = context.resources
 
             // Decide scale based on user preference
-            var scale = 0.3f
+            var scale = 0.267f
             scale *= (IntSetting.OVERLAY_SCALE.getInt() + 50).toFloat()
             scale /= 100f
 
@@ -1331,8 +1365,8 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
 
             // Initialize the InputOverlayDrawableJoystick.
             val bitmapOuter = getBitmap(context, resOuter, scale)
-            val bitmapInnerDefault = getBitmap(context, defaultResInner, 1.0f)
-            val bitmapInnerPressed = getBitmap(context, pressedResInner, 1.0f)
+            val bitmapInnerDefault = getBitmap(context, defaultResInner, scale * 0.56f)
+            val bitmapInnerPressed = getBitmap(context, pressedResInner, scale * 0.56f)
 
             // Get the minimum and maximum coordinates of the screen where the button can be placed.
             val min = windowSize.first
@@ -1342,7 +1376,6 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             // These were set in the input overlay configuration menu.
             val drawableX = (position.first * max.x + min.x).toInt()
             val drawableY = (position.second * max.y + min.y).toInt()
-            val outerScale = 1.66f
 
             // Now set the bounds for the InputOverlayDrawableJoystick.
             // This will dictate where on the screen (and the what the size) the InputOverlayDrawableJoystick will be.
@@ -1353,8 +1386,7 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                 drawableX + (outerSize / 2),
                 drawableY + (outerSize / 2)
             )
-            val innerRect =
-                Rect(0, 0, (outerSize / outerScale).toInt(), (outerSize / outerScale).toInt())
+            val innerRect = Rect(0, 0, bitmapInnerDefault.width, bitmapInnerDefault.height)
 
             // Send the drawableId to the joystick so it can be referenced when saving control position.
             val overlayDrawable = InputOverlayDrawableJoystick(

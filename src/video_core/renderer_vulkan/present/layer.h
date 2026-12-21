@@ -64,6 +64,18 @@ public:
                        const Tegra::FramebufferConfig& framebuffer,
                        const Layout::FramebufferLayout& layout, const HdrPresent& output);
 
+    /// The layer's image as it is sampled for an HDR frame, for a pass that converts and scales
+    /// it in one draw: its region (left, top, right, bottom, normalized; swapped edges flip it).
+    struct DirectSource {
+        VkImage image;
+        VkImageView image_view;
+        std::array<f32, 4> region;
+    };
+    [[nodiscard]] DirectSource PrepareDirectSource(const Device& device,
+                                                   RasterizerVulkan& rasterizer,
+                                                   size_t image_index,
+                                                   const Tegra::FramebufferConfig& framebuffer);
+
 private:
     void CreateDescriptorPool(const Device& device);
     void CreateDescriptorSets(const Device& device, VkDescriptorSetLayout layout);

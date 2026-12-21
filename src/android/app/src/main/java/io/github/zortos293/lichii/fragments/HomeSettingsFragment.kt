@@ -13,20 +13,20 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
+import androidx.core.view.updatePaddingRelative
 import androidx.documentfile.provider.DocumentFile
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
-import androidx.navigation.findNavController
 import androidx.navigation.fragment.findNavController
-import androidx.recyclerview.widget.GridLayoutManager
-import com.google.android.material.transition.MaterialSharedAxis
+import androidx.navigation.navOptions
+import androidx.recyclerview.widget.ConcatAdapter
 import io.github.zortos293.lichii.HomeNavigationDirections
 import io.github.zortos293.lichii.NativeLibrary
 import io.github.zortos293.lichii.R
@@ -34,9 +34,11 @@ import io.github.zortos293.lichii.LichiiApplication
 import io.github.zortos293.lichii.adapters.HomeSettingAdapter
 import io.github.zortos293.lichii.databinding.FragmentHomeSettingsBinding
 import io.github.zortos293.lichii.features.DocumentProvider
-import io.github.zortos293.lichii.features.fetcher.SpacingItemDecoration
 import io.github.zortos293.lichii.features.settings.model.Settings
+import io.github.zortos293.lichii.features.settings.ui.SettingsActivity
 import io.github.zortos293.lichii.features.settings.ui.SettingsSubscreen
+import io.github.zortos293.lichii.features.settings.ui.addSettingsDestination
+import io.github.zortos293.lichii.features.settings.ui.useSettingsMotion
 import io.github.zortos293.lichii.model.DriverViewModel
 import io.github.zortos293.lichii.model.HomeSetting
 import io.github.zortos293.lichii.model.HomeViewModel
@@ -45,7 +47,6 @@ import io.github.zortos293.lichii.utils.FileUtil
 import io.github.zortos293.lichii.utils.GpuDriverHelper
 import io.github.zortos293.lichii.utils.Log
 import io.github.zortos293.lichii.utils.LosslessScalingHelper
-import io.github.zortos293.lichii.utils.ViewUtils.updateMargins
 
 class HomeSettingsFragment : Fragment() {
     private var _binding: FragmentHomeSettingsBinding? = null
@@ -58,7 +59,7 @@ class HomeSettingsFragment : Fragment() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        reenterTransition = MaterialSharedAxis(MaterialSharedAxis.X, false)
+        useSettingsMotion(savedInstanceState != null)
     }
 
     override fun onCreateView(
@@ -74,84 +75,100 @@ class HomeSettingsFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         homeViewModel.setStatusBarShadeVisibility(visible = false)
         mainActivity = requireActivity() as MainActivity
-        binding.toolbarHomeSettings.setNavigationOnClickListener {
-            findNavController().popBackStack()
-        }
-        binding.toolbarHomeSettings.title = getString(R.string.preferences_settings)
+        binding.backButton.setOnClickListener { findNavController().popBackStack() }
+        binding.searchSettings.setOnClickListener { SettingsActivity.openSearch(requireContext()) }
 
-        val optionsList: MutableList<HomeSetting> = mutableListOf<HomeSetting>().apply {
+        val tablet = resources.getBoolean(R.bool.panorama_settings_tablet)
+        binding.searchLabel.isVisible = tablet
+        binding.homeSidebar.isVisible = tablet
+        val emulation = listOf(
+            HomeSetting(
+                R.string.preferences_graphics,
+                R.string.panorama_settings_graphics_summary,
+                R.drawable.panorama_settings_monitor,
+                { openSettings(Settings.MenuTag.SECTION_RENDERER) }
+            ),
+            HomeSetting(
+                R.string.preferences_system,
+                R.string.preferences_system_description,
+                R.drawable.panorama_settings_cpu,
+                { openSettings(Settings.MenuTag.SECTION_SYSTEM) }
+            ),
+            HomeSetting(
+                R.string.preferences_audio,
+                R.string.preferences_audio_description,
+                R.drawable.panorama_settings_audio,
+                { openSettings(Settings.MenuTag.SECTION_AUDIO) }
+            ),
+            HomeSetting(
+                R.string.gpu_driver_manager,
+                R.string.install_gpu_driver_description,
+                R.drawable.panorama_settings_gpu,
+                { openManager(SettingsSubscreen.DRIVER_MANAGER) },
+                details = driverViewModel.selectedDriverTitle
+            )
+        )
+        val app = listOf(
+            HomeSetting(
+                R.string.preferences_controls,
+                R.string.preferences_controls_description,
+                R.drawable.panorama_settings_controls,
+                { openSettings(Settings.MenuTag.SECTION_INPUT) }
+            ),
+            HomeSetting(
+                R.string.panorama_settings_appearance,
+                R.string.app_settings_description,
+                R.drawable.panorama_settings_palette,
+                { openSettings(Settings.MenuTag.SECTION_APP_SETTINGS) }
+            ),
+            HomeSetting(
+                R.string.profile_manager,
+                R.string.profile_manager_description,
+                R.drawable.panorama_settings_profile,
+                { openManager(SettingsSubscreen.PROFILE_MANAGER) }
+            ),
+            HomeSetting(
+                R.string.game_folders,
+                R.string.select_games_folder_description,
+                R.drawable.panorama_settings_folder,
+                { openManager(SettingsSubscreen.GAME_FOLDERS) }
+            )
+        )
+        val data = HomeSetting(
+            R.string.panorama_settings_manage_data,
+            R.string.manage_lichii_data_description,
+            R.drawable.panorama_settings_storage,
+            { openManager(SettingsSubscreen.INSTALLABLE) }
+        )
+        val about = HomeSetting(
+            R.string.about,
+            R.string.about_description,
+            R.drawable.ic_info_outline,
+            { openManager(SettingsSubscreen.ABOUT) }
+        )
+        val tools = buildList {
+            add(
+                HomeSetting(
+                    R.string.stats_overlay_options,
+                    R.string.stats_overlay_options_description,
+                    R.drawable.ic_frames,
+                    { openSettings(Settings.MenuTag.SECTION_PERFORMANCE_STATS) }
+                )
+            )
+            add(
+                HomeSetting(
+                    R.string.post_processing,
+                    R.string.post_processing_description,
+                    R.drawable.panorama_settings_layers,
+                    { openSettings(Settings.MenuTag.SECTION_POST_PROCESSING) }
+                )
+            )
             add(
                 HomeSetting(
                     R.string.advanced_settings,
                     R.string.settings_description,
                     R.drawable.ic_settings,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsActivity(
-                            null,
-                            Settings.MenuTag.SECTION_ROOT
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
-                )
-            )
-            add(
-                HomeSetting(
-                    R.string.app_settings,
-                    R.string.app_settings_description,
-                    R.drawable.ic_palette,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsActivity(
-                            null,
-                            Settings.MenuTag.SECTION_APP_SETTINGS
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
-                )
-            )
-            add(
-                HomeSetting(
-                    R.string.preferences_controls,
-                    R.string.preferences_controls_description,
-                    R.drawable.ic_controller,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsActivity(
-                            null,
-                            Settings.MenuTag.SECTION_INPUT
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
-                )
-            )
-            add(
-                HomeSetting(
-                    R.string.profile_manager,
-                    R.string.profile_manager_description,
-                    R.drawable.ic_account_circle,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                            SettingsSubscreen.PROFILE_MANAGER,
-                            null
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
-                )
-            )
-            add(
-                HomeSetting(
-                    R.string.gpu_driver_manager,
-                    R.string.install_gpu_driver_description,
-                    R.drawable.ic_build,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                            SettingsSubscreen.DRIVER_MANAGER,
-                            null
-                        )
-                        binding.root.findNavController().navigate(action)
-                    },
-                    { true },
-                    R.string.custom_driver_not_supported,
-                    R.string.custom_driver_not_supported_description,
-                    driverViewModel.selectedDriverTitle
+                    { openSettings(Settings.MenuTag.SECTION_ROOT) }
                 )
             )
             if (GpuDriverHelper.isAdrenoGpu()) {
@@ -160,47 +177,17 @@ class HomeSettingsFragment : Fragment() {
                         R.string.freedreno_settings_title,
                         R.string.gpu_driver_settings,
                         R.drawable.ic_graphics,
-                        {
-                            val action =
-                                HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                                    SettingsSubscreen.FREEDRENO_SETTINGS,
-                                    null
-                                )
-                            binding.root.findNavController().navigate(action)
-                        }
+                        { openManager(SettingsSubscreen.FREEDRENO_SETTINGS) }
                     )
                 )
             }
             add(
                 HomeSetting(
-                    R.string.post_processing,
-                    R.string.post_processing_description,
-                    R.drawable.ic_post_processing,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsActivity(
-                            null,
-                            Settings.MenuTag.SECTION_POST_PROCESSING
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
-                )
-            )
-            add(
-                HomeSetting(
                     R.string.lossless_scaling,
                     R.string.lossless_scaling_description,
                     R.drawable.ic_duck,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                            SettingsSubscreen.LOSSLESS_MANAGER,
-                            null
-                        )
-                        binding.root.findNavController().navigate(action)
-                    },
-                    { true },
-                    0,
-                    0,
-                    LosslessScalingHelper.statusText
+                    { openManager(SettingsSubscreen.LOSSLESS_MANAGER) },
+                    details = LosslessScalingHelper.statusText
                 )
             )
             add(
@@ -218,44 +205,10 @@ class HomeSettingsFragment : Fragment() {
                     R.string.applets,
                     R.string.applets_description,
                     R.drawable.ic_applet,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                            SettingsSubscreen.APPLET_LAUNCHER,
-                            null
-                        )
-                        binding.root.findNavController().navigate(action)
-                    },
+                    { openManager(SettingsSubscreen.APPLET_LAUNCHER) },
                     { NativeLibrary.isFirmwareAvailable() },
                     R.string.applets_error_firmware,
                     R.string.applets_error_description
-                )
-            )
-            add(
-                HomeSetting(
-                    R.string.manage_lichii_data,
-                    R.string.manage_lichii_data_description,
-                    R.drawable.ic_install,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                            SettingsSubscreen.INSTALLABLE,
-                            null
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
-                )
-            )
-            add(
-                HomeSetting(
-                    R.string.manage_game_folders,
-                    R.string.select_games_folder_description,
-                    R.drawable.ic_add,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                            SettingsSubscreen.GAME_FOLDERS,
-                            null
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
                 )
             )
             add(
@@ -316,7 +269,7 @@ class HomeSettingsFragment : Fragment() {
                 HomeSetting(
                     R.string.open_user_folder,
                     R.string.open_user_folder_description,
-                    R.drawable.ic_folder_open,
+                    R.drawable.panorama_settings_folder,
                     { openFileManager() }
                 )
             )
@@ -331,40 +284,44 @@ class HomeSettingsFragment : Fragment() {
                     }
                 )
             )
-            add(
-                HomeSetting(
-                    R.string.about,
-                    R.string.about_description,
-                    R.drawable.ic_info_outline,
-                    {
-                        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(
-                            SettingsSubscreen.ABOUT,
-                            null
-                        )
-                        binding.root.findNavController().navigate(action)
-                    }
-                )
-            )
+            if (!tablet) add(about)
         }
 
-        binding.homeSettingsList.apply {
-            layoutManager =
-                GridLayoutManager(requireContext(), resources.getInteger(R.integer.grid_columns))
-            adapter = HomeSettingAdapter(
-                requireActivity() as AppCompatActivity,
-                viewLifecycleOwner,
-                optionsList
-            )
-            val spacing = resources.getDimensionPixelSize(R.dimen.spacing_small)
-            addItemDecoration(SpacingItemDecoration(spacing))
+        val groups = ConcatAdapter()
+        fun group(heading: Int, items: List<HomeSetting>) {
+            groups.addAdapter(HomeSettingAdapter(mainActivity, viewLifecycleOwner, items, heading))
         }
 
+        group(R.string.panorama_settings_emulation, emulation)
+        if (tablet) {
+            binding.homeDestinations.addSettingsDestination(
+                R.string.panorama_settings_emulation,
+                R.drawable.panorama_settings_controls,
+                selected = true
+            ) { binding.homeSettingsList.scrollToPosition(0) }
+            for (item in app + data + about) {
+                binding.homeDestinations.addSettingsDestination(item.titleId, item.iconId, onClick = item.onClick)
+            }
+            binding.homeSettingsList.updatePaddingRelative(
+                start = resources.getDimensionPixelSize(R.dimen.panorama_settings_gap)
+            )
+        } else {
+            group(R.string.panorama_settings_app, app)
+            group(R.string.panorama_settings_management, listOf(data))
+        }
+        group(R.string.panorama_settings_tools, tools)
+        binding.homeSettingsList.adapter = groups
         setInsets()
     }
 
-    override fun onStart() {
-        super.onStart()
-        exitTransition = null
+    private fun openSettings(tag: Settings.MenuTag) {
+        val action = HomeNavigationDirections.actionGlobalSettingsActivity(null, tag)
+        findNavController().navigate(action, navOptions { launchSingleTop = true })
+    }
+
+    private fun openManager(destination: SettingsSubscreen) {
+        val action = HomeNavigationDirections.actionGlobalSettingsSubscreenActivity(destination, null)
+        findNavController().navigate(action, navOptions { launchSingleTop = true })
     }
 
     override fun onResume() {
@@ -537,21 +494,15 @@ class HomeSettingsFragment : Fragment() {
 
     private fun setInsets() =
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, windowInsets ->
-            val barInsets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val cutoutInsets = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
-
-            binding.appbarHomeSettings.updateMargins(
-                left = barInsets.left + cutoutInsets.left,
-                right = barInsets.right + cutoutInsets.right
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
-
-            binding.scrollViewSettings.updatePadding(
-                bottom = barInsets.bottom
-            )
-
-            binding.homeSettingsList.updatePadding(
-                left = barInsets.left + cutoutInsets.left,
-                right = barInsets.right + cutoutInsets.right
+            val margin = resources.getDimensionPixelSize(R.dimen.panorama_settings_margin)
+            binding.root.updatePadding(
+                left = margin + insets.left,
+                top = insets.top,
+                right = margin + insets.right,
+                bottom = insets.bottom
             )
 
             windowInsets

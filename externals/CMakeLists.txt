@@ -157,8 +157,9 @@ if (ENABLE_LIBUSB)
     add_subdirectory(libusb)
 endif()
 
-# The prebuilt Windows SDL3 has no libusb, which SDL's Switch 2 controller driver needs
-if (MSVC AND ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3)
+# The prebuilt SDL3 lacks the raw Switch 2 rumble path and, on Windows, libusb too.
+# Linux needs the libusb enumeration fix even without RenHDrum (#3350).
+if (ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3 AND (MSVC OR LINUX))
     message(STATUS "Building SDL3 with libusb for Switch 2 controllers")
     AddJsonPackage(NAME sdl3 FORCE_BUNDLED_PACKAGE ON OPTIONS
         "SDL_SHARED OFF"

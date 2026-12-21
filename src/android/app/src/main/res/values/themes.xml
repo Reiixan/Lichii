@@ -2,12 +2,17 @@
 <resources>
 
     <style name="Theme.Lichii.Splash.Main" parent="Theme.SplashScreen">
-        <item name="windowSplashScreenBackground">@color/eden_background</item>
-        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_lichii_splash</item>
-        <item name="postSplashScreenTheme">@style/Theme.Lichii.Main</item>
+        <item name="windowSplashScreenBackground">@color/panorama_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/panorama_splash</item>
+        <item name="postSplashScreenTheme">@style/Theme.Lichii.Panorama</item>
+        <item name="android:statusBarColor">@color/panorama_background</item>
+        <item name="android:navigationBarColor">@color/panorama_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
     </style>
 
     <style name="Theme.Lichii.Main" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/panorama_background</item>
         <item name="colorError">@color/lichii_error</item>
         <item name="colorErrorContainer">@color/lichii_errorContainer</item>
         <item name="colorOnError">@color/lichii_onError</item>
@@ -27,54 +32,40 @@
         <item name="popupMenuStyle">@style/LichiiPopupMenu</item>
     </style>
 
-    <style name="Theme.Eden.Main" parent="Theme.Material3.DayNight.NoActionBar">
-        <!-- Primary colors -->
-        <item name="colorPrimary">@color/eden_primary</item>
-        <item name="colorOnPrimary">@color/eden_on_primary</item>
-        <item name="colorPrimaryContainer">@color/eden_primary_variant</item>
-        <item name="colorOnPrimaryContainer">@color/eden_on_primary</item>
-        <!-- Secondary colors -->
-        <item name="colorSecondary">@color/eden_secondary</item>
-        <item name="colorOnSecondary">@color/eden_on_secondary</item>
-        <item name="colorSecondaryContainer">@color/eden_secondary_variant</item>
-        <item name="colorOnSecondaryContainer">@color/eden_on_secondary</item>
-        <!-- Tertiary colors -->
-        <item name="colorTertiary">@color/eden_accent_purple</item>
-        <item name="colorOnTertiary">@color/eden_on_primary</item>
-        <item name="colorTertiaryContainer">@color/eden_accent_blue</item>
-        <item name="colorOnTertiaryContainer">@color/eden_on_primary</item>
-        <!-- Background and surface -->
-        <item name="android:colorBackground">@color/eden_background</item>
-        <item name="colorOnBackground">@color/eden_on_background</item>
-        <item name="colorSurface">@color/eden_surface</item>
-        <item name="colorOnSurface">@color/eden_on_surface</item>
-        <item name="colorSurfaceVariant">@color/eden_surface_variant</item>
-        <item name="colorOnSurfaceVariant">@color/eden_on_surface</item>
-        <!-- Outline and borders -->
-        <item name="colorOutline">@color/eden_border</item>
-        <item name="colorOutlineVariant">@color/eden_border_light</item>
-        <!-- Error colors -->
-        <item name="colorError">@color/eden_error</item>
-        <item name="colorErrorContainer">@color/eden_error</item>
-        <item name="colorOnError">@color/eden_on_primary</item>
-        <item name="colorOnErrorContainer">@color/eden_on_primary</item>
-        <!-- System UI -->
+    <style name="Theme.Lichii.Panorama" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/panorama_background</item>
+        <item name="android:colorBackground">@color/panorama_background</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
-        <!-- Other theme attributes -->
-        <item name="android:shadowColor">@color/eden_overlay</item>
-        <item name="sliderStyle">@style/EdenSlider</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
-        <!-- Material dialog theme -->
-        <item name="materialAlertDialogTheme">@style/EdenMaterialDialog</item>
-        <!-- Popup menu theme -->
-        <item name="popupMenuStyle">@style/EdenPopupMenu</item>
-        <item name="android:textColorPrimary">@color/eden_on_background</item>
-        <item name="android:itemTextAppearance">@style/TextAppearance.Material3.BodyLarge</item>
+        <item name="colorSurface">@color/panorama_background</item>
+        <item name="colorSurfaceContainerLow">@color/panorama_surface</item>
+        <item name="colorSurfaceContainer">@color/panorama_settings_panel</item>
+        <item name="colorSurfaceContainerHigh">@color/panorama_raised</item>
+        <item name="colorSurfaceContainerHighest">@color/panorama_raised</item>
+        <item name="colorSurfaceVariant">@color/panorama_raised</item>
+        <item name="colorOnBackground">@color/panorama_text</item>
+        <item name="colorOnSurface">@color/panorama_text</item>
+        <item name="colorOnSurfaceVariant">@color/panorama_settings_secondary</item>
+        <item name="colorPrimary">@color/panorama_accent</item>
+        <item name="colorOnPrimary">@color/panorama_on_accent</item>
+        <item name="colorPrimaryContainer">@color/panorama_raised</item>
+        <item name="colorOnPrimaryContainer">@color/panorama_accent</item>
+        <item name="colorSecondary">@color/panorama_accent</item>
+        <item name="colorOnSecondary">@color/panorama_on_accent</item>
+        <item name="colorSecondaryContainer">@color/panorama_raised</item>
+        <item name="colorOnSecondaryContainer">@color/panorama_text</item>
+        <item name="colorOutline">@color/panorama_muted</item>
+        <item name="colorOutlineVariant">@color/panorama_outline</item>
+        <item name="android:textColorPrimary">@color/panorama_text</item>
+        <item name="android:textColorSecondary">@color/panorama_settings_secondary</item>
+        <item name="materialAlertDialogTheme">@style/PanoramaDialog</item>
+        <item name="popupMenuStyle">@style/LichiiPopupMenu</item>
+        <item name="sliderStyle">@style/LichiiSlider</item>
     </style>
 
     <style name="Theme.Lichii.Main.Blue" parent="Theme.Lichii.Main">

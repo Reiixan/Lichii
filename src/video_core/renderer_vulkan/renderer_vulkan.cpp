@@ -530,8 +530,18 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
         framebuffers, renderer_settings.screenshot_layer_stack, screenshot_layer_scratch);
 
     const auto& layout{renderer_settings.screenshot_framebuffer_layout};
-    const auto dst_buffer = RenderToBuffer(screenshot_layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
-                                           layout.width * layout.height * 4);
+    const u32 max_dim = device.GetPhysical().GetProperties().limits.maxImageDimension2D;
+    if (layout.width == 0 || layout.height == 0 || layout.width > max_dim ||
+        layout.height > max_dim) {
+        LOG_ERROR(Render_Vulkan,
+                  "Screenshot dimensions {}x{} exceed maxImageDimension2D ({}); skipping",
+                  layout.width, layout.height, max_dim);
+        renderer_settings.screenshot_requested = false;
+        return;
+    }
+    const auto dst_buffer = RenderToBuffer(
+        screenshot_layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
+        static_cast<VkDeviceSize>(layout.width) * static_cast<VkDeviceSize>(layout.height) * 4);
 
     std::memcpy(renderer_settings.screenshot_bits, dst_buffer.Mapped().data(),
                 dst_buffer.Mapped().size());

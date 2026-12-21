@@ -119,7 +119,7 @@
     </layout>
    </item>
    <item>
-    <widget class="QTreeView" name="room_list">
+    <widget class="LobbyRoomView" name="room_list">
      <property name="frameShape">
       <enum>QFrame::NoFrame</enum>
      </property>
@@ -154,6 +154,13 @@
    </item>
   </layout>
  </widget>
+ <customwidgets>
+  <customwidget>
+   <class>LobbyRoomView</class>
+   <extends>QTreeView</extends>
+   <header>lichii/multiplayer/lobby_room_view.h</header>
+  </customwidget>
+ </customwidgets>
  <resources/>
  <connections/>
 </ui>

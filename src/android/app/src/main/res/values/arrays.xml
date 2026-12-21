@@ -81,7 +81,6 @@
         <item>0</item>
         <item>7</item>
         <item>14</item>
-        <item>15</item>
         <item>9</item>
         <item>10</item>
         <item>15</item>
@@ -229,23 +228,15 @@
     </integer-array>
 
     <string-array name="rendererScreenLayoutNames">
-        <item>@string/screen_layout_auto</item>
         <item>@string/screen_layout_sensor_landscape</item>
         <item>@string/screen_layout_landscape</item>
         <item>@string/screen_layout_reverse_landscape</item>
-        <item>@string/screen_layout_sensor_portrait</item>
-        <item>@string/screen_layout_portrait</item>
-        <item>@string/screen_layout_reverse_portrait</item>
     </string-array>
 
     <integer-array name="rendererScreenLayoutValues">
-        <item>0</item>
         <item>5</item>
         <item>1</item>
         <item>2</item>
-        <item>6</item>
-        <item>4</item>
-        <item>3</item>
     </integer-array>
 
     <string-array name="rendererAspectRatioNames">
@@ -253,6 +244,7 @@
         <item>@string/ratio_force_four_three</item>
         <item>@string/ratio_force_twenty_one_nine</item>
         <item>@string/ratio_force_sixteen_ten</item>
+        <item>@string/ratio_force_thirty_two_nine</item>
         <item>@string/ratio_stretch</item>
     </string-array>
 
@@ -261,6 +253,7 @@
         <item>1</item>
         <item>2</item>
         <item>3</item>
+        <item>5</item>
         <item>4</item>
     </integer-array>
 
@@ -273,11 +266,11 @@
         <item>@string/scaling_filter_scale_force</item>
         <item>@string/scaling_filter_fsr</item>
         <item>@string/scaling_filter_area</item>
-        <item>@string/scaling_filter_mmpx</item>
         <item>@string/scaling_filter_zero_tangent</item>
         <item>@string/scaling_filter_bspline</item>
         <item>@string/scaling_filter_mitchell</item>
         <item>@string/scaling_filter_spline1</item>
+        <item>@string/scaling_filter_mmpx</item>
         <item>@string/scaling_filter_sgsr</item>
         <item>@string/scaling_filter_sgsr_edge</item>
         <item>@string/scaling_filter_fsr3</item>
@@ -467,7 +460,6 @@
         <item>13</item>
         <item>14</item>
         <item>15</item>
-        <item>15</item>
         <item>16</item>
         <item>17</item>
         <item>18</item>
@@ -477,6 +469,7 @@
         <item>22</item>
         <item>23</item>
         <item>24</item>
+        <item>25</item>
     </integer-array>
 
     <string-array name="outputEngineEntries">
@@ -578,7 +571,6 @@
         <item>1</item>
         <item>2</item>
         <item>3</item>
-        <item>4</item>
     </integer-array>
 
 

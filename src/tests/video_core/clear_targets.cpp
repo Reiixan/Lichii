@@ -11,9 +11,11 @@ namespace {
 
 using Tegra::Engines::Maxwell3D;
 using VideoCommon::ClearAnySlot;
+using VideoCommon::ClearCoversTarget;
 using VideoCommon::ClearDepthSlot;
 using VideoCommon::ClearWritesFirstLayer;
 using VideoCommon::ClearWritesTarget;
+using VideoCommon::RenderAreaCoversTarget;
 using VideoCore::Surface::PixelFormat;
 
 constexpr GPUVAddr ColorAddress = 0x100000;
@@ -150,4 +152,72 @@ TEST_CASE("A clear writes a target's first layer only from layer 0 and with a la
     CHECK_FALSE(ClearWritesFirstLayer(*regs, 0));
     regs->clear_surface.layer.Assign(1);
     CHECK_FALSE(ClearWritesFirstLayer(*regs, 1));
+}
+
+TEST_CASE("A clear covers a target only if no scissor, clear rect or clip narrows it",
+          "[video_core][texture_cache][zero_clear]") {
+    const auto regs = BoundTargets();
+    ClearColor(*regs, 0);
+    regs->surface_clip.width.Assign(1536);
+    regs->surface_clip.height.Assign(1408);
+    // No scissor in use: the whole 1536x1408 target.
+    CHECK(ClearCoversTarget(*regs, 1536, 1408));
+    // A smaller surface clip limits the clear to a 1280x720 corner, with or without a scissor.
+    regs->surface_clip.width.Assign(1280);
+    CHECK_FALSE(ClearCoversTarget(*regs, 1536, 1408));
+    regs->surface_clip.width.Assign(1536);
+    regs->surface_clip.height.Assign(720);
+    CHECK_FALSE(ClearCoversTarget(*regs, 1536, 1408));
+    regs->surface_clip.height.Assign(1408);
+
+    regs->clear_control.use_scissor.Assign(1);
+    // The scissor is used but off.
+    CHECK(ClearCoversTarget(*regs, 1536, 1408));
+
+    auto& scissor = regs->scissor_test[0];
+    scissor.enable = 1;
+    scissor.min_x.Assign(0);
+    scissor.max_x.Assign(1536);
+    scissor.min_y.Assign(0);
+    scissor.max_y.Assign(1408);
+    CHECK(ClearCoversTarget(*regs, 1536, 1408));
+    // One row or column short of the target.
+    scissor.max_y.Assign(1407);
+    CHECK_FALSE(ClearCoversTarget(*regs, 1536, 1408));
+    scissor.max_y.Assign(1408);
+    scissor.min_x.Assign(1);
+    CHECK_FALSE(ClearCoversTarget(*regs, 1536, 1408));
+    scissor.min_x.Assign(0);
+
+    // Lower left origin: rows 0..1408 of a 1500-row surface clip are rows 92..1500, which miss
+    // the target's first 92 rows.
+    regs->window_origin.mode.Assign(Maxwell3D::Regs::WindowOrigin::Mode::LowerLeft);
+    regs->surface_clip.height.Assign(1500);
+    CHECK_FALSE(ClearCoversTarget(*regs, 1536, 1408));
+    regs->surface_clip.height.Assign(1408);
+    CHECK(ClearCoversTarget(*regs, 1536, 1408));
+
+    // A clear rect or the viewport clip is never counted as covering.
+    regs->clear_control.use_clear_rect.Assign(1);
+    CHECK_FALSE(ClearCoversTarget(*regs, 1536, 1408));
+    regs->clear_control.use_clear_rect.Assign(0);
+    regs->clear_control.use_viewport_clip0.Assign(1);
+    CHECK_FALSE(ClearCoversTarget(*regs, 1536, 1408));
+}
+
+TEST_CASE("A clear's host render area covers a target only if it spans the scaled target",
+          "[video_core][texture_cache][zero_clear]") {
+    // A 1280x720 attachment bound with a 1536x1408 target narrows the render area: its clear
+    // reaches a corner, and zeroing all 17 MB under the target would be wrong.
+    CHECK_FALSE(RenderAreaCoversTarget(1280, 720, 1536, 1408, 1, 0));
+    CHECK(RenderAreaCoversTarget(1536, 1408, 1536, 1408, 1, 0));
+    CHECK_FALSE(RenderAreaCoversTarget(1535, 1408, 1536, 1408, 1, 0));
+    CHECK_FALSE(RenderAreaCoversTarget(1536, 1407, 1536, 1408, 1, 0));
+    // Rescaled: the render area is in host pixels, (size * up_scale) >> down_shift.
+    CHECK(RenderAreaCoversTarget(3072, 2816, 1536, 1408, 2, 0));
+    CHECK_FALSE(RenderAreaCoversTarget(3071, 2816, 1536, 1408, 2, 0));
+    CHECK(RenderAreaCoversTarget(768, 704, 1536, 1408, 1, 1));
+    CHECK_FALSE(RenderAreaCoversTarget(768, 703, 1536, 1408, 1, 1));
+    CHECK(RenderAreaCoversTarget(2304, 2112, 1536, 1408, 3, 1));
+    CHECK_FALSE(RenderAreaCoversTarget(2303, 2112, 1536, 1408, 3, 1));
 }

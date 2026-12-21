@@ -165,6 +165,12 @@ std::optional<Service::PSC::Time::LocationName> TimeZoneBinary::GetConfiguredLoc
         return configured;
     }
     if (isolated_system_data) {
+        for (const std::string_view fallback_name : {"UTC", "GMT"}) {
+            const auto fallback = to_location(fallback_name);
+            if (IsValid(fallback)) {
+                return fallback;
+            }
+        }
         return std::nullopt;
     }
     const auto fallback = to_location(Common::TimeZone::FindSystemTimeZone());

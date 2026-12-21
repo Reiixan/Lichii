@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <mutex>
 #include <optional>
@@ -12,6 +13,21 @@
 #include "common/common_types.h"
 
 namespace Vulkan {
+
+constexpr std::array<VkFormat, 2> SwapchainViewFormats(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+        return {format, VK_FORMAT_R8G8B8A8_SRGB};
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        return {format, VK_FORMAT_R8G8B8A8_UNORM};
+    case VK_FORMAT_B8G8R8A8_UNORM:
+        return {format, VK_FORMAT_B8G8R8A8_SRGB};
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return {format, VK_FORMAT_B8G8R8A8_UNORM};
+    default:
+        return {format, VK_FORMAT_UNDEFINED};
+    }
+}
 
 /// How long vkAcquireNextImageKHR may block. A display that was torn down or changed (a streamed
 /// session ending, a virtual display going away) can leave an acquire with an infinite timeout

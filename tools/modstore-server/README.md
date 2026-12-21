@@ -1,7 +1,11 @@
 # Lichii Mod Store server
 
 This standalone service serves a moderated catalog from SQLite and a directory of
-local files. The server does not fetch or proxy third-party files or previews.
+local files. The server does not fetch, proxy or rehost third-party files or
+previews. With `MODSTORE_GAMEBANANA_REFRESH` set (Compose uses `6h`), it reads
+each GameBanana listing's public file metadata from `gamebanana.com/apiv11`, one
+request a second, so file links stay current when authors replace or archive
+files. Archived, withdrawn and unscanned files are dropped from the listing.
 There is no public upload or account system.
 See [API.md](API.md) for the Qt contract and private admin routes.
 

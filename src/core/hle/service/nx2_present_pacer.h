@@ -10,6 +10,56 @@
 
 namespace Service {
 
+inline constexpr std::uint64_t Nx2DisplayCapability120Hz = 1ULL << 1;
+
+[[nodiscard]] constexpr std::uint32_t Nx2DisplayRefreshRateHz(
+    bool capability_120hz, bool allow_120hz, bool online_locked, std::uint32_t fps_limit,
+    std::uint32_t host_frame_rate_cap, std::uint32_t configured_vsync_hz = 60) {
+    if (!capability_120hz || !allow_120hz || online_locked) {
+        return 60;
+    }
+    if (configured_vsync_hz != 60 && configured_vsync_hz < 120) {
+        return 60;
+    }
+    if (fps_limit != 0 && fps_limit < 120) {
+        return 60;
+    }
+    if (host_frame_rate_cap != 0 && host_frame_rate_cap < 120) {
+        return 60;
+    }
+    return 120;
+}
+
+[[nodiscard]] constexpr std::uint32_t Nx2DisplayRefreshRateWireMode(
+    std::uint32_t display_refresh_hz) {
+    return display_refresh_hz == 120 ? 2U : 1U;
+}
+
+[[nodiscard]] constexpr std::uint32_t Nx2EffectiveVsyncRateHz(
+    std::uint32_t configured_vsync_hz, std::uint32_t display_refresh_hz, bool online_locked) {
+    return !online_locked && configured_vsync_hz == 60 ? display_refresh_hz : configured_vsync_hz;
+}
+
+[[nodiscard]] constexpr std::chrono::nanoseconds Nx2PacedVblankInterval(
+    std::uint32_t swap_interval, std::uint32_t requested_refresh_hz,
+    std::uint32_t display_refresh_hz, std::uint32_t speed_percent) {
+    const std::int64_t requested_ns =
+        100'000'000'000LL * swap_interval / requested_refresh_hz / speed_percent;
+    const std::int64_t display_floor_ns =
+        100'000'000'000LL / display_refresh_hz / speed_percent;
+    return std::chrono::nanoseconds{(std::max)(requested_ns, display_floor_ns)};
+}
+
+[[nodiscard]] constexpr std::int64_t Nx2RequestedFrameDurationUs(
+    std::uint32_t swap_interval, std::uint32_t requested_refresh_hz) {
+    return 1'000'000LL * swap_interval / requested_refresh_hz;
+}
+
+[[nodiscard]] constexpr std::int64_t Nx2RealTimeSpeedPercent(std::int64_t requested_us,
+                                                             std::int64_t actual_frame_us) {
+    return actual_frame_us > 0 ? requested_us * 100 / actual_frame_us : 0;
+}
+
 /**
  * Returns the interval between paced presents: the vblank the game asked for, lengthened when an
  * explicit FPS limit is below the rate that vblank allows.

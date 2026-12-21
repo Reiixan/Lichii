@@ -680,9 +680,20 @@ TEST_CASE("A cached environment tells when the translator asked for a value it l
                 // Code outside the record is not a missing value: a live environment fails too.
                 REQUIRE_THROWS_AS(static_cast<void>(env.ReadInstruction(0x1000)),
                                   Shader::LogicError);
+                bool missing_value = false;
+                try {
+                    static_cast<void>(env.ReadInstruction(0x1000));
+                } catch (const VideoCommon::MissingRecordedValue&) {
+                    missing_value = true;
+                } catch (const Shader::LogicError&) {
+                }
+                REQUIRE_FALSE(missing_value);
                 REQUIRE_FALSE(env.LacksRecordedValue(ReadProperties));
-                REQUIRE_THROWS_AS(lookup(env), Shader::LogicError);
+                REQUIRE_FALSE(env.AskedMissingValue());
+                // Its own type, which pipeline creation neither dumps nor logs as an error
+                REQUIRE_THROWS_AS(lookup(env), VideoCommon::MissingRecordedValue);
                 REQUIRE(env.LacksRecordedValue(ReadProperties));
+                REQUIRE(env.AskedMissingValue());
                 loaded = true;
             });
         REQUIRE(loaded);
@@ -697,6 +708,8 @@ TEST_CASE("A missing value is conclusive where the record was made, or for an ol
     AppendOlderPipeline(path, 2);
     std::vector<bool> lacks_here;
     std::vector<bool> lacks_elsewhere;
+    std::vector<bool> conclusive_here;
+    std::vector<bool> conclusive_elsewhere;
     VideoCommon::LoadPipelines(
         {}, path, VideoCommon::VulkanPipelineCacheVersion,
         [](std::ifstream&, VideoCommon::FileEnvironment) { FAIL("Unexpected compute record"); },
@@ -706,13 +719,25 @@ TEST_CASE("A missing value is conclusive where the record was made, or for an ol
             auto& env = envs.front();
             REQUIRE(env.ReadCbufValue(1, 16) == 0x1357);
             // The read properties are not a value translation can read.
-            REQUIRE_THROWS_AS(static_cast<void>(env.ReadCbufValue(~0U, 0)), Shader::LogicError);
+            try {
+                static_cast<void>(env.ReadCbufValue(~0U, 0));
+                FAIL("A missing value was read");
+            } catch (const VideoCommon::MissingRecordedValue& missing) {
+                // Pipeline creation decides from the exception what the load decides from the
+                // environment: whether to report the record as kept for another host.
+                conclusive_here.push_back(missing.ConclusiveFor(ReadProperties));
+                conclusive_elsewhere.push_back(missing.ConclusiveFor(ReadProperties ^ 1));
+            }
             lacks_here.push_back(env.LacksRecordedValue(ReadProperties));
             lacks_elsewhere.push_back(env.LacksRecordedValue(ReadProperties ^ 1));
+            // Wherever it was made: a compute record kept although it lacks one is reported.
+            REQUIRE(env.AskedMissingValue());
         });
     // Another host's translation can read other values: its record may hold all of them.
     REQUIRE(lacks_here == std::vector<bool>{true, true});
     REQUIRE(lacks_elsewhere == std::vector<bool>{false, true});
+    REQUIRE(conclusive_here == lacks_here);
+    REQUIRE(conclusive_elsewhere == lacks_elsewhere);
 }
 
 TEST_CASE("Removing pipelines keeps every other byte of the cache",

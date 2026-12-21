@@ -373,6 +373,16 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
     }
     VkResult result = huge ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                            : vmaCreateImage(allocator, &ci, &image_ci, &handle, &allocation, &alloc_info);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !huge) {
+        std::function<bool()> reclaim;
+        {
+            std::scoped_lock lk{image_reclaim_mutex};
+            reclaim = image_reclaim_callback;
+        }
+        if (reclaim && reclaim()) {
+            result = vmaCreateImage(allocator, &ci, &image_ci, &handle, &allocation, &alloc_info);
+        }
+    }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !huge && !scratch) {
         // Over the device memory budget (Switch 2 titles fill 8 GB cards): let the driver page
         // it out rather than failing the draw and aborting.

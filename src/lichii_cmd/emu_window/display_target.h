@@ -38,4 +38,55 @@ inline std::optional<int> ParseDisplayIndex(std::string_view text) {
     return static_cast<int>(value);
 }
 
+struct WindowSize {
+    int width;
+    int height;
+};
+
+// Fits a window of the given size inside an area (a display's usable bounds) without changing
+// its aspect ratio. A window that already fits, and an area with no usable size, come back
+// unchanged. The result is never smaller than 1x1.
+inline WindowSize FitWindowToArea(int width, int height, int area_width, int area_height) {
+    if (width <= 0 || height <= 0 || area_width <= 0 || area_height <= 0) {
+        return {width, height};
+    }
+    if (width <= area_width && height <= area_height) {
+        return {width, height};
+    }
+    // Compare area_width / width against area_height / height without floating point.
+    if (static_cast<long long>(area_width) * height <=
+        static_cast<long long>(area_height) * width) {
+        const int fitted = static_cast<int>(static_cast<long long>(height) * area_width / width);
+        return {area_width, fitted < 1 ? 1 : fitted};
+    }
+    const int fitted = static_cast<int>(static_cast<long long>(width) * area_height / height);
+    return {fitted < 1 ? 1 : fitted, area_height};
+}
+
+struct WindowOrigin {
+    int x;
+    int y;
+};
+
+// Client-area origin that centres the decorated frame (client plus title bar and borders) inside
+// an area. SDL_WINDOWPOS_CENTERED_DISPLAY centres the client rect alone, which leaves the title
+// bar above the area when the borders are uneven.
+inline WindowOrigin CenterFrameInArea(int area_x, int area_y, int area_width, int area_height,
+                                      int client_width, int client_height, int top, int left,
+                                      int bottom, int right) {
+    const int frame_width = client_width + left + right;
+    const int frame_height = client_height + top + bottom;
+    return {area_x + (area_width - frame_width) / 2 + left,
+            area_y + (area_height - frame_height) / 2 + top};
+}
+
+// True when the decorated frame (client at x,y plus the borders) lies fully inside the area.
+inline bool FrameInsideArea(int area_x, int area_y, int area_width, int area_height, int client_x,
+                            int client_y, int client_width, int client_height, int top, int left,
+                            int bottom, int right) {
+    return client_x - left >= area_x && client_y - top >= area_y &&
+           client_x + client_width + right <= area_x + area_width &&
+           client_y + client_height + bottom <= area_y + area_height;
+}
+
 } // namespace EmuWindow

@@ -53,3 +53,25 @@ TEST_CASE("Vertex input states are found by every register they are built from",
         CHECK(cache.Find(other, other.Hash())->built_from == 2);
     }
 }
+
+TEST_CASE("Dynamic vertex input detects active stream stride changes",
+          "[video_core][vertex_input_cache]") {
+    std::array<u32, VideoCommon::VertexInputKey::MaxEntries> recorded{};
+    recorded[0] = 12;
+    recorded[3] = 48;
+    recorded[4] = 48;
+    const u32 active_streams = (1U << 0) | (1U << 3) | (1U << 4);
+
+    std::array<u32, VideoCommon::VertexInputKey::MaxEntries> current = recorded;
+    const auto get_stride = [&current](u32 stream) { return current[stream]; };
+
+    CHECK_FALSE(VideoCommon::VertexInputStrideChanged(active_streams, recorded, get_stride));
+
+    // Changing an unused stream's stride does not require re-recording.
+    current[5] = 64;
+    CHECK_FALSE(VideoCommon::VertexInputStrideChanged(active_streams, recorded, get_stride));
+
+    // Changing an active stream's stride (e.g. 48 -> 52 with identical attribute formats) does.
+    current[3] = 52;
+    CHECK(VideoCommon::VertexInputStrideChanged(active_streams, recorded, get_stride));
+}
