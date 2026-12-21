@@ -1323,9 +1323,16 @@ TEST_CASE("Shader cache v2: an older Vulkan cache and its used list are migrated
 
 TEST_CASE("Shader cache v2: a small newer cache beside a large older one keeps both",
           "[video_core][shader_cache_v2]") {
+    // An older compatible version is needed; this fork has none (its caches start at the current
+    // version)
+    constexpr bool HasOlder = !VideoCommon::CompatibleVulkanPipelineCacheVersions.empty();
+    constexpr u32 Older = HasOlder ? VideoCommon::CompatibleVulkanPipelineCacheVersions.front() : 0;
+    if (!HasOlder) {
+        SKIP("no older compatible Vulkan pipeline cache version in this build");
+    }
     TempDir temp;
     const auto log_file = temp.path / std::string{V2::FileName};
-    const auto older = VideoCommon::VersionedPipelineCachePath(temp.path, "vulkan", 53);
+    const auto older = VideoCommon::VersionedPipelineCachePath(temp.path, "vulkan", Older);
     const auto newer = VideoCommon::VersionedPipelineCachePath(
         temp.path, "vulkan", VideoCommon::VulkanPipelineCacheVersion);
     TestEnvironment fragment{Shader::Stage::Fragment};
@@ -1338,9 +1345,9 @@ TEST_CASE("Shader cache v2: a small newer cache beside a large older one keeps b
     const auto shared = TestGraphicsKey(0x4444, 100);
     const auto older_only = TestGraphicsKey(0x5555, 101);
     const auto newer_only = TestGraphicsKey(0x6666, 101);
-    VideoCommon::SerializePipeline(shared, fragment_envs, older, 53, ReadProperties);
-    VideoCommon::SerializePipeline(older_only, fragment_envs, older, 53, ReadProperties);
-    VideoCommon::SerializePipeline(TestComputeKey(0x7777), compute_envs, older, 53, ReadProperties);
+    VideoCommon::SerializePipeline(shared, fragment_envs, older, Older, ReadProperties);
+    VideoCommon::SerializePipeline(older_only, fragment_envs, older, Older, ReadProperties);
+    VideoCommon::SerializePipeline(TestComputeKey(0x7777), compute_envs, older, Older, ReadProperties);
     VideoCommon::SerializePipeline(shared, other_envs, newer,
                                    VideoCommon::VulkanPipelineCacheVersion, ReadProperties);
     VideoCommon::SerializePipeline(newer_only, fragment_envs, newer,
@@ -1363,7 +1370,7 @@ TEST_CASE("Shader cache v2: a small newer cache beside a large older one keeps b
     const std::array<std::pair<u64, u8>, 2> older_used{
         {{shared.Hash(), 3}, {older_only.Hash(), 0}}};
     const std::array<std::pair<u64, u8>, 2> newer_used{{{shared.Hash(), 1}, {0xbeef, 0}}};
-    write_used(53, older_used);
+    write_used(Older, older_used);
     write_used(VideoCommon::VulkanPipelineCacheVersion, newer_used);
 
     const auto migration = Vulkan::MigrateLegacyPipelineCache(temp.path, log_file, 16);
@@ -1391,7 +1398,7 @@ TEST_CASE("Shader cache v2: a small newer cache beside a large older one keeps b
         sources.push_back(migrated->source);
     }
     std::ranges::sort(sources);
-    REQUIRE(sources == std::vector<std::string>{"vulkan.fork-v53.bin", "vulkan.fork-v54.bin"});
+    REQUIRE(sources == std::vector<std::string>{older.filename().string(), newer.filename().string()});
 
     // The shared pipeline carries the newer cache's payload
     const auto shared_key = Vulkan::GraphicsRecordKey(shared);
