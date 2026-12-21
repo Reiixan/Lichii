@@ -10,6 +10,7 @@
 #include <QDialogButtonBox>
 #include <QEvent>
 #include <QGridLayout>
+#include <QGuiApplication>
 #include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -230,12 +231,50 @@ protected:
         case QEvent::Paint:
             Paint();
             return false;
-        case QEvent::MouseButtonPress:
-            if (static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton &&
-                dialog->windowHandle()) {
-                keep_position = true;
-                dialog->windowHandle()->startSystemMove();
+        case QEvent::MouseButtonPress: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (mouse->button() == Qt::LeftButton && dialog->windowHandle()) {
+                drag_origin = mouse->position().toPoint();
+                drag_pending = true;
+                manual_drag = false;
                 return true;
+            }
+            return false;
+        }
+        case QEvent::MouseMove: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (manual_drag) {
+                if (mouse->buttons() & Qt::LeftButton) {
+                    dialog->move(mouse->globalPosition().toPoint() - manual_drag_offset);
+                    return true;
+                }
+                manual_drag = false;
+            }
+            if (drag_pending && (mouse->buttons() & Qt::LeftButton) &&
+                (mouse->position().toPoint() - drag_origin).manhattanLength() >=
+                    QApplication::startDragDistance()) {
+                drag_pending = false;
+                keep_position = true;
+                if (dialog->windowHandle()->startSystemMove()) {
+                    return true;
+                }
+                const QString platform = QGuiApplication::platformName();
+                const bool is_wayland = platform == QStringLiteral("wayland") ||
+                                        platform == QStringLiteral("wayland-egl");
+                if (!is_wayland && !dialog->isMaximized() && !dialog->isFullScreen()) {
+                    manual_drag = true;
+                    manual_drag_offset =
+                        mouse->globalPosition().toPoint() - dialog->frameGeometry().topLeft();
+                    return true;
+                }
+                return true;
+            }
+            return false;
+        }
+        case QEvent::MouseButtonRelease:
+            if (static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+                drag_pending = false;
+                manual_drag = false;
             }
             return false;
         default:
@@ -719,6 +758,10 @@ private:
     bool shown = false;
     bool fitting = false;
     bool keep_position = false;
+    QPoint drag_origin;
+    QPoint manual_drag_offset;
+    bool drag_pending = false;
+    bool manual_drag = false;
 };
 
 // Masks a window to a rounded rectangle. A mask has hard edges, so the corner is one pixel smaller

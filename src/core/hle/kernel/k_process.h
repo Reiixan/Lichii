@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <map>
+#include <string_view>
 
 #include "core/arm/arm_interface.h"
 #include "core/file_sys/program_metadata.h"
@@ -574,7 +575,8 @@ public:
 public:
     Result LoadFromMetadata(KernelCore& kernel, const FileSys::ProgramMetadata& metadata, std::size_t code_size, KProcessAddress aslr_space_start, size_t aslr_space_offset);
 
-    void LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress base_addr);
+    void LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress base_addr,
+                    std::string_view module = {}, size_t text_size = 0);
 
     void InitializeInterfaces(KernelCore& kernel);
 

@@ -440,6 +440,11 @@ CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst, 
         TrackIndirectBranchTable(env, pc, program_start);
         throw NotImplementedException("Failed to track indirect branch");
     }
+    if (brx_table->cbuf_index >= 18) {
+        throw NotImplementedException(
+            "Out of bounds constant buffer binding {} in an indirect branch",
+            brx_table->cbuf_index);
+    }
     const IR::FlowTest flow_test{inst.branch.flow_test};
     const Predicate pred{inst.Pred()};
     if (flow_test != IR::FlowTest::T || pred != Predicate{true}) {

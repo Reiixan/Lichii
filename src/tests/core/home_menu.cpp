@@ -41,6 +41,7 @@
 #include "core/hle/service/os/process.h"
 #include "core/hle/service/server_manager.h"
 #include "core/loader/deconstructed_rom_directory.h"
+#include "core/loader/nca.h"
 #include "core/memory.h"
 #include "tests/core/system_test_context.h"
 
@@ -244,15 +245,18 @@ TEST_CASE("A Switch 2 Edition update boots and lists its Switch 1 base as Switch
     CHECK(patch.GetSwitch2ProgramId(Edition) == Edition);
 
     const bool switch2_update = GENERATE(true, false);
-    installed.AddEntry(FileSys::TitleType::Update, FileSys::ContentRecordType::Program, update_id,
-                       MakeProgramNca(update_id, switch2_update, true,
-                                      switch2_update ? Edition : Base));
+    installed.AddEntryWithVersion(FileSys::TitleType::Update, FileSys::ContentRecordType::Program,
+                                  update_id, 0x90000, "1.9.0",
+                                  MakeProgramNca(update_id, switch2_update, true,
+                                                 switch2_update ? Edition : Base));
 
     const auto expected = switch2_update ? std::optional{Edition} : std::nullopt;
     CHECK(Core::FindSwitch2Program(system, base, Base, 0) == expected);
     CHECK(patch.GetSwitch2ProgramId(std::nullopt) == expected);
     CHECK_FALSE(Core::FindSwitch2Program(base, Base, 0));
     CHECK(Service::AM::IsSwitch2Application(system, Base) == switch2_update);
+    Loader::AppLoader_NCA loader{base};
+    CHECK(loader.ReadBootVersion(system) == "1.9.0");
     // An extracted NSP boots its own ExeFS, not the update's.
     const auto extracted =
         std::make_shared<FileSys::VectorVfsFile>(MakeExeFS(false, Base), "extracted.nsp");
@@ -264,6 +268,7 @@ TEST_CASE("A Switch 2 Edition update boots and lists its Switch 1 base as Switch
     };
     CHECK_FALSE(Core::FindSwitch2Program(system, base, Base, 0));
     CHECK_FALSE(Service::AM::IsSwitch2Application(system, Base));
+    CHECK(loader.ReadBootVersion(system).empty());
 }
 
 TEST_CASE("HOME forwards an application only after Start through its CMIF accessor",

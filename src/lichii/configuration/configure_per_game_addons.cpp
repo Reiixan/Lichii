@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <utility>
 
@@ -28,7 +29,6 @@
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/loader/loader.h"
-#include "core/loader/nup.h"
 #include "frontend_common/mod_manager.h"
 #include "qt_common/abstract/frontend.h"
 #include "qt_common/config/uisettings.h"
@@ -125,9 +125,18 @@ void ConfigurePerGameAddons::ApplyConfiguration() {
 
     disabled_addons = FileSys::StoredDisabledAddons(title_id, std::move(disabled_addons));
 
-    std::sort(disabled_addons.begin(), disabled_addons.end());
     auto& stored = Settings::values.disabled_addons;
     const auto previous = stored.find(title_id);
+    if (!show_installed_updates && previous != stored.end()) {
+        std::ranges::copy_if(previous->second, std::back_inserter(disabled_addons),
+                             [](std::string_view key) {
+                                 return key == "Update" || key == "Update (NAND)" ||
+                                        key == "Update (SDMC)" || key.starts_with("Update@");
+                             });
+    }
+    std::ranges::sort(disabled_addons);
+    disabled_addons.erase(std::unique(disabled_addons.begin(), disabled_addons.end()),
+                          disabled_addons.end());
     if (previous == stored.end() ? !disabled_addons.empty()
                                  : previous->second != disabled_addons) {
         if (disabled_addons.empty()) {
@@ -352,11 +361,10 @@ void ConfigurePerGameAddons::LoadConfiguration() {
     if (!loader) {
         return;
     }
+    show_installed_updates = loader->BootsInstalledUpdate();
 
     FileSys::VirtualFile update_raw;
     loader->ReadUpdateRaw(update_raw);
-
-    const auto& disabled = Settings::values.disabled_addons[title_id];
 
     update_items.clear();
     list_items.clear();
@@ -366,17 +374,18 @@ void ConfigurePerGameAddons::LoadConfiguration() {
 
     bool has_enabled_update = false;
 
-    if (loader->GetFileType() == Loader::FileType::NUP) {
-        const auto& nup = static_cast<const Loader::AppLoader_NUP&>(*loader);
-        if (const auto version = nup.ReadContainerUpdateVersion()) {
-            auto* const name = new QStandardItem(tr("Update (NUP)"));
-            name->setData(static_cast<int>(FileSys::PatchType::Update), PATCH_TYPE);
-            name->setToolTip(tr("This update is part of the NUP and cannot be disabled here."));
-            item_model->appendRow({name, new QStandardItem(QString::fromStdString(*version))});
-        }
+    if (const auto version = loader->ReadContainerUpdateVersion()) {
+        const auto format = QString::fromStdString(Loader::GetFileTypeString(loader->GetFileType()));
+        auto* const name = new QStandardItem(tr("Update (%1)").arg(format));
+        name->setData(static_cast<int>(FileSys::PatchType::Update), PATCH_TYPE);
+        name->setToolTip(tr("This update is part of the game file."));
+        item_model->appendRow({name, new QStandardItem(QString::fromStdString(*version))});
     }
 
     for (const auto& patch : patches) {
+        if (patch.type == FileSys::PatchType::Update && !show_installed_updates) {
+            continue;
+        }
         const auto name = QString::fromStdString(patch.name);
 
         auto* const first_item = new QStandardItem;
@@ -399,19 +408,7 @@ void ConfigurePerGameAddons::LoadConfiguration() {
             first_item->setData(QString::fromStdString(patch.location), PATCH_LOCATION);
         }
 
-        bool patch_disabled = false;
-        if (patch.off_by_default) {
-            patch_disabled = !patch.enabled;
-        } else if (is_external_update) {
-            std::string disabled_key = fmt::format("Update@{}", patch.numeric_version);
-            patch_disabled =
-                std::find(disabled.begin(), disabled.end(), disabled_key) != disabled.end();
-        } else {
-            patch_disabled =
-                std::find(disabled.begin(), disabled.end(), name.toStdString()) != disabled.end();
-        }
-
-        bool should_enable = !patch_disabled;
+        bool should_enable = patch.enabled;
 
         if (patch.type == FileSys::PatchType::Update) {
             if (should_enable) {

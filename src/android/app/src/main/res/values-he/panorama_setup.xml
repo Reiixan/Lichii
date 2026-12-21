@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">שלב %1$d מתוך %2$d</string>
+    <string name="panorama_setup_welcome">ברוכים הבאים ל־Lichii</string>
+    <string name="panorama_setup_welcome_body">אפשר להוסיף משחקים עכשיו או להגדיר את הספרייה מאוחר יותר בהגדרות.</string>
+    <string name="panorama_setup_notifications">לא חובה. הקשה על התראה תחזיר אותך למשחק.</string>
+    <string name="panorama_setup_notifications_on">פעילות</string>
+    <string name="panorama_setup_files">קובצי משחק</string>
+    <string name="panorama_setup_files_body">יש לבחור תיקיית משחקים ולייבא את הקבצים הדרושים למשחקים.</string>
+    <string name="panorama_setup_firmware">חלק מהמשחקים דורשים קושחה בקובץ ZIP.</string>
+    <string name="panorama_setup_games">בחירת מיקום לחיפוש משחקים.</string>
+    <string name="panorama_setup_scaling">לא חובה. ליצירת פריימים יש להוסיף את Lossless.dll.</string>
+    <string name="panorama_setup_ready">הכול מוכן</string>
+    <string name="panorama_setup_ready_body">אפשר להוסיף תיקיות ולנהל קבצים בכל עת בהגדרות.</string>
+    <string name="panorama_setup_open">פתיחת הספרייה</string>
+</resources>

@@ -109,6 +109,10 @@ public:
     // Edition installed as the update of a Switch 1 base runs as Switch 2.
     [[nodiscard]] std::optional<u64> GetSwitch2ProgramId(std::optional<u64> base) const;
 
+    [[nodiscard]] std::optional<std::string> GetEnabledUpdateDisplayVersion(
+        bool include_revision) const;
+    [[nodiscard]] std::string GetBaseDisplayVersion() const;
+
     // Currently tracked NSO patches:
     // - IPS
     // - IPSwitch
@@ -157,7 +161,8 @@ public:
     [[nodiscard]] std::vector<std::string> GetDisabledAddons() const;
 
 private:
-    [[nodiscard]] std::unique_ptr<NCA> GetEnabledUpdate(
+    struct SelectedUpdate;
+    [[nodiscard]] std::optional<SelectedUpdate> SelectUpdate(
         const std::vector<std::string>& disabled) const;
     [[nodiscard]] VirtualDir GetModificationLoadRoot(bool sdmc = false) const;
     void ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const;

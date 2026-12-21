@@ -180,8 +180,7 @@ android {
         }
     }
 
-    // appNameBase is used for the primary identifier
-    // this should be "Eden <flavorName>"
+    val appName = "Lichii"
     flavorDimensions.add("version")
     productFlavors {
         create("mainline") {
@@ -189,8 +188,7 @@ android {
             isDefault = true
             minSdk = 33
 
-            manifestPlaceholders += mapOf("appNameBase" to "Eden")
-            resValue("string", "app_name_suffixed", "Eden")
+            manifestPlaceholders += mapOf("appNameBase" to appName)
 
             ndk {
                 abiFilters += listOf("arm64-v8a")
@@ -200,8 +198,7 @@ android {
         create("genshinSpoof") {
             dimension = "version"
             minSdk = 35
-            manifestPlaceholders += mapOf("appNameBase" to "Eden Optimized")
-            resValue("string", "app_name_suffixed", "Eden Optimized")
+            manifestPlaceholders += mapOf("appNameBase" to "$appName Optimized")
             applicationId = "com.miHoYo.Yuanshen"
 
             externalNativeBuild {
@@ -218,8 +215,7 @@ android {
         create("legacy") {
             dimension = "version"
             minSdk = 29
-            manifestPlaceholders += mapOf("appNameBase" to "Eden Legacy")
-            resValue("string", "app_name_suffixed", "Eden Legacy")
+            manifestPlaceholders += mapOf("appNameBase" to "$appName Legacy")
             applicationId = "dev.legacy.eden_emulator"
 
             externalNativeBuild {
@@ -241,8 +237,7 @@ android {
 
         create("chromeOS") {
             dimension = "version"
-            manifestPlaceholders += mapOf("appNameBase" to "Eden ChromeOS")
-            resValue("string", "app_name_suffixed", "Eden ChromeOS")
+            manifestPlaceholders += mapOf("appNameBase" to "$appName ChromeOS")
 
             ndk {
                 abiFilters += listOf("x86_64")
@@ -264,12 +259,12 @@ android {
     }
 
     productFlavors.all {
-        val currentName = manifestPlaceholders["appNameBase"] as? String ?: "Eden"
+        val currentName = manifestPlaceholders["appNameBase"] as? String ?: appName
         val suffix = if (isNightly) " Nightly" else ""
 
         // apply nightly suffix I/A
         resValue("string", "app_name_suffixed", "$currentName$suffix")
-        resValue("string", "app_name", "Eden$suffix")
+        resValue("string", "app_name", "$appName$suffix")
     }
 
     sourceSets {
@@ -278,6 +273,47 @@ android {
             kotlin.srcDir("${edenDir}/externals/generated/sdl/java")
         }
     }
+}
+
+// SDL's Java sources, a source directory of the main source set (externals/generated/sdl/java),
+// are copied there by the CMake configure step, so on a fresh tree a variant's Kotlin compile
+// has to wait for it. Each compile waits only for the configure tasks of its own variant: those
+// its merge<Variant>NativeLibs task depends on through the native build.
+fun cmakeConfigureTasks(root: Task): Set<Task> {
+    val found = mutableSetOf<Task>()
+    val seen = mutableSetOf<Task>()
+    val queue = ArrayDeque(listOf(root))
+    while (queue.isNotEmpty()) {
+        val task = queue.removeFirst()
+        for (dependency in task.taskDependencies.getDependencies(task)) {
+            if (!seen.add(dependency)) {
+                continue
+            }
+            when {
+                dependency.name.startsWith("configureCMake") -> found += dependency
+                dependency.name.startsWith("buildCMake") -> queue += dependency
+            }
+        }
+    }
+    // Found nothing: the plugin's native tasks are named differently, and the order this sets
+    // would be lost without a sign.
+    check(found.isNotEmpty()) { "no configureCMake task found for ${root.name}" }
+    return found
+}
+
+tasks.configureEach {
+    val variant = Regex("^compile(\\w+)Kotlin$").find(name)?.groupValues?.get(1)
+        ?: return@configureEach
+    if (variant.endsWith("UnitTest") || variant.endsWith("AndroidTest")) {
+        return@configureEach
+    }
+    // A compile task of something other than an app variant has no native libraries to wait for.
+    dependsOn(
+        Callable {
+            tasks.findByName("merge${variant}NativeLibs")?.let { cmakeConfigureTasks(it) }
+                ?: emptySet()
+        }
+    )
 }
 
 idea {
@@ -330,6 +366,7 @@ play {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")

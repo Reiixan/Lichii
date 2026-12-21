@@ -81,6 +81,26 @@ TEST_CASE("CoreTiming discards expired event types before dispatching live event
     CHECK(calls == 1);
 }
 
+TEST_CASE("CoreTiming RescheduleEvent removes every duplicate of the event type",
+          "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    int calls = 0;
+    const auto event = Core::Timing::CreateEvent(
+        "duplicated", [&](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
+            ++calls;
+            return std::nullopt;
+        });
+    for (int i = 0; i < 8; ++i) {
+        timing.ScheduleEvent(0ns, event);
+    }
+
+    timing.RescheduleEvent(0ns, event);
+
+    CHECK_FALSE(timing.Advance().has_value());
+    CHECK(calls == 1);
+}
+
 TEST_CASE("CoreTiming[BasicOrder]", "[core]") {
     ScopeInit guard;
     auto& core_timing = guard.core_timing;

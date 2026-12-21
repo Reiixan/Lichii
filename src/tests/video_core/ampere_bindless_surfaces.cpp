@@ -27,6 +27,9 @@ TEST_CASE("Ampere captured bindless formatted surfaces preserve operands", "[vid
                   0xeb20018a00f70004ULL},
              Case{{{0x0000799c, 0x8000000c, 0x00100f07, 0x0041e200}},
                   0xeb20038800f7000cULL},
+             // A non-contiguous channel mask reaches SUST as the same nibble.
+             Case{{{0x0200799c, 0x60000004, 0x00100500, 0x004fe200}},
+                  0xeb20000600570204ULL},
              // Cyberpunk 2077 compute (#1084): .BUFFER loads and stores, one coordinate.
              Case{{{0x01017998, 0x20000000, 0x001e0100, 0x004f6200}},
                   0xeb00000200170101ULL},
@@ -114,9 +117,6 @@ TEST_CASE("Ampere bindless surfaces reject unsupported fields", "[video_core][am
     auto store_destination = Store;
     store_destination.words[0] |= 1U << 16;
     REQUIRE_FALSE(LowerToMaxwell(std::array{store_destination, Exit}));
-    auto store_mask = Store;
-    store_mask.words[2] = (store_mask.words[2] & ~0xf00U) | 0x500U;
-    REQUIRE_FALSE(LowerToMaxwell(std::array{store_mask, Exit}));
     auto store_scratch = Store;
     store_scratch.words[1] = (store_scratch.words[1] & ~0xffU) | 244U;
     REQUIRE_FALSE(LowerToMaxwell(std::array{store_scratch, Exit}));

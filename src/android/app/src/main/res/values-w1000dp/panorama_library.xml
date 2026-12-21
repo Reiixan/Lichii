@@ -1,0 +1,5 @@
+<resources>
+    <integer name="library_option_columns">2</integer>
+    <dimen name="library_cover">184dp</dimen>
+    <dimen name="library_margin">28dp</dimen>
+</resources>

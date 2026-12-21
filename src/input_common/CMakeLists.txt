@@ -6,6 +6,8 @@
 add_library(input_common STATIC
     drivers/camera.cpp
     drivers/camera.h
+    drivers/joycon2link.cpp
+    drivers/joycon2link.h
     drivers/keyboard.cpp
     drivers/keyboard.h
     drivers/mouse.cpp
@@ -20,6 +22,7 @@ add_library(input_common STATIC
     drivers/virtual_amiibo.h
     drivers/virtual_gamepad.cpp
     drivers/virtual_gamepad.h
+    helpers/joycon2link_wire.h
     helpers/stick_from_buttons.cpp
     helpers/stick_from_buttons.h
     helpers/touch_from_buttons.cpp
@@ -87,6 +90,20 @@ else()
 
     target_link_libraries(input_common PRIVATE SDL3::SDL3)
     target_compile_definitions(input_common PRIVATE HAVE_SDL3)
+
+    if (ENABLE_RENHDRUM)
+        include(renhdrum.cmake)
+        target_sources(input_common PRIVATE
+            drivers/renhdrum_api.h
+            drivers/renhdrum_pad.cpp
+            drivers/renhdrum_pad.h
+            drivers/renhdrum_pro2.cpp
+            drivers/renhdrum_pro2.h
+            helpers/renhdrum_dualsense.cpp
+            helpers/renhdrum_dualsense.h)
+        target_link_libraries(input_common PRIVATE renhdrum)
+        target_compile_definitions(input_common PRIVATE HAVE_RENHDRUM)
+    endif()
 
     if (WIN32)
         target_link_libraries(input_common PRIVATE cfgmgr32)

@@ -1,0 +1,79 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:gravity="center_horizontal"
+    android:paddingHorizontal="@dimen/library_margin"
+    android:paddingTop="10dp"
+    android:paddingBottom="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageButton
+            android:id="@+id/button_back"
+            style="@style/LibraryAction"
+            android:layout_marginStart="0dp"
+            android:src="@drawable/panorama_arrow_left"
+            android:contentDescription="@string/back" />
+
+        <TextView
+            style="@style/PanoramaText"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:text="@string/panorama_options"
+            android:textSize="18sp" />
+
+        <ImageButton
+            android:id="@+id/button_shortcut"
+            style="@style/LibraryAction"
+            android:layout_marginStart="0dp"
+            android:src="@drawable/ic_shortcut"
+            android:tooltipText="@string/library_shortcut"
+            android:contentDescription="@string/library_shortcut" />
+
+    </LinearLayout>
+
+    <ImageView
+        android:id="@+id/image_game_screen"
+        style="@style/LibraryArt"
+        android:layout_width="@dimen/library_cover"
+        android:layout_height="@dimen/library_cover"
+        android:layout_marginTop="12dp" />
+
+    <TextView
+        android:id="@+id/title"
+        style="@style/PanoramaText"
+        android:layout_marginTop="14dp"
+        android:letterSpacing="-0.035"
+        android:textSize="24sp"
+        android:textStyle="bold"
+        android:maxLines="3" />
+
+    <TextView
+        android:id="@+id/playtime"
+        style="@style/PanoramaAction"
+        android:background="@drawable/library_focus"
+        android:drawableEnd="@drawable/ic_edit"
+        android:drawableTint="@color/panorama_muted"
+        android:paddingHorizontal="12dp"
+        android:textColor="#E0E1EB"
+        android:tooltipText="@string/edit_playtime" />
+
+    <TextView
+        android:id="@+id/button_start"
+        style="@style/PanoramaAction"
+        android:layout_marginTop="4dp"
+        android:background="@drawable/panorama_primary"
+        android:drawableStart="@drawable/panorama_play_fill"
+        android:drawableTint="@color/panorama_on_accent"
+        android:paddingHorizontal="40dp"
+        android:text="@string/play"
+        android:textColor="@color/panorama_on_accent"
+        android:textSize="17sp"
+        android:textStyle="bold" />
+
+</LinearLayout>

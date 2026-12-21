@@ -7,6 +7,7 @@
 
 #include <array>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include "common/common_types.h"
 #include "common/swap.h"
@@ -67,7 +68,10 @@ struct NSOHeader {
 static_assert(sizeof(NSOHeader) == 0x100, "NSOHeader has incorrect size.");
 static_assert(std::is_trivially_copyable_v<NSOHeader>, "NSOHeader must be trivially copyable.");
 
-constexpr u32 NSO_ARGUMENT_DATA_ALLOCATION_SIZE = 0x9000;
+// The console's loader (Atmosphere's ldr) refuses program arguments of this size or more, and
+// gives a process an argument block of AlignUp(2 * sizeof(u32) + 2 * size + this, page): 0x9000
+// bytes for short arguments.
+constexpr u32 NSO_ARGUMENT_BUFFER_SIZE = 0x8000;
 
 struct NSOArgumentHeader {
     u32_le allocated_size;
@@ -99,7 +103,7 @@ public:
                                            bool should_pass_arguments, bool load_into_process,
                                            std::optional<FileSys::PatchManager> pm = {},
                                            std::vector<Core::NCE::Patcher>* patches = nullptr,
-                                           s32 patch_index = -1);
+                                           s32 patch_index = -1, std::string_view module = "nso");
 
     LoadResult Load(Kernel::KProcess& process, Core::System& system) override;
 

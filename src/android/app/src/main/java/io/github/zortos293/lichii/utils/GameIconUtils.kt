@@ -16,6 +16,7 @@ import androidx.core.graphics.drawable.toDrawable
 import androidx.lifecycle.LifecycleOwner
 import coil.ImageLoader
 import coil.decode.DataSource
+import coil.dispose
 import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
@@ -26,6 +27,7 @@ import coil.request.Options
 import io.github.zortos293.lichii.R
 import io.github.zortos293.lichii.LichiiApplication
 import io.github.zortos293.lichii.model.Game
+import io.github.zortos293.lichii.ui.PanoramaLandscape
 import java.util.Collections
 import java.util.WeakHashMap
 
@@ -34,15 +36,16 @@ private val gameIconTargets = Collections.synchronizedMap(WeakHashMap<ImageView,
 
 private fun Game.iconCacheKey(): String = "$path|$version"
 
-private data class GameIconTarget(val game: Game, var iconHash: Int? = null)
+private data class GameIconTarget(val game: Game, val useDefaultIcon: Boolean, var iconHash: Int? = null)
 
 class GameIconFetcher(
     private val game: Game,
     private val options: Options
 ) : Fetcher {
-    override suspend fun fetch(): FetchResult {
+    override suspend fun fetch(): FetchResult? {
+        val icon = decodeGameIcon(game) ?: return null
         return DrawableResult(
-            drawable = decodeGameIcon(game)!!.toDrawable(options.context.resources),
+            drawable = icon.toDrawable(options.context.resources),
             isSampled = false,
             dataSource = DataSource.DISK
         )
@@ -82,12 +85,25 @@ object GameIconUtils {
         }
         .build()
 
-    fun loadGameIcon(game: Game, imageView: ImageView) {
-        gameIconTargets[imageView] = GameIconTarget(game)
+    fun clearGameIcon(imageView: ImageView) {
+        gameIconTargets.remove(imageView)
+        imageView.dispose()
+        imageView.setImageDrawable(null)
+    }
+
+    fun loadGameIcon(game: Game, imageView: ImageView, useDefaultIcon: Boolean = true) {
+        gameIconTargets[imageView] = GameIconTarget(game, useDefaultIcon)
         val request = ImageRequest.Builder(LichiiApplication.appContext)
             .data(game)
             .target(imageView)
-            .error(R.drawable.default_icon)
+            .apply {
+                if (!useDefaultIcon && android.os.Build.VERSION.SDK_INT >= 26 &&
+                    android.animation.ValueAnimator.areAnimatorsEnabled()
+                ) {
+                    crossfade(170)
+                }
+            }
+            .apply { if (useDefaultIcon) error(PanoramaLandscape(game.title)) }
             .listener(
                 onSuccess = { _, _ ->
                     val target = gameIconTargets[imageView]
@@ -128,7 +144,7 @@ object GameIconUtils {
                 val target = gameIconTargets[imageView] ?: return@post
                 if (target.game.path == game.path && target.game.programId == game.programId) {
                     if (target.iconHash != iconHash) {
-                        loadGameIcon(game, imageView)
+                        loadGameIcon(game, imageView, target.useDefaultIcon)
                     }
                 }
             }

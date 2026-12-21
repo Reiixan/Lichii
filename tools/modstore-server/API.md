@@ -20,8 +20,21 @@ The game and mod lists accept `limit` from 1 to 100, default 50.
 Continue with `next_offset` until it is `null`. Keep filters and sort the
 same between pages. Lists return empty arrays when no row matches.
 
-Games are ordered by name, with title ID as a tie breaker. The mod list
-accepts these optional parameters:
+Games are ordered by name, with title ID as a tie breaker.
+
+### Installable view
+
+The games list, mod list and mod detail accept `installable=1`. It keeps
+only what the desktop can download and install inside the Mod Store:
+hosted releases, GameBanana files named `.zip`, `.rar` or `.7z` up to
+2 GiB, and GitHub builds with a `download` object. Other GameBanana files
+and GitHub builds are dropped from details. Listings left without a file or
+build are dropped from game counts and pagination, and their details
+return 404. Any other value is rejected with 400. It combines with the
+`github-v1` feature header, and the URL keeps each view separate in caches.
+Clients that omit it are unchanged.
+
+The mod list accepts these optional parameters:
 
 | Parameter | Meaning |
 |---|---|
@@ -107,18 +120,20 @@ The detail response for GameBanana has an empty `versions` array and an
 
 `download_url` points to `https://gamebanana.com/dl/<file ID>`. The client
 downloads the selected file from GameBanana, not from the Pi. Offer **Install**
-for a supported ZIP with an installed target game, no known compatibility
-mismatch, and no `ambiguous_layout: true` marker. A file with that marker is
-link-only because an operator confirmed that it contains independent components
-the client cannot select. An absent marker is equivalent to `false` for the
-client. Keep **View on GameBanana** available for credit and as the fallback.
+for a ZIP, RAR or 7z archive up to 2 GiB with an installed target game and no
+known compatibility mismatch. `ambiguous_layout: true` marks an archive that an
+operator confirmed holds several independent mods. The desktop lists the mods it
+finds in any archive and asks which to install, so the marker only sets that
+expectation before the download. Nothing opens a browser: download, retry,
+progress and errors stay in the Mod Store.
 
 Follow HTTPS redirects only to known GameBanana file hosts. Do not forward
 credentials or bypass login or an access block. Stream into a bounded temporary
 file, check the catalog's length, and calculate SHA-256 before extracting
 anywhere. Compare the digest with the catalog SHA-256 when one is present.
-Discard mismatched bytes, leave installed mods unchanged, and offer to open
-the listing. Apply the same path validation, staging, and store-owned
+Discard mismatched bytes, leave installed mods unchanged, and offer to try
+again. Retry interrupted transfers from `/dl/<file ID>`, which picks another
+file host. Apply the same path validation, staging, and store-owned
 directory rules as for local packages.
 
 `sha256` is nullable. A null hash means there is no catalog digest to compare
@@ -141,7 +156,7 @@ catalog title, and a `source_url` on GitHub pinned to a full commit SHA.
 The detail has `versions: []`, no preview, and a `github` object containing
 `repository`, `commit`, `license`, and `builds`. `license: "NOASSERTION"`
 means the source does not declare redistribution terms. The API never serves or
-proxies these files. The source button opens the pinned GitHub revision.
+proxies these files. The desktop shows the pinned revision as plain text.
 
 Each build has an uppercase hex `id` and a `target` of `main` or `unknown`.
 A 64-digit main ID matches the full main build. A 16-digit main ID is a
@@ -159,8 +174,8 @@ cheat section and is required for ZIP cheats. Raw cheats without a tag must
 contain exactly one section. No other files or sections are installed. The ZIP
 limit is 64 MiB, and the raw or selected patch limit is 2 MiB. The desktop
 stages the patch under `exefs` or `cheats` in its store-owned add-on.
-Missing download metadata leaves a build link-only. Known main build
-mismatches block the install action.
+Builds without download metadata are not installable; the installable view
+drops them. Known main build mismatches block the install action.
 
 ## Qt compatibility and installation
 

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="panorama_settings_tablet">true</bool>
+    <dimen name="panorama_settings_margin">48dp</dimen>
+    <dimen name="panorama_settings_gap">50dp</dimen>
+    <dimen name="panorama_settings_row_height">84dp</dimen>
+    <dimen name="panorama_settings_choice_height">69dp</dimen>
+    <dimen name="panorama_settings_destination_height">59dp</dimen>
+    <dimen name="panorama_settings_top">16dp</dimen>
+    <dimen name="panorama_settings_detail_top">42dp</dimen>
+    <dimen name="panorama_settings_search_width">288dp</dimen>
+    <dimen name="panorama_settings_title_size">34sp</dimen>
+</resources>

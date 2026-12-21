@@ -291,6 +291,8 @@ struct MeshInfo {
     [[nodiscard]] u32 PrimitiveVertices() const noexcept {
         return topology == 0 ? 1 : topology == 1 ? 2 : 3;
     }
+
+    bool operator==(const MeshInfo&) const = default;
 };
 
 struct Info {
@@ -316,6 +318,10 @@ struct Info {
     std::array<Interpolation, 32> interpolation{};
     VaryingState loads;
     VaryingState stores;
+    /// The stores mask right after the header's output map replaced it, before direct stores are
+    /// added back: what an indexed attribute store may write. Backends read its position, generics
+    /// and clip distances.
+    VaryingState indexed_stores;
     VaryingState passthrough;
 
     std::map<IR::Attribute, IR::Attribute> legacy_stores_mapping;
@@ -481,8 +487,9 @@ enum class HandleOp : u32 {
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
                                          ReadStorage&& read_storage, u32 element = 0) {
-    std::array<u32, 64> stack{};
-    std::array<u32, 256> slots{};
+    std::array<u32, 64> stack;
+    std::array<u32, 256> slots;
+    std::array<u64, 4> written_slots{};
     size_t size = 0;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) {
@@ -517,12 +524,17 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         }
         if (op == HandleOp::Tee) {
             const u32 slot = operand();
-            if (slot < slots.size() && size > 0) slots[slot] = stack[size - 1];
+            if (slot < slots.size() && size > 0) {
+                slots[slot] = stack[size - 1];
+                written_slots[slot >> 6] |= u64{1} << (slot & 63U);
+            }
             continue;
         }
         if (op == HandleOp::Load) {
             const u32 slot = operand();
-            push(slot < slots.size() ? slots[slot] : 0U);
+            const bool has =
+                slot < slots.size() && (written_slots[slot >> 6] & (u64{1} << (slot & 63U))) != 0;
+            push(has ? slots[slot] : 0U);
             continue;
         }
         if (op == HandleOp::Index) {
@@ -568,6 +580,68 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
     }
     if (size != 1) return std::nullopt;
     return stack[0];
+}
+
+/// Visits every constant-buffer access of a handle program: calls `on_cbuf(index, begin, end)`
+/// with `[offset, offset + 4)` for static Cbuf ops and `[0, ~0U)` for CbufDynamic ops.
+template <typename OnCbuf>
+inline void ForEachHandleProgramCbuf(std::span<const u32> code, OnCbuf&& on_cbuf) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Storage:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            if (pc + 1 < code.size()) {
+                const u32 index = code[pc];
+                const u32 offset = code[pc + 1];
+                on_cbuf(index, offset, offset + 4);
+            }
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            if (pc < code.size()) {
+                on_cbuf(code[pc], 0U, ~0U);
+            }
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/// Visits every storage-buffer binding read by a handle program (`HandleOp::Storage`).
+template <typename OnStorage>
+inline void ForEachHandleProgramStorage(std::span<const u32> code, OnStorage&& on_storage) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Storage:
+            if (pc < code.size()) {
+                on_storage(code[pc]);
+            }
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 } // namespace Shader

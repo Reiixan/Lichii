@@ -185,7 +185,7 @@ default. The service turns it on at boot. A call without `after` returns the new
 it with `SetGlobalFilter` (`logging.cpp:449`), the call the Qt settings dialog makes. Lines
 already filtered out were never formatted, so the new filter applies only to later lines.
 
-**`capture_frame`** `{sampled?, buffers?, timeout_s?, manifest_lines?, index?}`. It reuses
+**`capture_frame`** `{sampled?, buffers?, shaders?, timeout_s?, manifest_lines?, index?}`. It reuses
 `FrameDump`. `FrameDump::Arm` (`vk_frame_dump.cpp:268`) points the next capture at a fresh directory and resets
 the per-capture counters, so `EDEN_NX2_FRAME_DUMP` is not needed. When to capture is decided by
 `FrameDumpSchedule`, which has no Vulkan state and is unit-tested. It handles both the env
@@ -196,10 +196,19 @@ request at runtime found no sampled textures to read back. Now the pipelines kee
 a sampled capture, under either trigger. With `buffers: true` the capture also records the uniform
 and storage buffers the buffer cache bound for every draw and dispatch (`kind: buffer`, with stage,
 binding, GPU address and size; bytes deduplicated in `buffer_<hash>.bin.zst`, copied on the GPU
-when the GPU wrote the range) and each dispatch's group counts (`kind: launch`). This is the
+when the GPU wrote the range) and each dispatch's group counts (`kind: launch`). For a draw it also
+records the vertex (`type: vertex`, stage 6) and index (`type: index`, stage 7) buffers, whose host
+copies show data a compute shader built earlier in the frame. This is the
 buffer part of fix/oot-fog's frame dump (1ad14bebb8). `EDEN_NX2_FRAME_DUMP_SAMPLED` turns on both
 textures and buffers. At runtime they are separate, so diffing a constant buffer such as a fog
-`c5` across two captures does not pay for every texture readback. `FrameDump::TickFrame`
+`c5` across two captures does not pay for every texture readback. With `shaders: true` it also writes
+`shaders/shaders.jsonl` (pipeline hash, native program key, SPIR-V), `shaders/pipelines/*.key.bin` and
+`shaders/native/*.bin`, which maps a pass's `shaders` hashes to the programs that lower them. A capture
+also makes `TraceRenderState` emit the captured frame's `Render trace` lines whatever the trace
+interval, exempt from the 2048-draw cap sampled traces stop at; set the `Render.Vulkan` filter to
+Debug to read them. The `Render trace pipeline` hash lines still appear only on sampled frames
+(`EDEN_NX2_RENDER_TRACE`).
+`FrameDump::TickFrame`
 (`vk_frame_dump.cpp:849`) starts the capture exactly as `capture.now` would. The writer thread
 reports completion after it writes the manifest summary (`WriterLoop`, `vk_frame_dump.cpp:710`). The tool returns the directory, the
 frame and summary lines, counts per entry kind, the first entries, and the `frame_dump_index.py`
@@ -352,9 +361,16 @@ visible game buffer is composed; overlay-only updates and cached-buffer repeats 
 Switch 2 advances it on vi2 present calls. Generated display frames do not count.
 `RunInput` starts the script at `g_nx2_present_count + 1`,
 the next present. The injector looks up the active step from the present count at every read
-(`InputAt`), so a step changes at the first npad update after its present: the npad updates
-every 1 ms (`src/hid_core/resource_manager.cpp:48`). A slow frame stretches the step in time but
-not in frames, so the same sequence moves the camera the same way on every run.
+(`InputAt`). The game reads the newest npad entry, which the 1 ms npad timer writes
+(`npad_update_ns` in `src/hid_core/resource_manager.cpp`), so without help the game can read the
+previous step for one more frame. While a call runs, `Core::g_nx2_present_hook` writes one npad
+entry right after each count (`SyncNpad`, `ResourceManager::PublishNpad`, without the turbo and
+motion step). On Switch 2 the presenting thread waits in the vi2 call meanwhile, so its next read
+gets the new step. Switch 1 counts on the compositor thread, so a game read can still fall in the
+short gap between the count and that entry. If two vi2 sessions present at the same time, both
+hooks can read the later count, so a one-frame step can be lost. The call returns once the present
+after its last step has its release entry too. A slow frame stretches a step in time but not in
+frames: each step still covers the same number of presents.
 
 Release: the injector returns nothing from the end of the last step on, so the input ends on its
 exact frame even before the handler removes it. The handler removes it on every exit path

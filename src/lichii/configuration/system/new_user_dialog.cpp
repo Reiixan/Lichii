@@ -79,6 +79,21 @@ void NewUserDialog::setup(Common::UUID uuid, const std::string& username, const 
     mono.setPixelSize(14);
     ui->uuid->setFont(mono);
     ui->uuid->setMinimumWidth(366);
+    auto* details = new QToolButton(this);
+    details->setText(ui->label->text());
+    details->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    details->setCheckable(true);
+    ui->uuidColumn->insertWidget(0, details, 0, Qt::AlignLeft);
+    ui->label->hide();
+    const auto show_details = [this, details](bool visible) {
+        details->setArrowType(visible ? Qt::DownArrow : Qt::RightArrow);
+        ui->uuid->setVisible(visible);
+        ui->uuidVerified->setVisible(visible);
+        ui->generate->setVisible(visible && !m_editing);
+        ui->label_3->setVisible(visible);
+    };
+    connect(details, &QToolButton::toggled, this, show_details);
+    show_details(false);
     ui->revert->setIcon(
         Spotlight::Icon(QStringLiteral("arrow-counter-clockwise"), Spotlight::Color::Text(), 16));
     ui->revert->setToolTip(tr("Use the default picture"));
@@ -144,6 +159,7 @@ void NewUserDialog::setup(Common::UUID uuid, const std::string& username, const 
     connect(ui->selectImage, &QAbstractButton::clicked, this, &NewUserDialog::selectImage);
     connect(ui->setAvatar, &QAbstractButton::clicked, this, &NewUserDialog::setAvatar);
     connect(ui->generate, &QAbstractButton::clicked, this, &NewUserDialog::generateUUID);
+    connect(ui->generate, &QAbstractButton::clicked, this, &NewUserDialog::verifyUser);
 
     connect(this, &NewUserDialog::isDefaultAvatarChanged, this, &NewUserDialog::updateRevertButton);
     connect(this, &QDialog::accepted, this, &NewUserDialog::dispatchUser);

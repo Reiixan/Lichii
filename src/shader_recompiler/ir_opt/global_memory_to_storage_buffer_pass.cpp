@@ -17,6 +17,8 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
+#include "common/container/unordered_map.h"
+#include "common/container/unordered_set.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -98,6 +100,22 @@ struct RoutedAccess {
     small_vector<PointerArray, 2> arrays;
 };
 
+struct NativeSearchScratch {
+    Common::unordered_map<const IR::Inst*, u32> node_index;
+    std::vector<const IR::Inst*> pending;
+    /// 0 = not a source, 1 = source false, 2 = source true
+    std::vector<u8> sources;
+    std::vector<u32> load_global64_nodes;
+    std::vector<u32> edge_begin;
+    std::vector<u32> edges;
+    /// True when any operand of a Phi/Select/Shuffle/Extract was an immediate (forces complete=false)
+    std::vector<u8> has_immediate_arg;
+    std::vector<u8> complete;
+    std::vector<std::pair<u32, u8>> foreign_queue;
+    std::vector<u8> foreign_seen;
+    std::vector<u8> foreign_load;
+};
+
 struct StorageInfo {
     StorageBufferSet set;
     StorageInstVector to_replace;
@@ -109,17 +127,18 @@ struct StorageInfo {
     /// Track results by the instruction the search starts from, with and without the NVN bias:
     /// accesses through the same address share them, and a search can walk thousands of
     /// instructions (the IR does not change while storage buffers are collected).
-    std::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> biased_tracks;
-    std::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> unbiased_tracks;
+    Common::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> biased_tracks;
+    Common::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> unbiased_tracks;
     /// Instructions from which a search with (or without) the bias cannot succeed, so later
     /// searches from other addresses skip what failed ones walked.
     std::unordered_set<const IR::Inst*> biased_exhausted;
     std::unordered_set<const IR::Inst*> unbiased_exhausted;
-    std::unordered_map<const IR::Inst*, NativeCandidates> native_candidates;
+    Common::unordered_map<const IR::Inst*, NativeCandidates> native_candidates;
+    NativeSearchScratch native_scratch;
     /// Accesses left global whose candidates are complete and all bound
     std::vector<RoutedAccess> routed;
     /// Native accesses whose candidates include slots of a dynamically indexed pointer array.
-    std::unordered_set<const IR::Inst*> native_dynamic;
+    Common::unordered_set<const IR::Inst*> native_dynamic;
     /// A native access with several candidate pointers was left global.
     bool native_runtime_bounds{};
     /// Paired accesses bind the loaded pointers that compete with their pair; cleared when those
@@ -480,14 +499,17 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias,
         return storage_buffer;
     }};
     // A pointer loaded from memory is a new address, not an offset into the buffer that supplied
-    // it. Do not follow that load back to its own constant-buffer descriptor.
-    const auto stop_at_memory = [](IR::Value operand) {
-        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {
+    // it. Do not follow that load back to its own constant-buffer descriptor. Nor follow a 1-bit
+    // value (a comparison, a select's condition): it decides which value the address takes, and a
+    // word it compares is no part of the address.
+    const auto stop_at_memory_or_bool = [](IR::Value operand) {
+        if (!operand.IsImmediate() && (IsGlobalMemory(*operand.InstRecursive()) ||
+                                       operand.Type() == IR::Type::U1)) {
             return IR::Value{u32{0}};
         }
         return operand;
     };
-    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);
+    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory_or_bool);
 }
 
 /// Finds the one constant buffer word added directly into the low address, which is the base
@@ -549,13 +571,36 @@ struct TrackingConditions {
         IR::Block* header;
         IR::Block* merge;
     };
-    std::unordered_map<const IR::Inst*, IR::Block*> owners;
-    std::unordered_map<IR::Block*, std::vector<Scope>> scopes;
-    std::unordered_map<IR::Block*, std::vector<Scope>> merges;
-    std::unordered_map<IR::Block*, IR::Block*> loops;
+    struct BitKey {
+        const IR::Inst* inst;
+        const IR::Inst* assumed_inst;
+        u32 bit;
+        int assumed_tag;
+
+        bool operator==(const BitKey&) const noexcept = default;
+    };
+    struct BitKeyHash {
+        size_t operator()(const BitKey& k) const noexcept {
+            u64 h = reinterpret_cast<uintptr_t>(k.inst) * 0x9e3779b97f4a7c15ULL;
+            h ^= reinterpret_cast<uintptr_t>(k.assumed_inst) * 0xbf58476d1ce4e5b9ULL;
+            h ^= (u64{k.bit} << 32) ^ static_cast<u32>(k.assumed_tag);
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+            return static_cast<size_t>(h);
+        }
+    };
+    struct BitCacheEntry {
+        std::optional<Predicate> value;
+        bool in_progress{};
+    };
+    Common::unordered_map<const IR::Inst*, IR::Block*> owners;
+    Common::unordered_map<IR::Block*, std::vector<Scope>> scopes;
+    Common::unordered_map<IR::Block*, std::vector<Scope>> merges;
+    Common::unordered_map<IR::Block*, IR::Block*> loops;
     IR::Block* current{};
-    using BitKey = std::tuple<const IR::Inst*, u32, const IR::Inst*, int>;
-    mutable std::map<BitKey, std::optional<Predicate>> bit_cache;
+    mutable Common::unordered_map<BitKey, BitCacheEntry, BitKeyHash> bit_cache;
+    mutable Common::unordered_set<const IR::Block*> queried_merges;
 
     explicit TrackingConditions(IR::Program& program) {
         for (IR::Block* block : program.post_order_blocks) {
@@ -576,9 +621,13 @@ struct TrackingConditions {
                 loops[previous] = loop_stack.empty() ? nullptr : loop_stack.back();
                 break;
             case IR::AbstractSyntaxNode::Type::If: {
-                bit_cache.clear();
-                const Scope scope{Literal(node.data.if_node.cond), previous,
-                                  node.data.if_node.merge};
+                bool literal_unstable = false;
+                const Scope scope{Literal(node.data.if_node.cond, 256, &literal_unstable),
+                                  previous, node.data.if_node.merge};
+                if (literal_unstable || queried_merges.contains(scope.merge)) {
+                    bit_cache.clear();
+                    queried_merges.clear();
+                }
                 merges[scope.merge].push_back(scope);
                 active.push_back(scope);
                 break;
@@ -605,26 +654,44 @@ struct TrackingConditions {
         return std::nullopt;
     }
 
-    std::optional<Predicate> Bit(IR::Value value, u32 bit, u32 depth,
+    std::optional<Predicate> Bit(IR::Value value, u32 bit, u32 depth, bool& unstable,
                                  std::optional<Predicate> assumed = {}) const {
-        if (value.IsImmediate())
-            return BitImpl(value, bit, depth, assumed);
+        if (value.IsImmediate()) {
+            return BitImpl(value, bit, depth, unstable, assumed);
+        }
         const BitKey key{
-            value.InstRecursive(), bit, assumed ? assumed->first.TryInstRecursive() : nullptr,
-            assumed
-                ? (Constant(*assumed).has_value() ? 4 + *Constant(*assumed) : 1 + assumed->second)
-                : 0};
-        if (const auto found = bit_cache.find(key); found != bit_cache.end())
-            return found->second;
-        bit_cache[key] = std::nullopt;
-        const auto result = BitImpl(value, bit, depth, assumed);
-        bit_cache[key] = result;
+            .inst = value.InstRecursive(),
+            .assumed_inst = assumed ? assumed->first.TryInstRecursive() : nullptr,
+            .bit = bit,
+            .assumed_tag =
+                assumed
+                    ? (Constant(*assumed).has_value() ? 4 + *Constant(*assumed)
+                                                      : 1 + assumed->second)
+                    : 0,
+        };
+        if (const auto found = bit_cache.find(key); found != bit_cache.end()) {
+            if (found->second.in_progress) {
+                unstable = true;
+            }
+            return found->second.value;
+        }
+        bit_cache.emplace(key, BitCacheEntry{std::nullopt, true});
+        bool child_unstable = false;
+        const auto result = BitImpl(value, bit, depth, child_unstable, assumed);
+        if (child_unstable) {
+            unstable = true;
+        }
+        bit_cache[key] = BitCacheEntry{result, false};
         return result;
     }
 
-    std::optional<Predicate> BitImpl(IR::Value value, u32 bit, u32 depth,
+    std::optional<Predicate> BitImpl(IR::Value value, u32 bit, u32 depth, bool& unstable,
                                      std::optional<Predicate> assumed) const {
-        if (bit >= 32 || depth == 0) {
+        if (bit >= 32) {
+            return std::nullopt;
+        }
+        if (depth == 0) {
+            unstable = true;
             return std::nullopt;
         }
         if (value.IsImmediate()) {
@@ -634,6 +701,7 @@ struct TrackingConditions {
         if (inst->GetOpcode() == IR::Opcode::Phi && inst->NumArgs() == 2) {
             const auto owner = owners.find(inst);
             if (owner != owners.end()) {
+                queried_merges.insert(owner->second);
                 const auto merge = merges.find(owner->second);
                 if (merge != merges.end() && merge->second.size() == 1) {
                     const auto& branch = merge->second.front();
@@ -643,13 +711,14 @@ struct TrackingConditions {
                         if (assumed && assumed->first == branch.condition.first) {
                             const bool take_body = assumed->second == branch.condition.second;
                             return Bit(inst->Arg(take_body ? 1 - bypass : bypass), bit, depth - 1,
-                                       assumed);
+                                       unstable, assumed);
                         }
                         auto false_guard = branch.condition;
                         false_guard.second = !false_guard.second;
-                        const auto no = Bit(inst->Arg(bypass), bit, depth - 1, false_guard);
+                        const auto no =
+                            Bit(inst->Arg(bypass), bit, depth - 1, unstable, false_guard);
                         const auto yes =
-                            Bit(inst->Arg(1 - bypass), bit, depth - 1, branch.condition);
+                            Bit(inst->Arg(1 - bypass), bit, depth - 1, unstable, branch.condition);
                         if (no && yes) {
                             if (*no == *yes)
                                 return no;
@@ -669,8 +738,8 @@ struct TrackingConditions {
             return std::nullopt;
         }
         if (inst->GetOpcode() == IR::Opcode::SelectU32) {
-            const auto yes = Bit(inst->Arg(1), bit, depth - 1, assumed);
-            const auto no = Bit(inst->Arg(2), bit, depth - 1, assumed);
+            const auto yes = Bit(inst->Arg(1), bit, depth - 1, unstable, assumed);
+            const auto no = Bit(inst->Arg(2), bit, depth - 1, unstable, assumed);
             if (yes && no) {
                 if (*yes == *no)
                     return yes;
@@ -679,7 +748,7 @@ struct TrackingConditions {
                 if (yc && nc) {
                     if (*nc == *yc)
                         return Predicate{IR::Value{*yc}, true};
-                    auto cond = Literal(inst->Arg(0), depth - 1);
+                    auto cond = Literal(inst->Arg(0), depth - 1, &unstable);
                     cond.second = cond.second == *yc;
                     return cond;
                 }
@@ -687,8 +756,8 @@ struct TrackingConditions {
         }
         if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 ||
             inst->GetOpcode() == IR::Opcode::BitwiseAnd32) {
-            const auto lhs = Bit(inst->Arg(0), bit, depth - 1, assumed);
-            const auto rhs = Bit(inst->Arg(1), bit, depth - 1, assumed);
+            const auto lhs = Bit(inst->Arg(0), bit, depth - 1, unstable, assumed);
+            const auto rhs = Bit(inst->Arg(1), bit, depth - 1, unstable, assumed);
             const bool is_or = inst->GetOpcode() == IR::Opcode::BitwiseOr32;
             if (lhs) {
                 if (const auto c = Constant(*lhs))
@@ -703,28 +772,34 @@ struct TrackingConditions {
             inst->Arg(2).IsImmediate()) {
             if (bit >= inst->Arg(2).U32())
                 return Predicate{IR::Value{false}, true};
-            return Bit(inst->Arg(0), bit + inst->Arg(1).U32(), depth - 1, assumed);
+            return Bit(inst->Arg(0), bit + inst->Arg(1).U32(), depth - 1, unstable, assumed);
         }
         return std::nullopt;
     }
 
-    Predicate Literal(IR::Value value, u32 depth = 256) const {
+    Predicate Literal(IR::Value value, u32 depth = 256, bool* outer_unstable = nullptr) const {
         value = value.Resolve();
-        if (value.IsImmediate() || depth == 0) {
+        if (value.IsImmediate()) {
+            return {value, true};
+        }
+        if (depth == 0) {
+            if (outer_unstable) {
+                *outer_unstable = true;
+            }
             return {value, true};
         }
         const auto* inst = value.InstRecursive();
         switch (inst->GetOpcode()) {
         case IR::Opcode::ConditionRef:
-            return Literal(inst->Arg(0), depth - 1);
+            return Literal(inst->Arg(0), depth - 1, outer_unstable);
         case IR::Opcode::LogicalNot: {
-            auto result = Literal(inst->Arg(0), depth - 1);
+            auto result = Literal(inst->Arg(0), depth - 1, outer_unstable);
             result.second = !result.second;
             return result;
         }
         case IR::Opcode::SelectU1: {
-            if (const auto c = Constant(Literal(inst->Arg(0), depth - 1))) {
-                return Literal(inst->Arg(*c ? 1 : 2), depth - 1);
+            if (const auto c = Constant(Literal(inst->Arg(0), depth - 1, outer_unstable))) {
+                return Literal(inst->Arg(*c ? 1 : 2), depth - 1, outer_unstable);
             }
             break;
         }
@@ -746,19 +821,34 @@ struct TrackingConditions {
                     for (size_t arg = 0; arg < 2; ++arg) {
                         const auto mask = extract->Arg(arg).Resolve();
                         if (mask.IsImmediate() && std::has_single_bit(mask.U32())) {
+                            bool local_unstable = false;
                             if (auto result = Bit(extract->Arg(1 - arg),
-                                                  std::countr_zero(mask.U32()), depth - 1)) {
+                                                  static_cast<u32>(std::countr_zero(mask.U32())),
+                                                  depth - 1, local_unstable)) {
+                                if (local_unstable && outer_unstable) {
+                                    *outer_unstable = true;
+                                }
                                 result->second = result->second != is_zero;
                                 return *result;
+                            }
+                            if (local_unstable && outer_unstable) {
+                                *outer_unstable = true;
                             }
                         }
                     }
                 }
                 if (extract->GetOpcode() == IR::Opcode::BitFieldUExtract &&
                     extract->Arg(2).IsImmediate() && extract->Arg(2).U32() == 1) {
-                    if (auto result = Bit(input, 0, depth - 1)) {
+                    bool local_unstable = false;
+                    if (auto result = Bit(input, 0, depth - 1, local_unstable)) {
+                        if (local_unstable && outer_unstable) {
+                            *outer_unstable = true;
+                        }
                         result->second = result->second != is_zero;
                         return *result;
+                    }
+                    if (local_unstable && outer_unstable) {
+                        *outer_unstable = true;
                     }
                 }
             }
@@ -1192,73 +1282,98 @@ bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u3
     }
 }
 
+bool IsNativePointerNode(const IR::Inst* inst) noexcept {
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::Phi:
+    case IR::Opcode::SelectU32:
+    case IR::Opcode::ShuffleIndex:
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::GetCbufU32:
+    case IR::Opcode::GetCbufU32x2:
+    case IR::Opcode::LoadGlobal64:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Peels offset additions and low-word extracts that cannot introduce pointer candidates so
+/// accesses sharing a base pointer reuse the same NativePointerCandidates cache entry.
+const IR::Inst* CanonicalNativePointerRoot(const IR::Inst* inst) noexcept {
+    for (u32 steps = 0; steps < 64; ++steps) {
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::CompositeExtractU32x2:
+            if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0 &&
+                !inst->Arg(0).IsImmediate()) {
+                inst = inst->Arg(0).InstRecursive();
+                continue;
+            }
+            return inst;
+        case IR::Opcode::IAdd32: {
+            const IR::Value a0{inst->Arg(0)};
+            const IR::Value a1{inst->Arg(1)};
+            const bool f0{!a0.IsImmediate() && IsNativePointerNode(a0.InstRecursive())};
+            const bool f1{!a1.IsImmediate() && IsNativePointerNode(a1.InstRecursive())};
+            if (f0 && !f1) {
+                inst = a0.InstRecursive();
+                continue;
+            }
+            if (f1 && !f0) {
+                inst = a1.InstRecursive();
+                continue;
+            }
+            return inst;
+        }
+        default:
+            return inst;
+        }
+    }
+    return inst;
+}
+
 /// Native programs: every constant buffer pointer the low address can come from, following only
 /// additions, selects and phis. A predicated address assignment becomes a phi whose other input
 /// can point into a different buffer, so the search does not stop at the first pointer. A pointer
 /// read from an array at a dynamic offset contributes every mapped slot of the array.
-NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& env, bool& dynamic,
+NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env, bool& dynamic,
                                          StorageInfo& info, const TrackingConditions& conditions) {
     NativeCandidates result;
-    auto& candidates{result.pointers};
-    // Whether each pointer source the search reached (a constant buffer read or a table load)
-    // gave its pointers: a missing entry is one that did not.
-    std::unordered_map<const IR::Inst*, bool> sources;
-    // Table loads whose pointer reaches the address from another iteration (a loop back edge) or
-    // another lane (a shuffle): the access's conditions say nothing about their table pointer.
-    std::unordered_set<const IR::Inst*> foreign_loads;
-    {
-        std::deque<std::pair<const IR::Inst*, bool>> queue{{low_addr.InstRecursive(), false}};
-        std::array<std::unordered_set<const IR::Inst*>, 2> seen;
-        while (!queue.empty()) {
-            const auto [inst, foreign] = queue.front();
-            queue.pop_front();
-            if (!seen[foreign].insert(inst).second) {
-                continue;
-            }
-            const auto follow = [&](const IR::Value& value, bool next_foreign) {
-                if (!value.IsImmediate()) {
-                    queue.emplace_back(value.InstRecursive(), next_foreign);
-                }
-            };
-            switch (inst->GetOpcode()) {
-            case IR::Opcode::IAdd32:
-            case IR::Opcode::Phi:
-                for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
-                    follow(inst->Arg(arg), foreign || (inst->GetOpcode() == IR::Opcode::Phi &&
-                                                       conditions.IsBackEdge(inst, arg)));
-                }
-                break;
-            case IR::Opcode::SelectU32:
-                follow(inst->Arg(1), foreign);
-                follow(inst->Arg(2), foreign);
-                break;
-            case IR::Opcode::ShuffleIndex:
-                follow(inst->Arg(0), true);
-                break;
-            case IR::Opcode::CompositeExtractU32x2:
-                if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0) {
-                    follow(inst->Arg(0), foreign);
-                }
-                break;
-            case IR::Opcode::LoadGlobal64:
-                if (foreign) {
-                    foreign_loads.insert(inst);
-                }
-                break;
-            default:
-                break;
-            }
-        }
+    if (!IsNativePointerNode(root)) {
+        return result;
     }
-    small_vector<const IR::Inst*, 16> pending{low_addr.InstRecursive()};
-    std::unordered_set<const IR::Inst*> visited{pending.front()};
-    const auto enqueue = [&](const IR::Value& value) {
-        if (!value.IsImmediate() && visited.insert(value.InstRecursive()).second) {
-            pending.push_back(value.InstRecursive());
+    auto& candidates{result.pointers};
+    auto& scratch{info.native_scratch};
+    scratch.node_index.clear();
+    scratch.pending.clear();
+    scratch.sources.clear();
+    scratch.load_global64_nodes.clear();
+    scratch.edge_begin.clear();
+    scratch.edges.clear();
+    scratch.has_immediate_arg.clear();
+
+    const auto intern = [&](const IR::Inst* inst) -> u32 {
+        const auto [it, inserted] =
+            scratch.node_index.emplace(inst, static_cast<u32>(scratch.pending.size()));
+        if (inserted) {
+            scratch.pending.push_back(inst);
+            scratch.sources.push_back(0);
+            scratch.has_immediate_arg.push_back(0);
         }
+        return it->second;
     };
-    for (size_t next = 0; next < pending.size(); ++next) {
-        const IR::Inst* const inst{pending[next]};
+    const auto enqueue_edge = [&](u32 node_idx, const IR::Value& value) {
+        if (value.IsImmediate()) {
+            scratch.has_immediate_arg[node_idx] = 1;
+            return;
+        }
+        scratch.edges.push_back(intern(value.InstRecursive()));
+    };
+
+    intern(root);
+    for (u32 next = 0; next < scratch.pending.size(); ++next) {
+        const IR::Inst* const inst{scratch.pending[next]};
+        scratch.edge_begin.push_back(static_cast<u32>(scratch.edges.size()));
         switch (inst->GetOpcode()) {
         case IR::Opcode::GetCbufU32:
         case IR::Opcode::GetCbufU32x2: {
@@ -1286,7 +1401,7 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                         }
                     }
                 }
-                sources.emplace(inst, complete);
+                scratch.sources[next] = complete ? 2 : 1;
                 break;
             }
             if (!index.IsImmediate() || !offset.IsImmediate()) {
@@ -1298,29 +1413,99 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
             if (is_pointer && !ContainsAddr(candidates, pointer)) {
                 candidates.push_back(pointer);
             }
-            sources.emplace(inst, is_pointer);
+            scratch.sources[next] = is_pointer ? 2 : 1;
             break;
         }
         case IR::Opcode::IAdd32:
         case IR::Opcode::Phi:
             for (size_t arg = inst->NumArgs(); arg--;) {
-                enqueue(inst->Arg(arg));
+                enqueue_edge(next, inst->Arg(arg));
             }
             break;
         case IR::Opcode::SelectU32:
-            enqueue(inst->Arg(1));
-            enqueue(inst->Arg(2));
+            enqueue_edge(next, inst->Arg(1));
+            enqueue_edge(next, inst->Arg(2));
             break;
         case IR::Opcode::ShuffleIndex:
             // A pointer made uniform (R2UR broadcasts the first active lane's value).
-            enqueue(inst->Arg(0));
+            enqueue_edge(next, inst->Arg(0));
             break;
         case IR::Opcode::CompositeExtractU32x2:
             if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0) {
-                enqueue(inst->Arg(0));
+                enqueue_edge(next, inst->Arg(0));
+            } else {
+                scratch.has_immediate_arg[next] = 1;
             }
             break;
-        case IR::Opcode::LoadGlobal64: {
+        case IR::Opcode::LoadGlobal64:
+            scratch.load_global64_nodes.push_back(next);
+            break;
+        default:
+            break;
+        }
+    }
+    scratch.edge_begin.push_back(static_cast<u32>(scratch.edges.size()));
+
+    if (!scratch.load_global64_nodes.empty()) {
+        // Table loads whose pointer reaches the address from another iteration (a loop back edge)
+        // or another lane (a shuffle): the access's conditions say nothing about their table
+        // pointer.
+        const size_t n{scratch.pending.size()};
+        scratch.foreign_seen.assign(n * 2, 0);
+        scratch.foreign_load.assign(n, 0);
+        scratch.foreign_queue.clear();
+        scratch.foreign_queue.emplace_back(0U, u8{0});
+        for (size_t head = 0; head < scratch.foreign_queue.size(); ++head) {
+            const auto [idx, foreign] = scratch.foreign_queue[head];
+            const size_t seen_slot = static_cast<size_t>(idx) * 2 + foreign;
+            if (scratch.foreign_seen[seen_slot]) {
+                continue;
+            }
+            scratch.foreign_seen[seen_slot] = 1;
+            const IR::Inst* const inst{scratch.pending[idx]};
+            const auto follow = [&](const IR::Value& value, u8 next_foreign) {
+                if (!value.IsImmediate()) {
+                    const auto it = scratch.node_index.find(value.InstRecursive());
+                    if (it != scratch.node_index.end()) {
+                        scratch.foreign_queue.emplace_back(it->second, next_foreign);
+                    }
+                }
+            };
+            switch (inst->GetOpcode()) {
+            case IR::Opcode::IAdd32:
+            case IR::Opcode::Phi:
+                for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+                    const u8 next_foreign =
+                        (foreign != 0 || (inst->GetOpcode() == IR::Opcode::Phi &&
+                                          conditions.IsBackEdge(inst, arg)))
+                            ? u8{1}
+                            : u8{0};
+                    follow(inst->Arg(arg), next_foreign);
+                }
+                break;
+            case IR::Opcode::SelectU32:
+                follow(inst->Arg(1), foreign);
+                follow(inst->Arg(2), foreign);
+                break;
+            case IR::Opcode::ShuffleIndex:
+                follow(inst->Arg(0), 1);
+                break;
+            case IR::Opcode::CompositeExtractU32x2:
+                if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0) {
+                    follow(inst->Arg(0), foreign);
+                }
+                break;
+            case IR::Opcode::LoadGlobal64:
+                if (foreign != 0) {
+                    scratch.foreign_load[idx] = 1;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+        for (const u32 load_idx : scratch.load_global64_nodes) {
+            const IR::Inst* const inst{scratch.pending[load_idx]};
             // A pointer loaded from the memory a constant buffer pointer points to (the binding
             // reads it again for every dispatch and draw).
             // The table address: a tracked low word, or a constant buffer pointer packed whole.
@@ -1329,7 +1514,7 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
             const auto holder_addr{TrackLowAddress(const_cast<IR::Inst*>(inst))};
             if (holder_addr) {
                 if (holder_addr->value.IsImmediate()) {
-                    break;
+                    continue;
                 }
                 holder_root = holder_addr->value.InstRecursive();
                 holder_offset = holder_addr->imm_offset;
@@ -1345,26 +1530,20 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                 if (address.IsImmediate() ||
                     address.InstRecursive()->GetOpcode() != IR::Opcode::PackUint2x32 ||
                     address.InstRecursive()->Arg(0).IsImmediate()) {
-                    break;
+                    continue;
                 }
                 holder_root = address.InstRecursive()->Arg(0).InstRecursive();
             }
             if (holder_offset < 0 || !Common::IsAligned(holder_offset, 8)) {
-                break;
+                continue;
             }
             const u32 indirect{static_cast<u32>(holder_offset)};
             bool table_complete{true};
-            // The table pointer can also be one of several constant buffer pointers (a phi or
-            // select of them), or an entry of a constant buffer array indexed at run time (one
-            // table per object type: every slot whose table entry is a pointer). Those are table
-            // candidates, bound only in the bindings the other storage buffers leave free.
             const auto add = [&](const StorageBufferAddr& pointer, bool table) {
                 if (ContainsAddr(candidates, pointer)) {
                     return;
                 }
                 if (table && env.ShaderStage() != Stage::Compute) {
-                    // Graphics programs bind every candidate for every draw: table entries
-                    // multiply the storage buffers of draws that never read them.
                     table_complete = false;
                     return;
                 }
@@ -1381,10 +1560,8 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                 candidates.push_back(pointer);
                 dynamic = true;
             };
-            // Each holder, whether it was reached through a phi or select, and whether its value
-            // can come from another iteration or lane
             small_vector<std::tuple<const IR::Inst*, bool, bool>, 4> holders{
-                {holder_root, false, foreign_loads.contains(inst)}};
+                {holder_root, false, scratch.foreign_load[load_idx] != 0}};
             std::array<std::unordered_set<const IR::Inst*>, 2> holder_visited;
             holder_visited[std::get<2>(holders.front())].insert(holder_root);
             for (size_t pending_holder = 0; pending_holder < holders.size(); ++pending_holder) {
@@ -1412,8 +1589,6 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                     }
                     continue;
                 case IR::Opcode::Phi: {
-                    // A predicated table pointer assignment: the input of the path that skips it
-                    // cannot reach an access under the same predicate.
                     small_vector<size_t, 4> feasible;
                     for (size_t arg = 0; arg < holder->NumArgs(); ++arg) {
                         if (foreign || conditions.AllowsPhi(holder, arg)) {
@@ -1482,60 +1657,58 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                     }
                 }
             }
-            sources.emplace(inst, table_complete);
-            break;
-        }
-        default:
-            break;
+            scratch.sources[load_idx] = table_complete ? 2 : 1;
         }
     }
+
     // The pointer is in one input of an addition (the others are offsets), in every input of a phi
     // or select. A greatest fixed point: a phi reached again through a loop is complete when the
     // values entering the loop are.
-    std::unordered_map<const IR::Inst*, bool> complete;
-    for (const IR::Inst* const inst : pending) {
-        complete.emplace(inst, true);
-    }
-    const auto is_complete = [&](const IR::Value& value) {
-        return !value.IsImmediate() && complete.at(value.InstRecursive());
-    };
+    const size_t n{scratch.pending.size()};
+    scratch.complete.assign(n, 1);
     for (bool changed{true}; changed;) {
         changed = false;
-        for (const IR::Inst* const inst : pending) {
-            bool value{};
+        for (size_t idx = n; idx-- > 0;) {
+            const IR::Inst* const inst{scratch.pending[idx]};
+            const u32 begin{scratch.edge_begin[idx]};
+            const u32 end{scratch.edge_begin[idx + 1]};
+            u8 value{};
             switch (inst->GetOpcode()) {
             case IR::Opcode::IAdd32:
-                value = is_complete(inst->Arg(0)) || is_complete(inst->Arg(1));
-                break;
-            case IR::Opcode::Phi:
-                value = true;
-                for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
-                    value &= is_complete(inst->Arg(arg));
+                for (u32 e = begin; e < end; ++e) {
+                    if (scratch.complete[scratch.edges[e]]) {
+                        value = 1;
+                        break;
+                    }
                 }
                 break;
+            case IR::Opcode::Phi:
             case IR::Opcode::SelectU32:
-                value = is_complete(inst->Arg(1)) && is_complete(inst->Arg(2));
-                break;
             case IR::Opcode::ShuffleIndex:
-                value = is_complete(inst->Arg(0));
-                break;
             case IR::Opcode::CompositeExtractU32x2:
-                value = inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0 &&
-                        is_complete(inst->Arg(0));
+                if (scratch.has_immediate_arg[idx]) {
+                    value = 0;
+                } else {
+                    value = 1;
+                    for (u32 e = begin; e < end; ++e) {
+                        if (!scratch.complete[scratch.edges[e]]) {
+                            value = 0;
+                            break;
+                        }
+                    }
+                }
                 break;
-            default: {
-                const auto source{sources.find(inst)};
-                value = source != sources.end() && source->second;
+            default:
+                value = scratch.sources[idx] == 2 ? u8{1} : u8{0};
                 break;
             }
-            }
-            if (value != complete[inst]) {
-                complete[inst] = value;
+            if (value != scratch.complete[idx]) {
+                scratch.complete[idx] = value;
                 changed = true;
             }
         }
     }
-    result.complete = complete.at(low_addr.InstRecursive());
+    result.complete = scratch.complete[0] != 0;
     return result;
 }
 
@@ -1573,7 +1746,7 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
     // loaded path's records out of bounds, as zeros, so look for loaded pointers here as well.
     const bool paired_found = storage_buffer.has_value();
     if (native && !low_addr.IsImmediate()) {
-        const IR::Inst* const start{low_addr.InstRecursive()};
+        const IR::Inst* const start{CanonicalNativePointerRoot(low_addr.InstRecursive())};
         auto it{info.native_candidates.find(start)};
         if (it != info.native_candidates.end() && it->second.pruned_at &&
             it->second.pruned_at != conditions.current) {
@@ -1584,8 +1757,7 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         if (it == info.native_candidates.end()) {
             bool dynamic{};
             it = info.native_candidates
-                     .emplace(start,
-                              NativePointerCandidates(low_addr, env, dynamic, info, conditions))
+                     .emplace(start, NativePointerCandidates(start, env, dynamic, info, conditions))
                      .first;
             if (dynamic) {
                 info.native_dynamic.insert(start);
@@ -1649,6 +1821,8 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                 info.native_runtime_bounds = true;
                 if (all_bound) {
                     info.routed.push_back(std::move(routed));
+                } else if (IsGlobalMemoryWrite(inst)) {
+                    info.untracked_writes = true;
                 }
                 return true;
             }
@@ -2390,8 +2564,25 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
             analysis->second.AddStore(*storage_inst.inst, extents[storage_inst.storage_buffer]);
         }
     }
+    for (RoutedAccess& routed : info.routed) {
+        // A dynamic index can reach slots past those searched, bound for other accesses
+        const bool is_write{IsGlobalMemoryWrite(*routed.inst)};
+        for (const PointerArray& array : routed.arrays) {
+            for (const StorageBufferAddr& buffer : info.set) {
+                if (buffer.index == array.first.index && buffer.indirect == array.first.indirect &&
+                    buffer.offset >= array.first.offset &&
+                    (buffer.offset - array.first.offset) % array.stride == 0) {
+                    routed.buffers.insert(buffer);
+                    if (is_write) {
+                        info.writes.insert(buffer);
+                    }
+                }
+            }
+        }
+    }
+    const bool mark_all_native_written{info.untracked_writes && program.info.native_global_bounds};
     for (const StorageBufferAddr& storage_buffer : info.set) {
-        const bool is_written{info.writes.contains(storage_buffer)};
+        const bool is_written{mark_all_native_written || info.writes.contains(storage_buffer)};
         const auto extent{extents.find(storage_buffer)};
         program.info.storage_buffers_descriptors.push_back({
             .cbuf_index = storage_buffer.index,
@@ -2408,16 +2599,6 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
     // them, so the backend routes it among them alone (one routing function per distinct set).
     std::map<std::vector<u32>, u32> route_indices;
     for (RoutedAccess& routed : info.routed) {
-        // A dynamic index can reach slots past those searched, bound for other accesses
-        for (const PointerArray& array : routed.arrays) {
-            for (const StorageBufferAddr& buffer : info.set) {
-                if (buffer.index == array.first.index && buffer.indirect == array.first.indirect &&
-                    buffer.offset >= array.first.offset &&
-                    (buffer.offset - array.first.offset) % array.stride == 0) {
-                    routed.buffers.insert(buffer);
-                }
-            }
-        }
         if (routed.buffers.size() == info.set.size()) {
             continue;
         }

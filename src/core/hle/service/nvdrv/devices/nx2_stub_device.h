@@ -42,6 +42,19 @@ constexpr bool Nx2RangeInside(u64 start, u64 size, u64 span_start, u64 span_size
            size <= span_size - (start - span_start);
 }
 
+template <typename Ranges>
+std::optional<u64> Nx2ImageAliasAddress(const Ranges& ranges, u64 cpu_address, u64 size) {
+    auto it = ranges.upper_bound({cpu_address, ~u64{0}});
+    while (it != ranges.begin()) {
+        --it;
+        const auto [base, length] = it->first;
+        if (Nx2RangeInside(cpu_address, size, base, length)) {
+            return it->second.address + (cpu_address - base);
+        }
+    }
+    return std::nullopt;
+}
+
 // Erases the device ranges of `ranges` (keyed by CPU start and size) that lie inside
 // [cpu_address, +size) and passes each to `release`. A game maps parts of one memory at offsets
 // (211), so the key a range was made under is rarely the span released later; ranges that reach
@@ -88,7 +101,7 @@ public:
     using BackListener = std::function<void(u64 gpu_address, u64 cpu_address, u64 size)>;
     /// A tile of a sparse region shows process memory [cpu_address, +size), or reads zero again
     /// (cpu_address 0).
-    using TileListener = std::function<void(u64 gpu_address, u64 cpu_address, u64 size)>;
+    using TileListener = std::function<void(u64 gpu_address, u64 cpu_address, u64 size, bool publish)>;
 
     static Nx2GpuMemoryRegistry& Get() {
         static Nx2GpuMemoryRegistry registry;
@@ -99,17 +112,19 @@ public:
         MapAt(address, address, size);
     }
 
-    void MapAt(u64 gpu_address, u64 cpu_address, u64 size) {
-        MapAt(0, 0, gpu_address, cpu_address, size);
+    void MapAt(u64 gpu_address, u64 cpu_address, u64 size, bool image_alias = false) {
+        MapAt(0, 0, gpu_address, cpu_address, size, image_alias);
     }
 
-    void MapAt(u32 handle, u64 offset, u64 gpu_address, u64 cpu_address, u64 size) {
+    void MapAt(u32 handle, u64 offset, u64 gpu_address, u64 cpu_address, u64 size,
+               bool image_alias = false) {
         Notification notification;
         {
             std::scoped_lock lk{mutex};
             TrimMappings(gpu_address, size);
-            mappings.push_back({gpu_address, cpu_address, size, handle, offset});
-            Collect(notification, &Listeners::map, gpu_address, cpu_address, size);
+            mappings.push_back({gpu_address, cpu_address, size, handle, offset, image_alias});
+            Collect(notification, image_alias ? &Listeners::alias : &Listeners::map, gpu_address,
+                    cpu_address, size);
             Seal(notification);
         }
         Deliver(std::move(notification));
@@ -234,6 +249,7 @@ public:
         {
             std::scoped_lock lk{mutex};
             sparse_regions.erase(gpu_address);
+            TrimMappings(gpu_address, size);
             Collect(notification, &Listeners::sparse, gpu_address, size, false);
             Seal(notification);
         }
@@ -264,13 +280,14 @@ public:
     // shows the process memory at cpu_address, the game's own memory (sub 101), or with
     // cpu_address 0 it is unmapped and reads zero. The GPU mapping stays as it is; only the
     // region's device pages change, in GPU-thread order.
-    void MapSparseTile(u64 gpu_address, u64 cpu_address, u64 size) {
-        NotifyListeners(&Listeners::tile, gpu_address, cpu_address, size);
+    void MapSparseTile(u64 gpu_address, u64 cpu_address, u64 size, bool publish = false) {
+        NotifyListeners(&Listeners::tile, gpu_address, cpu_address, size, publish);
     }
 
     void AddListener(const void* owner, Listener listener, UnmapListener unmap_listener,
                      ReleaseListener release_listener = {}, SparseListener sparse_listener = {},
-                     BackListener back_listener = {}, TileListener tile_listener = {}) {
+                     BackListener back_listener = {}, TileListener tile_listener = {},
+                     Listener alias_listener = {}) {
         // The replay of existing mappings runs outside `mutex`, like every other listener call:
         // the listener (an address space's Nx2Map) queues blocking GPU-thread work, and the GPU
         // thread's back reaches the registry from BackSparseWrite; under the mutex the replay
@@ -280,26 +297,33 @@ public:
         Notification replay;
         {
             std::scoped_lock lk{mutex};
-            listeners.insert_or_assign(owner, Listeners{std::move(listener), std::move(unmap_listener),
-                                                        std::move(release_listener),
-                                                        std::move(sparse_listener),
-                                                        std::move(back_listener),
-                                                        std::move(tile_listener)});
+            if (!alias_listener) {
+                alias_listener = listener;
+            }
+            listeners.insert_or_assign(
+                owner, Listeners{std::move(listener), std::move(unmap_listener),
+                                 std::move(release_listener), std::move(sparse_listener),
+                                 std::move(back_listener), std::move(tile_listener),
+                                 std::move(alias_listener)});
             // Registered before the replay runs, so RemoveListener (which erases under the same
             // mutex and waits for in-flight calls) also protects the new owner during it.
             const auto& registered = listeners.at(owner);
-            if (registered.map) {
-                for (const auto& m : mappings) {
-                    replay.calls.push_back([fn = registered.map, m] {
-                        fn(m.gpu_address, m.cpu_address, m.size);
-                    });
-                }
-            }
             if (registered.sparse) {
                 for (const auto& [gpu_address, size] : sparse_regions) {
                     replay.calls.push_back([fn = registered.sparse, gpu_address, size] {
                         fn(gpu_address, size, true);
                     });
+                }
+            }
+            if (registered.map) {
+                for (const bool alias : {false, true}) {
+                    const auto& fn = alias ? registered.alias : registered.map;
+                    for (const auto& m : mappings) {
+                        if (m.image_alias == alias) {
+                            replay.calls.push_back(
+                                [fn, m] { fn(m.gpu_address, m.cpu_address, m.size); });
+                        }
+                    }
                 }
             }
             Seal(replay);
@@ -389,6 +413,20 @@ public:
         return range.second + (cpu_address - start);
     }
 
+    bool HasImageIdentity(u64 address, u64 size) {
+        std::scoped_lock lk{mutex, device_mutex};
+        const auto next = device_ranges.upper_bound(address);
+        if (next == device_ranges.begin()) {
+            return false;
+        }
+        const auto& [start, range] = *std::prev(next);
+        return Nx2RangeInside(address, size, start, range.first) &&
+               std::ranges::any_of(mappings, [address, size](const auto& mapping) {
+                   return mapping.gpu_address == mapping.cpu_address &&
+                          Nx2RangeInside(address, size, mapping.gpu_address, mapping.size);
+               });
+    }
+
     std::optional<u64> GpuAddressOf(u32 handle, u64 offset) {
         std::scoped_lock lk{mutex};
         for (auto it = mappings.rbegin(); it != mappings.rend(); ++it) {
@@ -438,6 +476,7 @@ private:
         u64 size;
         u32 handle;
         u64 offset;
+        bool image_alias;
     };
 
     struct Listeners {
@@ -447,6 +486,7 @@ private:
         SparseListener sparse;
         BackListener back;
         TileListener tile;
+        Listener alias;
     };
 
     // Drops [gpu_address, +size) from the recorded mappings, keeping the parts outside it.
@@ -461,12 +501,12 @@ private:
                 continue;
             }
             if (m.gpu_address < gpu_address) {
-                kept.push_back({m.gpu_address, m.cpu_address, gpu_address - m.gpu_address,
-                                m.handle, m.offset});
+                kept.push_back({m.gpu_address, m.cpu_address, gpu_address - m.gpu_address, m.handle,
+                                m.offset, m.image_alias});
             }
             if (m_end > end) {
-                kept.push_back({end, m.cpu_address + (end - m.gpu_address), m_end - end,
-                                m.handle, m.offset + (end - m.gpu_address)});
+                kept.push_back({end, m.cpu_address + (end - m.gpu_address), m_end - end, m.handle,
+                                m.offset + (end - m.gpu_address), m.image_alias});
             }
         }
         mappings = std::move(kept);

@@ -71,3 +71,47 @@ TEST_CASE("Retired depth allocations obey size, count, age and pressure limits",
     REQUIRE_FALSE(pool.Acquire(RaidersDepth));
     REQUIRE(pool.Bytes() == 0);
 }
+
+TEST_CASE("TransientImageReusePool supports dynamic sizing and amortized expiration",
+          "[depth_image_reuse]") {
+    using TPool = VideoCommon::TransientImageReusePool<std::unique_ptr<int>>;
+    constexpr VideoCommon::TransientImageReuseKey key{
+        .format = 16, .width = 1280, .height = 720, .layers = 1, .levels = 1, .samples = 1};
+    TPool pool;
+    pool.Configure(100, 3, 2);
+
+    for (int i = 1; i <= 4; ++i) {
+        auto img = std::make_unique<int>(i);
+        REQUIRE(pool.Recycle(key, img, 30));
+    }
+    // 4th recycle exceeds max_images=3 (and 4*30>100): evicts oldest (#1).
+    REQUIRE(pool.Size() == 3);
+    REQUIRE(pool.Bytes() == 90);
+
+    // Shrink cap to 60 bytes: evicts #2 immediately.
+    pool.Configure(60, 3, 2);
+    REQUIRE(pool.Size() == 2);
+    REQUIRE(pool.Bytes() == 60);
+
+    // Clear drops all entries immediately.
+    pool.Clear();
+    REQUIRE(pool.Size() == 0);
+    REQUIRE(pool.Bytes() == 0);
+
+    // Age expiration in Tick() is amortized to MaxExpiresPerTick entries per frame.
+    pool.Configure(1000, 16, 2);
+    const size_t batch = TPool::MaxExpiresPerTick + 2;
+    for (size_t i = 0; i < batch; ++i) {
+        auto img = std::make_unique<int>(static_cast<int>(i));
+        REQUIRE(pool.Recycle(key, img, 10));
+    }
+    REQUIRE(pool.Size() == batch);
+    pool.Tick(); // age 1: none expired yet
+    REQUIRE(pool.Size() == batch);
+    pool.Tick(); // age 2: expires at most MaxExpiresPerTick entries
+    REQUIRE(pool.Size() == 2);
+    REQUIRE(pool.Bytes() == 20);
+    pool.Tick(); // age 3: drains the remaining 2 entries
+    REQUIRE(pool.Size() == 0);
+    REQUIRE(pool.Bytes() == 0);
+}

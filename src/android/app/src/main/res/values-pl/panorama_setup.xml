@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Krok %1$d z %2$d</string>
+    <string name="panorama_setup_welcome">Witaj w Lichii</string>
+    <string name="panorama_setup_welcome_body">Dodaj gry teraz lub skonfiguruj bibliotekę później w ustawieniach.</string>
+    <string name="panorama_setup_notifications">Opcjonalnie. Dotknij powiadomienia, aby wrócić do gry.</string>
+    <string name="panorama_setup_notifications_on">Włączone</string>
+    <string name="panorama_setup_files">Pliki gier</string>
+    <string name="panorama_setup_files_body">Wybierz folder z grami i zaimportuj potrzebne pliki.</string>
+    <string name="panorama_setup_firmware">Niektóre gry wymagają oprogramowania układowego w formacie ZIP.</string>
+    <string name="panorama_setup_games">Wybierz, gdzie szukać gier.</string>
+    <string name="panorama_setup_scaling">Opcjonalnie. Dodaj Lossless.dll, aby generować klatki.</string>
+    <string name="panorama_setup_ready">Wszystko gotowe</string>
+    <string name="panorama_setup_ready_body">W ustawieniach możesz w każdej chwili dodawać foldery i zarządzać plikami.</string>
+    <string name="panorama_setup_open">Otwórz bibliotekę</string>
+</resources>

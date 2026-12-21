@@ -16,6 +16,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSpinBox>
 
@@ -84,7 +85,7 @@ ConfigureSystem::ConfigureSystem(Core::System& system_,
     };
 
     const auto update_date_offset = [this]() {
-        if (!checkbox_rtc || !checkbox_rtc->isChecked()) {
+        if (updating_rtc_time || !checkbox_rtc || !checkbox_rtc->isChecked()) {
             return;
         }
         const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
@@ -244,7 +245,7 @@ void ConfigureSystem::UpdateRtcTime() {
     previous_time = static_cast<u64>((std::max<s64>)(0, target_time));
 
     const auto date = QDateTime::fromSecsSinceEpoch(static_cast<qint64>(previous_time));
-    const QSignalBlocker blocker(date_rtc);
+    const QScopedValueRollback updating(updating_rtc_time, true);
     date_rtc->setDateTime(date);
 }
 

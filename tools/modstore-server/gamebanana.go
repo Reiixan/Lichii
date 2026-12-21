@@ -26,14 +26,15 @@ type gameBananaCredit struct {
 }
 
 type gameBananaFile struct {
-	ID              int64           `json:"id"`
-	Name            string          `json:"name"`
-	SizeBytes       int64           `json:"size_bytes"`
-	UploadedAt      time.Time       `json:"uploaded_at"`
-	DownloadURL     string          `json:"download_url"`
-	SHA256          *string         `json:"sha256"`
-	BuildIDs        []string        `json:"build_ids"`
-	AmbiguousLayout json.RawMessage `json:"ambiguous_layout,omitempty"`
+	ID                int64           `json:"id"`
+	Name              string          `json:"name"`
+	SizeBytes         int64           `json:"size_bytes"`
+	UploadedAt        time.Time       `json:"uploaded_at"`
+	DownloadURL       string          `json:"download_url"`
+	SHA256            *string         `json:"sha256"`
+	BuildIDs          []string        `json:"build_ids"`
+	AmbiguousLayout   json.RawMessage `json:"ambiguous_layout,omitempty"`
+	UnsupportedLayout json.RawMessage `json:"unsupported_layout,omitempty"`
 }
 
 type gameBananaMetadata struct {
@@ -94,10 +95,13 @@ func validateGameBananaMod(m gameBananaModInput) error {
 			(file.SHA256 == nil && len(file.BuildIDs) != 0) {
 			return invalid(fmt.Sprintf("invalid GameBanana file %d for listing %d", file.ID, m.ID))
 		}
-		switch string(file.AmbiguousLayout) {
-		case "", "true", "false":
-		default:
-			return invalid(fmt.Sprintf("expected a boolean ambiguous_layout for GameBanana file %d", file.ID))
+		for name, marker := range map[string]json.RawMessage{
+			"ambiguous_layout": file.AmbiguousLayout, "unsupported_layout": file.UnsupportedLayout} {
+			switch string(marker) {
+			case "", "true", "false":
+			default:
+				return invalid(fmt.Sprintf("expected a boolean %s for GameBanana file %d", name, file.ID))
+			}
 		}
 		seen[file.ID] = true
 		for _, build := range file.BuildIDs {
@@ -164,7 +168,7 @@ func (s *store) putGameBanana(w http.ResponseWriter, r *http.Request) error {
 			} else {
 				m.PreviewURLs = []string{}
 			}
-			layouts := make(map[int64]json.RawMessage)
+			layouts := make(map[int64]gameBananaFile)
 			var raw string
 			err = tx.QueryRowContext(ctx, "SELECT metadata FROM gamebanana WHERE mod_id=?", id).Scan(&raw)
 			if err == nil {
@@ -173,7 +177,7 @@ func (s *store) putGameBanana(w http.ResponseWriter, r *http.Request) error {
 					return err
 				}
 				for _, file := range previous.Files {
-					layouts[file.ID] = file.AmbiguousLayout
+					layouts[file.ID] = file
 				}
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
@@ -181,7 +185,10 @@ func (s *store) putGameBanana(w http.ResponseWriter, r *http.Request) error {
 			for i := range m.Files {
 				file := &m.Files[i]
 				if file.AmbiguousLayout == nil {
-					file.AmbiguousLayout = layouts[file.ID]
+					file.AmbiguousLayout = layouts[file.ID].AmbiguousLayout
+				}
+				if file.UnsupportedLayout == nil {
+					file.UnsupportedLayout = layouts[file.ID].UnsupportedLayout
 				}
 				if file.BuildIDs == nil {
 					file.BuildIDs = []string{}

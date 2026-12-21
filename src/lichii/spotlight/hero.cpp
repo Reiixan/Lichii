@@ -86,7 +86,8 @@ private:
 
 Hero::Hero(QWidget* parent)
     : QWidget(parent), details(new QWidget(this)), platform(new QLabel(this)),
-      playtime(new QLabel(this)), online(new NextendoGameLine(this)), title(new QLabel(this)),
+      playtime(new QLabel(this)), version(new QLabel(this)), online(new NextendoGameLine(this)),
+      title(new QLabel(this)),
       play(new PillButton(tr("Play"), QStringLiteral("play-fill"), PillButton::Kind::Accent, 44,
                           this)),
       menu(new CircleButton(QStringLiteral("dots-three"), 44, this)),
@@ -130,6 +131,10 @@ Hero::Hero(QWidget* parent)
     buttons->addWidget(play);
     buttons->addWidget(menu);
     buttons->addWidget(add);
+    version->setFont(Font(14));
+    version->setTextFormat(Qt::PlainText);
+    version->setProperty("spotlightInk", QStringLiteral("soft"));
+    buttons->addWidget(version);
     buttons->addStretch();
     column->addLayout(buttons);
     column->addStretch();
@@ -146,7 +151,7 @@ Hero::Hero(QWidget* parent)
 }
 
 void Hero::SetGame(const QString& name, Lichii::LibraryPlatform console, u64 seconds,
-                   u64 program_id) {
+                   u64 program_id, const QString& game_version) {
     online->SetProgramId(program_id);
     using enum Lichii::LibraryPlatform;
     platform->setText(console == Switch2 ? tr("Switch 2") : tr("Switch 1"));
@@ -159,6 +164,8 @@ void Hero::SetGame(const QString& name, Lichii::LibraryPlatform console, u64 sec
         playtime->setText(tr("%1m played").arg(std::max<u64>(1, seconds / 60)));
     }
     playtime->show();
+    version->setText(tr("Version %1").arg(game_version));
+    version->setVisible(!game_version.isEmpty());
     play->show();
     menu->show();
     add->hide();
@@ -171,6 +178,7 @@ void Hero::SetEmpty(bool has_library, bool filtered) {
     online->SetProgramId(0);
     platform->hide();
     playtime->hide();
+    version->hide();
     play->hide();
     menu->hide();
     add->setVisible(!has_library);

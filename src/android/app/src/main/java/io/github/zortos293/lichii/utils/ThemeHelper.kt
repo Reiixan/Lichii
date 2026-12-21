@@ -54,7 +54,11 @@ object ThemeHelper {
     private fun getSelectedStaticThemeColor(): Int {
         val themeIndex = IntSetting.STATIC_THEME_COLOR.getInt(false)
         val themes = arrayOf(
-            R.style.Theme_Eden_Main,
+            if (IntSetting.THEME_MODE.getInt() == AppCompatDelegate.MODE_NIGHT_NO) {
+                R.style.Theme_Lichii_Main_Pink
+            } else {
+                R.style.Theme_Lichii_Panorama
+            },
             R.style.Theme_Lichii_Main_Violet,
             R.style.Theme_Lichii_Main_Blue,
             R.style.Theme_Lichii_Main_Cyan,
@@ -65,7 +69,7 @@ object ThemeHelper {
             R.style.Theme_Lichii_Main_Pink,
             R.style.Theme_Lichii_Main_Gray
         )
-        return themes[themeIndex]
+        return themes.getOrElse(themeIndex) { themes.first() }
     }
 
     @ColorInt

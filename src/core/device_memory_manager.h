@@ -170,6 +170,16 @@ public:
     /// rasterizer (Core::Memory's write paths) instead of landing unseen.
     [[nodiscard]] bool IsRangeCached(DAddr addr, size_t size) const;
 
+    /// Whether every page of [addr, addr + size) has no physical backing and no non-zero kept
+    /// writes (so reading it yields all zeros without faulting or copying).
+    [[nodiscard]] bool IsRangeUnbackedZero(DAddr addr, size_t size) const;
+
+    /// Appends contiguous host-memory spans backing [addr, addr + size) without copying.
+    /// Unbacked-zero device pages are skipped; returns false if out of bounds or if any
+    /// unbacked page has non-zero kept writes.
+    [[nodiscard]] bool CollectReadableHostSpans(DAddr addr, size_t size,
+                                                std::vector<std::span<const u8>>& out) const;
+
     // New batch API to update multiple ranges with a single lock acquisition.
     void UpdatePagesCachedBatch(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
 
@@ -216,6 +226,7 @@ private:
 
     // Internal helper that performs the update assuming the caller already holds the necessary lock.
     void UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta);
+    void UpdatePagesCachedRangesNoLock(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
 
 private:
     static constexpr size_t device_virtual_bits = Traits::device_virtual_bits;
@@ -338,7 +349,7 @@ private:
     std::atomic<u32> deferred_cached_updates{};
 
     /// Taken before mapping_guard. The pages KeepWrites keeps, by device page; null reads zero.
-    std::mutex kept_mutex;
+    mutable std::mutex kept_mutex;
     std::atomic<size_t> kept_count{};
     using KeptPage = std::array<u8, size_t{1} << page_bits>;
     std::unordered_map<size_t, std::unique_ptr<KeptPage>> kept_pages;

@@ -85,12 +85,13 @@ public:
     DownloadLanding& operator=(const DownloadLanding&) = delete;
 
     /// A guest CPU write of [addr, addr + size) was collected: returns once its bytes may be
-    /// stored.
+    /// stored. Paired with CollectInPage's seq_cst RMW, DownloadLanding's seq_cst fetch_add, and
+    /// ForEachPending's seq_cst load: seq_cst loads here establish Dekker ordering without a
+    /// standalone mfence on every cached write.
     static void Await(DAddr addr, u64 size) noexcept {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
         for (DownloadLandingState& source : states) {
-            const u64 sequence = source.sequence.load(std::memory_order_acquire);
-            if ((sequence & 1) != 0) {
+            const u64 sequence = source.sequence.load(std::memory_order_seq_cst);
+            if ((sequence & 1) != 0) [[unlikely]] {
                 Wait(source, sequence, addr, size);
             }
         }

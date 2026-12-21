@@ -139,10 +139,9 @@ class InputOverlayDrawableJoystick(
             trackId = pointerId
         }
 
-        if (isActionUp) {
-            if (trackId != pointerId) {
-                return false
-            }
+        if ((isActionUp && trackId == pointerId) ||
+            (motionEvent == MotionEvent.ACTION_CANCEL && trackId != -1)
+        ) {
             pressedState = false
             xAxis = 0.0f
             yAxis = 0.0f
@@ -193,7 +192,7 @@ class InputOverlayDrawableJoystick(
             xAxis = cos(angle.toDouble()).toFloat() * radius
             yAxis = sin(angle.toDouble()).toFloat() * radius
             setInnerBounds()
-            return oldXAxis != xAxis && oldYAxis != yAxis
+            return isActionDown || oldXAxis != xAxis || oldYAxis != yAxis
         }
         return false
     }

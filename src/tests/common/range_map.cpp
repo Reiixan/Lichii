@@ -88,3 +88,19 @@ TEST_CASE("Range Map: Random maps match a flat model", "[video_core]") {
         }
     }
 }
+
+TEST_CASE("Range Map: Empty ranges change nothing", "[video_core]") {
+    Common::RangeMap<u64, MappedEnum> my_map(MappedEnum::Invalid);
+    my_map.Map(0, 100, MappedEnum::Valid_1);
+    my_map.Map(50, 50, MappedEnum::Valid_2);
+    my_map.Unmap(60, 60);
+    my_map.Map(200, 200, MappedEnum::Valid_3);
+    REQUIRE(my_map.GetValueAt(50) == MappedEnum::Valid_1);
+    REQUIRE(my_map.GetValueAt(60) == MappedEnum::Valid_1);
+    REQUIRE(my_map.GetValueAt(99) == MappedEnum::Valid_1);
+    REQUIRE(my_map.GetValueAt(100) == MappedEnum::Invalid);
+    REQUIRE(my_map.GetValueAt(200) == MappedEnum::Invalid);
+    REQUIRE(my_map.GetValueAt(5000) == MappedEnum::Invalid);
+    REQUIRE(my_map.GetContinuousSizeFrom(0) == 100);
+    REQUIRE(my_map.GetContinuousSizeFrom(200) == 0);
+}

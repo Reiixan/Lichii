@@ -168,7 +168,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     } else {
                         VideoCommon::Count(acquire_stats.front_sleeps);
                         last_wait = WaitEnd::SleepTimedOut;
-                        woken = wake.Sleep(std::chrono::microseconds{500});
+                        woken = wake.Sleep(std::chrono::microseconds{150});
                     }
                     if (woken) {
                         VideoCommon::Count(acquire_stats.front_woken);

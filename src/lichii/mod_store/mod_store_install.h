@@ -9,6 +9,7 @@
 #include <QDateTime>
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QStringView>
 
 namespace ModStore {
@@ -21,6 +22,21 @@ struct InstallDetails {
     QDateTime file_date;
     bool verified{};
     QByteArray thumbnail_jpeg;
+    QStringList components;
+};
+
+struct ModComponent {
+    QString key;
+    QString name;
+    QStringList folders;
+    qint64 bytes{};
+    int files{};
+    QList<int> conflicts;
+};
+
+struct InstallResult {
+    QString error;
+    QList<ModComponent> choices;
 };
 
 struct InstalledMod {
@@ -35,6 +51,7 @@ struct InstalledMod {
     std::optional<bool> verified;
     std::optional<bool> update_available;
     QDateTime update_checked;
+    QStringList components;
 };
 
 enum class GitHubPatchKind { Pchtxt, Ips, Cheat };
@@ -50,10 +67,11 @@ struct GitHubPatch {
 [[nodiscard]] bool MatchesGitHubIpsFilename(const QString& filename, QStringView build_id);
 [[nodiscard]] bool IsCheatTag(const QString& tag);
 
-[[nodiscard]] QString InstallMod(const QString& root, const QString& title_id,
-                                 const QString& mod_id, const QString& name, const QString& version,
-                                 const QString& archive_path, const QByteArray& sha256,
-                                 bool external, const InstallDetails& details);
+[[nodiscard]] InstallResult InstallMod(const QString& root, const QString& title_id,
+                                       const QString& mod_id, const QString& name,
+                                       const QString& version, const QString& archive_path,
+                                       const QByteArray& sha256, bool external,
+                                       const InstallDetails& details);
 [[nodiscard]] QString InstallGitHubPatch(const QString& root, const QString& title_id,
                                          const QString& mod_id, const QString& name,
                                          const QString& version, const QString& archive_path,

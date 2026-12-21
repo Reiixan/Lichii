@@ -2754,6 +2754,16 @@
                        </property>
                      </widget>
                    </item>
+                   <item row="10" column="0">
+                     <widget class="QCheckBox" name="enable_joycon2link_direct">
+                       <property name="text">
+                         <string>Enable JoyCon2Link Direct</string>
+                       </property>
+                       <property name="toolTip">
+                         <string>Requires restarting Lichii</string>
+                       </property>
+                     </widget>
+                   </item>
                    <item row="6" column="0">
                       <widget class="QCheckBox" name="enable_procon_driver">
                        <property name="toolTip">

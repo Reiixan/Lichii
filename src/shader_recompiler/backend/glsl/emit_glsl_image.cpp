@@ -561,7 +561,7 @@ void EmitImageGradient(EmitContext& ctx, IR::Inst& inst, const IR::Value& index,
                     coords, derivatives_vec, offset_vec, derivatives_vec, offset_vec);
             return;
         }
-        ctx.Add("{}=textureGrad({},{},vec2({}.xz),vec2({}.yz));", texel, texture, coords,
+        ctx.Add("{}=textureGrad({},{},vec2({}.xz),vec2({}.yw));", texel, texture, coords,
                 derivatives_vec, derivatives_vec);
     } else {
         ctx.Add("{}=textureGrad({},{},float({}.x),float({}.y));", texel, texture, coords,

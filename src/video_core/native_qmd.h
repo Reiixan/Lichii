@@ -66,6 +66,14 @@ public:
     [[nodiscard]] std::size_t StateCount() const {
         return table->size();
     }
+    void Clear() {
+        table->clear();
+        undo.clear();
+        attempting = false;
+    }
+    static void ClearSharedStates() {
+        shared_states.clear();
+    }
     /// The split GPU thread's front runs signals it may have to take back, where it can't read a
     /// QMD as the back will yet (FrontQmdView): from BeginAttempt on, Signal records what it
     /// changes in the table, until CommitAttempt keeps it or RollbackAttempt restores the table.

@@ -155,13 +155,16 @@ unsigned SwizzleMask(u64 swizzle) {
     return MASK[swizzle];
 }
 
-IR::Value MakeColor(IR::IREmitter& ir, IR::Reg reg, int num_regs) {
+IR::Value MakeColor(IR::IREmitter& ir, IR::Reg reg, unsigned mask) {
     std::array<IR::U32, 4> colors;
-    for (int i = 0; i < num_regs; ++i) {
-        colors[static_cast<size_t>(i)] = ir.GetReg(reg + i);
-    }
-    for (int i = num_regs; i < 4; ++i) {
-        colors[static_cast<size_t>(i)] = ir.Imm32(0);
+    unsigned source{};
+    for (unsigned component = 0; component < 4; ++component) {
+        if (((mask >> component) & 1) != 0) {
+            colors[component] = ir.GetReg(reg + static_cast<int>(source));
+            ++source;
+        } else {
+            colors[component] = ir.Imm32(0);
+        }
     }
     return ir.CompositeConstruct(colors[0], colors[1], colors[2], colors[3]);
 }
@@ -271,13 +274,12 @@ void TranslatorVisitor::SUST(u64 insn) {
     if (is_typed) {
         info.image_byte_address.Assign(byte_address ? 1 : 0);
         info.image_coherent.Assign(byte_address ? 1 : 0);
-        color = MakeColor(ir, sust.data_reg, SizeInRegs(sust.size));
+        color = MakeColor(ir, sust.data_reg, (1U << SizeInRegs(sust.size)) - 1);
     } else {
         const unsigned mask{SwizzleMask(sust.swizzle)};
-        if (mask != 0x1 && mask != 0x3 && mask != 0xf) {
-            throw NotImplementedException("Non-PTX-sized mask {:#x}", mask);
-        }
-        color = MakeColor(ir, sust.data_reg, std::popcount(mask));
+        // The source registers hold the selected channels in order, as SULD's destination does;
+        // channels outside the mask are written as zero.
+        color = MakeColor(ir, sust.data_reg, mask);
     }
     ir.ImageWrite(handle, coords, color, info);
 }

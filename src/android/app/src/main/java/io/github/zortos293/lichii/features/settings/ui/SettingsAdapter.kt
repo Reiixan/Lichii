@@ -40,7 +40,8 @@ import io.github.zortos293.lichii.utils.ParamPackage
 
 class SettingsAdapter(
     private val fragment: Fragment,
-    private val context: Context
+    private val context: Context,
+    val graphics: Boolean = false
 ) : ListAdapter<SettingsItem, SettingViewHolder>(
     AsyncDifferConfig.Builder(DiffCallback()).build()
 ) {
@@ -51,35 +52,35 @@ class SettingsAdapter(
         val inflater = LayoutInflater.from(parent.context)
         return when (viewType) {
             SettingsItem.TYPE_HEADER -> {
-                HeaderViewHolder(ListItemSettingsHeaderBinding.inflate(inflater), this)
+                HeaderViewHolder(ListItemSettingsHeaderBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_SWITCH -> {
-                SwitchSettingViewHolder(ListItemSettingSwitchBinding.inflate(inflater), this)
+                SwitchSettingViewHolder(ListItemSettingSwitchBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_SINGLE_CHOICE, SettingsItem.TYPE_STRING_SINGLE_CHOICE -> {
-                SingleChoiceViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                SingleChoiceViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_SLIDER -> {
-                SliderViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                SliderViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_SPINBOX -> {
-                SpinBoxViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                SpinBoxViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_SUBMENU -> {
-                SubmenuViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                SubmenuViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_DATETIME_SETTING -> {
-                DateTimeViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                DateTimeViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_RUNNABLE -> {
-                RunnableViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                RunnableViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_INPUT -> {
@@ -87,27 +88,27 @@ class SettingsAdapter(
             }
 
             SettingsItem.TYPE_INT_SINGLE_CHOICE -> {
-                SingleChoiceViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                SingleChoiceViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_INPUT_PROFILE -> {
-                InputProfileViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                InputProfileViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_STRING_INPUT -> {
-                StringInputViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                StringInputViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_LAUNCHABLE -> {
-                LaunchableViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                LaunchableViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 			
             SettingsItem.TYPE_PATH -> {
-                PathViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                PathViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_GPU_UNSWIZZLE -> {
-                GpuUnswizzleViewHolder(ListItemSettingBinding.inflate(inflater), this)
+                GpuUnswizzleViewHolder(ListItemSettingBinding.inflate(inflater, parent, false), this)
             }
 
             SettingsItem.TYPE_FX_TOOLBAR -> {
@@ -139,13 +140,18 @@ class SettingsAdapter(
             }
 
             else -> {
-                HeaderViewHolder(ListItemSettingsHeaderBinding.inflate(inflater), this)
+                HeaderViewHolder(ListItemSettingsHeaderBinding.inflate(inflater, parent, false), this)
             }
         }
     }
 
     override fun onBindViewHolder(holder: SettingViewHolder, position: Int) {
         holder.bind(currentList[position])
+        if (holder.itemView.id == R.id.panorama_settings_item) {
+            val first = position == 0 || currentList[position - 1] is HeaderSetting
+            val last = position == currentList.lastIndex || currentList[position + 1] is HeaderSetting
+            holder.itemView.setSettingsPanel(first, last)
+        }
     }
 
     override fun getItemCount(): Int = currentList.size
@@ -256,7 +262,10 @@ class SettingsAdapter(
                 R.id.action_settingsFragment_to_freedrenoSettingsFragment
             )
         } else {
-            val action = SettingsNavigationDirections.actionGlobalSettingsFragment(item.menuKey, null)
+            val action = SettingsNavigationDirections.actionGlobalSettingsFragment(
+                item.menuKey,
+                settingsViewModel.game
+            )
             fragment.view?.findNavController()?.navigate(action)
         }
     }
@@ -481,14 +490,6 @@ class SettingsAdapter(
             SettingsDialogFragment.TYPE_RESET_SETTING,
             position
         ).show(fragment.childFragmentManager, SettingsDialogFragment.TAG)
-
-        // reset language if detected
-        if (item.setting.key == "app_language") {
-            // recreate page apply language change instantly
-            fragment.requireActivity().recreate()
-
-            settingsViewModel.setShouldRecreateForLanguageChange(true)
-        }
 
         return true
     }

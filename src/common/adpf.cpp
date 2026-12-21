@@ -240,13 +240,13 @@ void SetTargetWorkDuration(std::chrono::nanoseconds target) {
     if (!api.usable || target.count() <= 0) {
         return;
     }
-    if (g_target_ns.exchange(target.count(), std::memory_order_relaxed) == target.count()) {
+    if (g_target_ns.load(std::memory_order_relaxed) == target.count()) {
         return;
     }
     std::scoped_lock lock{g_mutex};
     SessionState& state = StateOf(Session::Render);
-    if (state.handle != nullptr) {
-        api.update_target(state.handle, target.count());
+    if (state.handle == nullptr || api.update_target(state.handle, target.count()) == 0) {
+        g_target_ns.store(target.count(), std::memory_order_relaxed);
     }
 }
 
@@ -263,18 +263,25 @@ void ReportFrameInterval() {
         return;
     }
 
-    s64 actual = std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous).count();
-    if (actual <= 0) {
+    ReportFrameInterval(std::chrono::duration_cast<std::chrono::nanoseconds>(now - previous), {});
+}
+
+void ReportFrameInterval(std::chrono::nanoseconds elapsed, std::chrono::nanoseconds target) {
+    const Api& api = Resolve();
+    if (!api.usable || elapsed.count() <= 0) {
         return;
     }
 
-    const s64 ceiling = g_target_ns.load(std::memory_order_relaxed) * MAX_REPORTED_TARGETS;
-    actual = (std::min)(actual, ceiling);
-
     std::scoped_lock lock{g_mutex};
+    const s64 current = g_target_ns.load(std::memory_order_relaxed);
+    const s64 ceiling = current * MAX_REPORTED_TARGETS;
+    if (target.count() != 0 && (target.count() != current || elapsed.count() > ceiling)) {
+        return;
+    }
+
     SessionState& state = StateOf(Session::Render);
     if (state.handle != nullptr) {
-        api.report_actual(state.handle, actual);
+        api.report_actual(state.handle, (std::min<s64>)(elapsed.count(), ceiling));
     }
 }
 
@@ -309,6 +316,8 @@ void RemoveCurrentThread() {}
 void SetTargetWorkDuration(std::chrono::nanoseconds) {}
 
 void ReportFrameInterval() {}
+
+void ReportFrameInterval(std::chrono::nanoseconds, std::chrono::nanoseconds) {}
 
 void Shutdown() {}
 

@@ -172,7 +172,11 @@ ResultStatus AppLoader_XCI::ReadIcon(std::vector<u8>& buffer) {
         return ResultStatus::ErrorNoControl;
     }
 
-    buffer = icon_file->ReadAllBytes();
+    // The icon's size is its RomFS entry's, which a package can make claim far more than its
+    // control NCA holds: read in steps that stop at the first short read. That bounds it where
+    // the storages report short reads; an indirect or sparse layer can still deliver the whole
+    // claimed range (see ReadDeliveredBytes).
+    buffer = FileSys::ReadDeliveredBytes(*icon_file, icon_file->GetSize());
     return ResultStatus::Success;
 }
 
@@ -183,6 +187,17 @@ ResultStatus AppLoader_XCI::ReadTitle(std::string& title) {
 
     title = nacp_file->GetApplicationName();
     return ResultStatus::Success;
+}
+
+ResultStatus AppLoader_XCI::ReadDisplayVersion(std::string& version) {
+    if (const auto control = xci->GetNCAByType(FileSys::NCAContentType::Control)) {
+        const auto metadata = FileSys::PatchManager::ParseControlRomFS(control->GetRomFS());
+        if (metadata.first) {
+            version = metadata.first->GetVersionString();
+            return ResultStatus::Success;
+        }
+    }
+    return ResultStatus::ErrorNoControl;
 }
 
 ResultStatus AppLoader_XCI::ReadControlData(FileSys::NACP& control) {

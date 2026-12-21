@@ -298,6 +298,15 @@ bool LoadKeys(InternalKey& locked_secret, InternalKey& unfixed_info) {
         return false;
     }
 
+    // GenerateInternalKey appends sizeof(magic_bytes) - magic_length bytes of the seed, then
+    // magic_length of the magic bytes: a larger magic_length underflows that size_t
+    // subtraction, and the giant copy overruns both the seed and the output vector.
+    if (unfixed_info.magic_length > sizeof(unfixed_info.magic_bytes) ||
+        locked_secret.magic_length > sizeof(locked_secret.magic_bytes)) {
+        LOG_ERROR(Service_NFP, "Malformed key file: magic_length is out of range");
+        return false;
+    }
+
     return true;
 }
 

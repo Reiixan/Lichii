@@ -135,6 +135,13 @@ public:
         return false;
     }
 
+    // Returns false if the device dropped the vibration it was last given (see
+    // Common::Input::OutputDevice::HoldsVibration)
+    virtual bool HoldsVibration([[maybe_unused]] const PadIdentifier& identifier,
+                                [[maybe_unused]] Common::Input::VibrationSide side) {
+        return true;
+    }
+
     // Sets polling mode to a controller
     virtual Common::Input::DriverResult SetPollingMode(
         [[maybe_unused]] const PadIdentifier& identifier,

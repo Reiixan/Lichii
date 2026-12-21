@@ -174,6 +174,8 @@ public:
     /// Runs an action on the GPU thread between command lists (returns its sync fence).
     u64 RunOnGpuThread(std::function<void()>&& action);
 
+    [[nodiscard]] bool RunOnGpuThreadSync(std::function<void()>&& action);
+
     /// Obtains current flush request fence id.
     [[nodiscard]] u64 CurrentSyncRequestFence() const;
 
@@ -237,6 +239,10 @@ public:
     [[nodiscard]] bool UseNvdec() const;
 
     void RendererFrameEndNotify();
+
+    /// Queues an action to run on the GPU back thread (and wakes it if needed).
+    /// When `needs_render_sync` is true, the back parks GPURender via LendRender before running.
+    void RunOnBackThread(std::function<void()>&& action, bool needs_render_sync = false);
 
     /// `on_composited` runs on the GPU thread once the renderer has composited these layers.
     void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,

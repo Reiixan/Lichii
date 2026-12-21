@@ -27,6 +27,7 @@ RomFSFactory::RomFSFactory(Loader::AppLoader& app_loader, ContentProvider& provi
         LOG_WARNING(Service_FS, "Unable to read base RomFS");
     }
 
+    void(app_loader.ReadProgramRomFS(program_romfs));
     updatable = app_loader.IsRomFSUpdatable();
 }
 
@@ -69,6 +70,13 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
     const auto res_title_id = GetBaseTitleIDWithProgramIndex(title_id, program_index);
 
     auto romfs = OpenPatchedRomFS(res_title_id, type);
+    if (romfs == nullptr && !updatable && type == ContentRecordType::Program) {
+        if (const auto it = program_romfs.find(res_title_id);
+            it != program_romfs.end() && it->second != nullptr) {
+            const PatchManager mods{res_title_id, filesystem_controller, content_provider};
+            return mods.PatchRomFS(nullptr, it->second, type, nullptr);
+        }
+    }
     if (romfs == nullptr && file != nullptr && !updatable &&
         (program_index == 0 || (type == ContentRecordType::Program && res_title_id == title_id))) {
         // NUP containers and loose dumps aren't in the content provider: use the loader's RomFS.

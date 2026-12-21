@@ -17,11 +17,11 @@ namespace VideoCore::FrameGen {
 /// The model, downloaded on request from the engine's repository at a pinned release.
 namespace FlyHighModel {
 inline constexpr std::string_view DOWNLOAD_HOST = "https://raw.githubusercontent.com";
-/// flyhigh-engine at tag v0.3.7.
+/// flyhigh-engine at tag v0.15.3.
 inline constexpr std::string_view DOWNLOAD_PATH =
-    "/getflyhigh/flyhigh-engine/18b20146c03d45f888937bd40251c95af91bbc90/models/";
+    "/getflyhigh/flyhigh-engine/5e61fa02c074ccef41e3c9904bca756b3429a68f/models/";
 inline constexpr std::string_view RELEASE_PAGE =
-    "https://github.com/getflyhigh/flyhigh-engine/tree/v0.3.7/models";
+    "https://github.com/getflyhigh/flyhigh-engine/tree/v0.15.3/models";
 inline constexpr std::string_view LICENSE_FILE = "WEIGHTS_LICENSE.md";
 
 struct File {
@@ -32,10 +32,10 @@ struct File {
 
 inline constexpr std::array FILES{
     File{"graph.json", 14642, "5d367b59abf2a086c8529b3c8b7ba3990e11189a4b2150b362c4597c75d87d12"},
-    File{"flyhighfg.json", 7410,
-         "ab8be2b2e275656bf26be3448bfba6759be8ec365c7294dbdc8e0b9f7e80bf44"},
+    File{"flyhighfg.json", 7412,
+         "c236ae13b2f1fe5d405d8c7c1bccfa09420585a115de0bbbcac16386053ab848"},
     File{"flyhighfg.bin", 1551622,
-         "660fce3db712fa17484a4981a45c08f549e93610cbaea05a266a4c36985cb487"},
+         "7580818cad626fb862fbb16f883fd20f9fc1abaa36b866d182f2e70085738de6"},
 };
 } // namespace FlyHighModel
 

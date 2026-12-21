@@ -1042,39 +1042,14 @@ TEST_CASE("Nextendo: nicknames fit the guest profile", "[common]") {
     REQUIRE(Nextendo::ProfileNickname(eleven, 32) == eleven.substr(0, 30));
 }
 
-TEST_CASE("Nextendo: the profile picture is pulled when it changes", "[common]") {
-    constexpr const char* AvatarPath = "/api/avatar";
+TEST_CASE("Nextendo: profile pull stays disabled", "[common]") {
     FakeNextendo fake;
-    for (const char* picture : {"one", "one", "one", "two", "two", "two"}) {
-        fake.Answer(AvatarPath, 200, picture);
-    }
-    fake.Answer(AvatarPath, 404, "{}");
     Settings::values.nextendo_enabled = true;
-    Nextendo::SaveAccount(Profile, SignedIn(2 * 60 * 60, 30 * 60));
-    Nextendo::SaveAccount(OtherProfile, OtherSignedIn());
-
-    REQUIRE_FALSE(Nextendo::PullProfile(ClientId, Profile, false).has_value());
-    REQUIRE(fake.TotalHits() == 0);
-
     Settings::values.nextendo_sync_profile = true;
-    const auto first = Nextendo::PullProfile(ClientId, Profile, false);
-    REQUIRE(first->nickname == "tester");
-    REQUIRE(first->avatar == "one");
-    REQUIRE(fake.Param(AvatarPath, "pid") == "1");
-    REQUIRE(fake.Authorization(AvatarPath).empty());
-    REQUIRE_FALSE(Nextendo::PullProfile(ClientId, Profile, false)->avatar.has_value());
-    REQUIRE(Nextendo::PullProfile(ClientId, Profile, true)->avatar == "one");
-    REQUIRE(Nextendo::PullProfile(ClientId, Profile, false)->avatar == "two");
-    const auto other = Nextendo::PullProfile(ClientId, OtherProfile, false);
-    REQUIRE(other->nickname == "other");
-    REQUIRE(other->avatar == "two");
-    REQUIRE(fake.Param(AvatarPath, "pid") == "2");
     Nextendo::SaveAccount(Profile, SignedIn(2 * 60 * 60, 30 * 60));
-    REQUIRE(Nextendo::PullProfile(ClientId, Profile, false)->avatar == "two");
-    const auto unreachable = Nextendo::PullProfile(ClientId, Profile, false);
-    REQUIRE(unreachable->nickname == "tester");
-    REQUIRE_FALSE(unreachable->avatar.has_value());
-    REQUIRE(fake.Hits(AvatarPath) == 7);
+
+    REQUIRE_FALSE(Nextendo::PullProfile(ClientId, Profile, true).has_value());
+    REQUIRE(fake.TotalHits() == 0);
 
     Settings::values.nextendo_sync_profile = false;
     Settings::values.nextendo_enabled = false;
@@ -1181,20 +1156,16 @@ TEST_CASE("Nextendo: the NPLN root is the one the wiki publishes", "[common]") {
             "2B:6C:0A:01");
 }
 
-TEST_CASE("Nextendo: the game catalogue is cached until it expires", "[common]") {
+TEST_CASE("Nextendo: game catalogue fetch stays disabled", "[common]") {
     FakeNextendo fake;
     const CatalogSigner signer;
     Settings::values.nextendo_enabled = true;
 
-    fake.Answer("/service-catalog/v1/game-catalog", 200, "not signed");
     fake.Answer("/service-catalog/v1/game-catalog", 200, signer.Sign(CatalogPayload(Now() + 3600)));
     REQUIRE_FALSE(Nextendo::LoadGameCatalog(ClientId, signer.PublicKey()).has_value());
-    REQUIRE(Nextendo::LoadGameCatalog(ClientId, signer.PublicKey())->revision == 3);
-    REQUIRE(Nextendo::LoadGameCatalog(ClientId, signer.PublicKey())->revision == 3);
-    REQUIRE(fake.Hits("/service-catalog/v1/game-catalog") == 2);
+    REQUIRE(fake.Hits("/service-catalog/v1/game-catalog") == 0);
 
     Settings::values.nextendo_enabled = false;
-    REQUIRE_FALSE(Nextendo::LoadGameCatalog(ClientId, signer.PublicKey()).has_value());
 }
 
 TEST_CASE("Nextendo: the single account file moves to the current profile once", "[common]") {

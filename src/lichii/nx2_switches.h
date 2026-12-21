@@ -53,7 +53,7 @@ static void ParseSwitchFile(const std::filesystem::path& path,
     }
 }
 
-static std::filesystem::path GetSwitchExeDirectory(const char* argv0) {
+static std::filesystem::path GetSwitchExeDirectory([[maybe_unused]] const char* argv0) {
 #ifdef _WIN32
     return Common::FS::GetExeDirectory();
 #else

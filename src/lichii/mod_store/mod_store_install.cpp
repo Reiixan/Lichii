@@ -19,16 +19,20 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QSet>
+#include <QStorageInfo>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QtEndian>
+#include <archive.h>
+#include <archive_entry.h>
 #include <quazip.h>
 #include <quazipfile.h>
 #include <zlib.h>
@@ -42,7 +46,13 @@ constexpr qint64 MaxArchiveBytes = 64 * 1024 * 1024;
 constexpr qint64 MaxPatchBytes = 2 * 1024 * 1024;
 constexpr quint64 MaxExpandedBytes = 256 * 1024 * 1024;
 constexpr int MaxEntries = 4096;
-constexpr qint64 MaxManifestBytes = 16 * 1024;
+constexpr qint64 MaxExternalArchiveBytes = 2LL * 1024 * 1024 * 1024;
+constexpr quint64 MaxExternalExpandedBytes = 8ULL * 1024 * 1024 * 1024;
+constexpr int MaxExternalEntries = 65535;
+constexpr quint64 FreeSpaceMargin = 256ULL * 1024 * 1024;
+constexpr qsizetype MaxWrapperDepth = 6;
+constexpr int MaxComponents = 64;
+constexpr qint64 MaxManifestBytes = 64 * 1024;
 constexpr qint64 ChunkSize = 64 * 1024;
 const QString ManifestName = u".lichii-mod-store.json"_s;
 const QString ThumbnailName = u".lichii-mod-store-thumbnail.jpg"_s;
@@ -163,6 +173,15 @@ std::optional<InstalledMod> ReadOwnedMod(const QString& path, const QString& tit
     if (const QJsonValue verified = object[u"verified"_s]; verified.isBool()) {
         mod.verified = verified.toBool();
     }
+    if (const QJsonArray components = object[u"components"_s].toArray();
+        components.size() <= MaxComponents) {
+        for (const QJsonValue& component : components) {
+            if (const QString key = component.toString();
+                component.isString() && key.size() <= 512) {
+                mod.components.append(key);
+            }
+        }
+    }
     return mod;
 }
 
@@ -213,7 +232,7 @@ void RestoreInterruptedUpdates(const QDir& mods_dir, const QDir& title_dir, cons
     }
 }
 
-struct ZipEntry {
+struct ArchiveEntry {
     QStringList parts;
     QString relative_path;
     quint64 compressed_size;
@@ -223,7 +242,17 @@ struct ZipEntry {
     bool directory;
 };
 
-int ReadDirectoryCount(QTemporaryFile& file) {
+struct ArchiveLimits {
+    int entries;
+    quint64 expanded_bytes;
+};
+
+constexpr ArchiveLimits PackageLimits{MaxEntries, MaxExpandedBytes};
+constexpr ArchiveLimits ExternalLimits{MaxExternalEntries, MaxExternalExpandedBytes};
+
+enum class ArchiveFormat { Zip, Rar, SevenZip };
+
+int ReadDirectoryCount(QTemporaryFile& file, int max_entries) {
     constexpr int footer_size = 22;
     constexpr int header_size = 46;
     constexpr qint64 max_directory_bytes = 4 * 1024 * 1024;
@@ -241,7 +270,7 @@ int ReadDirectoryCount(QTemporaryFile& file) {
     const int count = qFromLittleEndian<quint16>(footer.constData() + 10);
     const qint64 size = qFromLittleEndian<quint32>(footer.constData() + 12);
     const qint64 offset = qFromLittleEndian<quint32>(footer.constData() + 16);
-    if (count < 1 || count > MaxEntries || size > max_directory_bytes || offset + size != end ||
+    if (count < 1 || count > max_entries || size > max_directory_bytes || offset + size != end ||
         qFromLittleEndian<quint16>(footer.constData() + 8) != count) {
         return 0;
     }
@@ -270,7 +299,7 @@ int ReadDirectoryCount(QTemporaryFile& file) {
 
 bool IsPortableComponent(const QString& component, bool external) {
     static const QRegularExpression server_name(u"\\A[A-Za-z0-9][A-Za-z0-9._ -]{0,119}\\z"_s);
-    static const QRegularExpression forbidden(u"[\\p{Cc}\\p{Cf}\\x{fffd}<>:\"|?*~\\\\]"_s);
+    static const QRegularExpression forbidden(u"[\\p{Cc}\\p{Cf}\\x{fffd}<>:\"|?*\\\\]|~[0-9]"_s);
     return !component.isEmpty() && component.toUtf8().size() <= 255 && !component.endsWith(u'.') &&
            !component.endsWith(u' ') && !IsReservedName(component) &&
            (external ? !component.contains(forbidden) : server_name.match(component).hasMatch());
@@ -291,46 +320,21 @@ bool HasSafeExtraFields(QByteArrayView extra) {
     return true;
 }
 
-QList<ZipEntry> ReadEntries(QuaZip& zip, int count, quint64 archive_bytes, bool external) {
-    struct PathNode {
-        QString spelling;
-        bool directory;
-        bool explicit_entry;
-    };
-    QHash<QString, PathNode> paths;
-    QList<ZipEntry> entries;
-    entries.reserve(count);
-    quint64 expanded = 0;
-    quint64 compressed = 0;
-    for (bool more = zip.goToFirstFile(); more; more = zip.goToNextFile()) {
-        QuaZipFileInfo64 info;
-        if (entries.size() >= count || !zip.getCurrentFileInfo(&info) ||
-            info.diskNumberStart != 0 || (info.flags & ~0x080e) != 0 ||
-            (info.method != 0 && info.method != Z_DEFLATED) ||
-            (info.method == 0 && info.compressedSize != info.uncompressedSize) ||
-            info.compressedSize > archive_bytes - compressed ||
-            info.uncompressedSize > MaxExpandedBytes - expanded ||
-            !HasSafeExtraFields(info.extra)) {
-            return {};
-        }
+class EntryPaths {
+public:
+    explicit EntryPaths(bool external_) : external{external_} {}
 
-        const bool directory = info.name.endsWith(u'/');
-        const quint32 mode_type = info.externalAttr >> 16 & 0170000;
-        const QString path = directory ? info.name.chopped(1) : info.name;
+    std::optional<QStringList> Add(const QString& name, bool directory) {
+        const QString path = directory ? name.chopped(1) : name;
         QStringList parts = path.split(u'/');
-        if ((mode_type != 0 && mode_type != (directory ? 0040000U : 0100000U)) ||
-            (info.externalAttr & 0x0408) != 0 ||
-            (!directory && (info.externalAttr & 0x0010) != 0) ||
-            (directory && info.uncompressedSize != 0) ||
-            path.toUtf8().size() > (external ? 512 : 220) || parts.size() > (external ? 24 : 16)) {
-            return {};
+        if (path.toUtf8().size() > (external ? 512 : 220) || parts.size() > (external ? 24 : 16)) {
+            return std::nullopt;
         }
-
         QString prefix;
         for (qsizetype i = 0; i < parts.size(); ++i) {
             const QString& component = parts[i];
             if (!IsPortableComponent(component, external)) {
-                return {};
+                return std::nullopt;
             }
             prefix = prefix.isEmpty() ? component : prefix + u'/' + component;
             const QString key = prefix.normalized(QString::NormalizationForm_C).toCaseFolded();
@@ -341,15 +345,62 @@ QList<ZipEntry> ReadEntries(QuaZip& zip, int count, quint64 archive_bytes, bool 
                 paths.insert(key, {prefix, node_is_directory, last});
             } else if (existing->spelling != prefix || existing->directory != node_is_directory ||
                        (last && existing->explicit_entry)) {
-                return {};
+                return std::nullopt;
             } else if (last) {
                 existing->explicit_entry = true;
             }
         }
+        return parts;
+    }
+
+private:
+    struct PathNode {
+        QString spelling;
+        bool directory;
+        bool explicit_entry;
+    };
+    QHash<QString, PathNode> paths;
+    bool external;
+};
+
+QList<ArchiveEntry> ReadEntries(QuaZip& zip, int count, quint64 archive_bytes, bool external,
+                                const ArchiveLimits& limits) {
+    EntryPaths paths(external);
+    QList<ArchiveEntry> entries;
+    entries.reserve(count);
+    quint64 expanded = 0;
+    quint64 compressed = 0;
+    for (bool more = zip.goToFirstFile(); more; more = zip.goToNextFile()) {
+        QuaZipFileInfo64 info;
+        if (entries.size() >= count || !zip.getCurrentFileInfo(&info) ||
+            info.diskNumberStart != 0 || (info.flags & ~0x080e) != 0 ||
+            (info.method != 0 && info.method != Z_DEFLATED) ||
+            (info.method == 0 && info.compressedSize != info.uncompressedSize) ||
+            info.compressedSize > archive_bytes - compressed ||
+            info.uncompressedSize > limits.expanded_bytes - expanded ||
+            !HasSafeExtraFields(info.extra)) {
+            return {};
+        }
+
+        const QString name = external && info.versionCreated >> 8 == 0
+                                 ? QString(info.name).replace(u'\\', u'/')
+                                 : info.name;
+        const bool directory = name.endsWith(u'/');
+        const quint32 mode_type = info.externalAttr >> 16 & 0170000;
+        if ((mode_type != 0 && mode_type != (directory ? 0040000U : 0100000U)) ||
+            (info.externalAttr & 0x0408) != 0 ||
+            (!directory && (info.externalAttr & 0x0010) != 0) ||
+            (directory && info.uncompressedSize != 0)) {
+            return {};
+        }
+        auto parts = paths.Add(name, directory);
+        if (!parts) {
+            return {};
+        }
 
         expanded += info.uncompressedSize;
         compressed += info.compressedSize;
-        entries.append({std::move(parts),
+        entries.append({std::move(*parts),
                         {},
                         info.compressedSize,
                         info.uncompressedSize,
@@ -368,6 +419,11 @@ bool IsPayloadRoot(const QString& name) {
            name == u"romfs_ext";
 }
 
+bool IsMacMetadata(const QStringList& path) {
+    return path.front() == u"__MACOSX" || path.back().startsWith(u"._"_s) ||
+           path.back() == u".DS_Store";
+}
+
 bool IsDocumentation(const QString& name) {
     static const QRegularExpression pattern(
         u"\\A(?:readme|license|licence)(?:\\.(?:txt|md|rst|markdown))?\\z"_s,
@@ -377,75 +433,188 @@ bool IsDocumentation(const QString& name) {
 
 std::optional<QStringList> FindPackageRoot(const QStringList& path, const QString& title_id,
                                            bool external) {
-    qsizetype depth = 0;
-    if (external) {
-        const QString first = path.front().toLower();
-        if (!IsPayloadRoot(first) && first != u"atmosphere") {
-            if (first == u"contents" || IsTitleId(first)) {
-                return std::nullopt;
-            }
-            ++depth;
-        }
-        if (path.size() > depth && path[depth].compare(u"atmosphere"_s, Qt::CaseInsensitive) == 0) {
-            if (path.size() < depth + 5 ||
-                path[depth + 1].compare(u"contents"_s, Qt::CaseInsensitive) != 0 ||
-                path[depth + 2].toUpper() != title_id) {
-                return std::nullopt;
-            }
-            depth += 3;
-        }
+    if (!external) {
+        return path.size() > 1 && IsPayloadRoot(path.front()) ? std::optional{QStringList{}}
+                                                              : std::nullopt;
     }
-    if (path.size() > depth + 1 && IsPayloadRoot(external ? path[depth].toLower() : path[depth])) {
-        return path.mid(0, depth);
+    if (IsMacMetadata(path)) {
+        return std::nullopt;
+    }
+    for (qsizetype depth = 0; depth + 1 < path.size() && depth <= MaxWrapperDepth; ++depth) {
+        if (IsPayloadRoot(path[depth].toLower())) {
+            return path.mid(0, depth);
+        }
+        if (IsTitleId(path[depth]) && path[depth].toUpper() != title_id) {
+            return std::nullopt;
+        }
     }
     return std::nullopt;
 }
 
-bool PlanExtraction(QList<ZipEntry>& entries, const QString& title_id, bool external) {
-    std::optional<QStringList> package_root;
-    for (const ZipEntry& entry : entries) {
+bool StartsWith(const QStringList& path, const QStringList& prefix) {
+    return path.size() >= prefix.size() && path.mid(0, prefix.size()) == prefix;
+}
+
+QList<QStringList> FindComponents(const QList<ArchiveEntry>& entries, const QString& title_id,
+                                  bool external) {
+    QList<QStringList> roots;
+    for (const ArchiveEntry& entry : entries) {
+        if (entry.directory) {
+            continue;
+        }
+        if (auto root = FindPackageRoot(entry.parts, title_id, external);
+            root && !roots.contains(*root)) {
+            if (roots.size() >= MaxComponents) {
+                return {};
+            }
+            roots.append(std::move(*root));
+        }
+    }
+    return roots;
+}
+
+QString PlannedKey(const QString& relative_path) {
+    return relative_path.normalized(QString::NormalizationForm_C).toCaseFolded();
+}
+
+bool PlanExtraction(QList<ArchiveEntry>& entries, const QList<QStringList>& selected,
+                    bool external) {
+    if (selected.isEmpty() || (!external && selected.size() != 1)) {
+        return false;
+    }
+    QSet<QString> planned;
+    bool payload = false;
+    for (ArchiveEntry& entry : entries) {
+        entry.relative_path.clear();
+        if (external && !entry.directory && IsMacMetadata(entry.parts)) {
+            continue;
+        }
+        const qsizetype length = entry.parts.size();
+        const QStringList* root = nullptr;
+        for (const QStringList& candidate : selected) {
+            if (length > candidate.size() && StartsWith(entry.parts, candidate) &&
+                (!root || candidate.size() > root->size())) {
+                root = &candidate;
+            }
+        }
+        if (!root) {
+            const bool ancestor = std::ranges::any_of(selected, [&](const QStringList& candidate) {
+                return entry.directory ? StartsWith(candidate, entry.parts)
+                                       : IsDocumentation(entry.parts.back()) &&
+                                             StartsWith(candidate, entry.parts.mid(0, length - 1));
+            });
+            if (!ancestor && !external) {
+                return false;
+            }
+            continue;
+        }
+        QStringList relative = entry.parts.mid(root->size());
+        if (external && IsPayloadRoot(relative.front().toLower())) {
+            relative.front() = relative.front().toLower();
+        }
+        const bool documentation =
+            !entry.directory && relative.size() == 1 && IsDocumentation(relative.front());
+        if (!(IsPayloadRoot(relative.front()) && (entry.directory || relative.size() > 1)) &&
+            !documentation) {
+            if (!external) {
+                return false;
+            }
+            continue;
+        }
+        const QString path = relative.join(u'/');
         if (!entry.directory) {
-            if (auto root = FindPackageRoot(entry.parts, title_id, external)) {
-                if (package_root && *package_root != *root) {
-                    return false;
+            const QString key = PlannedKey(path);
+            if (planned.contains(key)) {
+                if (documentation) {
+                    continue;
                 }
-                package_root = std::move(root);
+                return false;
+            }
+            planned.insert(key);
+            payload |= !documentation;
+        }
+        entry.relative_path = path;
+    }
+    for (const QString& key : planned) {
+        for (qsizetype slash = key.indexOf(u'/'); slash >= 0;
+             slash = key.indexOf(u'/', slash + 1)) {
+            if (planned.contains(key.left(slash))) {
+                return false;
             }
         }
     }
-    if (!package_root) {
-        return false;
-    }
-
-    for (ZipEntry& entry : entries) {
-        const qsizetype depth = package_root->size();
-        const qsizetype length = entry.parts.size();
-        if (entry.directory && length <= depth && package_root->mid(0, length) == entry.parts) {
-            continue;
-        }
-        if (!entry.directory && IsDocumentation(entry.parts.back()) && length <= depth &&
-            package_root->mid(0, length - 1) == entry.parts.mid(0, length - 1)) {
-            continue;
-        }
-        if (length <= depth || entry.parts.mid(0, depth) != *package_root) {
-            return false;
-        }
-        QStringList relative = entry.parts.mid(depth);
-        if (external) {
-            relative.front() = relative.front().toLower();
-        }
-        if (IsPayloadRoot(relative.front()) && (entry.directory || relative.size() > 1)) {
-            entry.relative_path = relative.join(u'/');
-        } else if (!entry.directory && relative.size() == 1 && IsDocumentation(relative.front())) {
-            entry.relative_path = relative.front();
-        } else {
-            return false;
-        }
-    }
-    return true;
+    return payload;
 }
 
-bool ExtractEntry(QuaZip& zip, const ZipEntry& entry, QIODevice* output) {
+ModComponent DescribeComponent(const QList<ArchiveEntry>& entries, const QStringList& root,
+                               const QString& title_id, const QString& archive_name) {
+    QStringList label;
+    for (qsizetype i = 0; i < root.size(); ++i) {
+        const QString lower = root[i].toLower();
+        if (lower == u"atmosphere" || lower == u"contents" || IsTitleId(root[i])) {
+            continue;
+        }
+        label.append(root[i]);
+    }
+    ModComponent component{
+        .key = root.join(u'/'),
+        .name = label.isEmpty() ? archive_name : label.join(u" / "_s),
+    };
+    for (const ArchiveEntry& entry : entries) {
+        if (entry.directory || entry.parts.size() <= root.size() + 1 ||
+            !StartsWith(entry.parts, root) ||
+            FindPackageRoot(entry.parts, title_id, true).value_or(QStringList{}) != root) {
+            continue;
+        }
+        const QString folder = entry.parts[root.size()].toLower();
+        if (!component.folders.contains(folder)) {
+            component.folders.append(folder);
+        }
+        component.bytes += static_cast<qint64>(entry.expanded_size);
+        ++component.files;
+    }
+    component.folders.sort();
+    return component;
+}
+
+QList<ModComponent> DescribeComponents(QList<ArchiveEntry> entries, const QList<QStringList>& roots,
+                                       const QString& title_id, const QString& archive_name) {
+    QList<ModComponent> components;
+    QList<QSet<QString>> files;
+    QList<QSet<QString>> folders;
+    for (const QStringList& root : roots) {
+        components.append(DescribeComponent(entries, root, title_id, archive_name));
+        QSet<QString> paths;
+        QSet<QString> parents;
+        if (PlanExtraction(entries, {root}, true)) {
+            for (const ArchiveEntry& entry : entries) {
+                if (entry.directory || entry.relative_path.isEmpty() ||
+                    !entry.relative_path.contains(u'/')) {
+                    continue;
+                }
+                const QString key = PlannedKey(entry.relative_path);
+                paths.insert(key);
+                for (qsizetype slash = key.indexOf(u'/'); slash >= 0;
+                     slash = key.indexOf(u'/', slash + 1)) {
+                    parents.insert(key.left(slash));
+                }
+            }
+        }
+        files.append(std::move(paths));
+        folders.append(std::move(parents));
+    }
+    for (qsizetype i = 0; i < components.size(); ++i) {
+        for (qsizetype j = 0; j < components.size(); ++j) {
+            if (i != j && (files[i].intersects(files[j]) || files[i].intersects(folders[j]) ||
+                           folders[i].intersects(files[j]))) {
+                components[i].conflicts.append(static_cast<int>(j));
+            }
+        }
+    }
+    return components;
+}
+
+bool ExtractEntry(QuaZip& zip, const ArchiveEntry& entry, QIODevice* output) {
     QuaZipFile input(&zip);
     int method = 0;
     if (!input.open(QIODevice::ReadOnly, &method, nullptr, true) || method != entry.method ||
@@ -520,37 +689,40 @@ bool ExtractEntry(QuaZip& zip, const ZipEntry& entry, QIODevice* output) {
     return input.getZipError() == 0 && written == entry.expanded_size && crc == entry.crc;
 }
 
-bool ExtractArchive(QuaZip& zip, const QList<ZipEntry>& entries, const QDir& stage) {
+bool OpenOutput(const QDir& stage, const ArchiveEntry& entry, QSet<QString>& directories,
+                QFile& output) {
+    for (qsizetype end = 0; end < entry.relative_path.size();) {
+        end = entry.relative_path.indexOf(u'/', end);
+        if (end < 0 && !entry.directory) {
+            output.setFileName(stage.filePath(entry.relative_path));
+            return output.open(QIODevice::WriteOnly | QIODevice::NewOnly);
+        }
+        if (end < 0) {
+            end = entry.relative_path.size();
+        }
+        const QString dir = entry.relative_path.left(end++);
+        if (!directories.contains(dir)) {
+            if (!stage.mkdir(dir)) {
+                return false;
+            }
+            directories.insert(dir);
+        }
+    }
+    return true;
+}
+
+bool ExtractArchive(QuaZip& zip, const QList<ArchiveEntry>& entries, const QDir& stage) {
     if (!zip.goToFirstFile()) {
         return false;
     }
     QSet<QString> directories;
-    for (const ZipEntry& entry : entries) {
+    for (const ArchiveEntry& entry : entries) {
         if (!zip.hasCurrentFile()) {
             return false;
         }
         QFile output;
-        if (!entry.relative_path.isEmpty()) {
-            for (qsizetype end = 0; end < entry.relative_path.size();) {
-                end = entry.relative_path.indexOf(u'/', end);
-                if (end < 0 && !entry.directory) {
-                    output.setFileName(stage.filePath(entry.relative_path));
-                    if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-                        return false;
-                    }
-                    break;
-                }
-                if (end < 0) {
-                    end = entry.relative_path.size();
-                }
-                const QString dir = entry.relative_path.left(end++);
-                if (!directories.contains(dir)) {
-                    if (!stage.mkdir(dir)) {
-                        return false;
-                    }
-                    directories.insert(dir);
-                }
-            }
+        if (!entry.relative_path.isEmpty() && !OpenOutput(stage, entry, directories, output)) {
+            return false;
         }
         if (!ExtractEntry(zip, entry, output.isOpen() ? &output : nullptr)) {
             return false;
@@ -567,9 +739,11 @@ bool ExtractArchive(QuaZip& zip, const QList<ZipEntry>& entries, const QDir& sta
 }
 
 QString SnapshotSource(QTemporaryFile& snapshot, const QString& path, const QByteArray& sha256,
-                       bool raw_patch) {
-    const qint64 limit = raw_patch ? MaxPatchBytes : MaxArchiveBytes;
-    const QString kind = raw_patch ? u"patch"_s : u"ZIP"_s;
+                       bool raw_patch, bool external = false) {
+    const qint64 limit = raw_patch  ? MaxPatchBytes
+                         : external ? MaxExternalArchiveBytes
+                                    : MaxArchiveBytes;
+    const QString kind = raw_patch ? u"patch"_s : external ? u"archive"_s : u"ZIP"_s;
     const QString limit_error =
         u"The downloaded %1 exceeds the %2 MiB limit."_s.arg(kind).arg(limit / (1024 * 1024));
     QFile source(path);
@@ -606,14 +780,219 @@ QString SnapshotSource(QTemporaryFile& snapshot, const QString& path, const QByt
     return {};
 }
 
-QList<ZipEntry> ReadArchive(QTemporaryFile& snapshot, QuaZip& zip, bool external) {
-    const int count = ReadDirectoryCount(snapshot);
+QList<ArchiveEntry> ReadArchive(QTemporaryFile& snapshot, QuaZip& zip, bool external,
+                                const ArchiveLimits& limits) {
+    const int count = ReadDirectoryCount(snapshot, limits.entries);
     zip.setAutoClose(false);
     zip.setFileNameCodec("UTF-8");
     if (count == 0 || !zip.open(QuaZip::mdUnzip) || zip.getEntriesCount() != count) {
         return {};
     }
-    return ReadEntries(zip, count, snapshot.size(), external);
+    return ReadEntries(zip, count, snapshot.size(), external, limits);
+}
+
+std::optional<ArchiveFormat> DetectFormat(QIODevice& file) {
+    const QByteArray magic = file.peek(8);
+    if (magic.startsWith("PK\x03\x04")) {
+        return ArchiveFormat::Zip;
+    }
+    if (magic.startsWith("Rar!\x1a\x07")) {
+        return ArchiveFormat::Rar;
+    }
+    if (magic.startsWith("7z\xbc\xaf\x27\x1c")) {
+        return ArchiveFormat::SevenZip;
+    }
+    return std::nullopt;
+}
+
+class LibArchiveReader {
+public:
+    LibArchiveReader(const QString& path, ArchiveFormat format) : handle{archive_read_new()} {
+        if (!handle) {
+            return;
+        }
+        const int support =
+            format == ArchiveFormat::Rar
+                ? archive_read_support_format_rar(handle) | archive_read_support_format_rar5(handle)
+                : archive_read_support_format_7zip(handle);
+#ifdef _WIN32
+        const int open = archive_read_open_filename_w(
+            handle, reinterpret_cast<const wchar_t*>(path.utf16()), ChunkSize);
+#else
+        const int open =
+            archive_read_open_filename(handle, QFile::encodeName(path).constData(), ChunkSize);
+#endif
+        opened = support == ARCHIVE_OK && open == ARCHIVE_OK;
+    }
+    ~LibArchiveReader() {
+        if (handle) {
+            archive_read_free(handle);
+        }
+    }
+    LibArchiveReader(const LibArchiveReader&) = delete;
+    LibArchiveReader& operator=(const LibArchiveReader&) = delete;
+
+    bool IsOpen() const {
+        return opened;
+    }
+    archive* Handle() const {
+        return handle;
+    }
+
+private:
+    archive* handle;
+    bool opened{};
+};
+
+enum class EntryKind { File, Directory, Unsafe, Encrypted };
+
+EntryKind ClassifyEntry(archive_entry* entry) {
+    if (archive_entry_is_encrypted(entry)) {
+        return EntryKind::Encrypted;
+    }
+    if (archive_entry_hardlink(entry) || archive_entry_symlink(entry)) {
+        return EntryKind::Unsafe;
+    }
+    switch (archive_entry_filetype(entry)) {
+    case AE_IFREG:
+        return archive_entry_size_is_set(entry) && archive_entry_size(entry) >= 0
+                   ? EntryKind::File
+                   : EntryKind::Unsafe;
+    case AE_IFDIR:
+        return EntryKind::Directory;
+    default:
+        return EntryKind::Unsafe;
+    }
+}
+
+std::optional<QString> EntryName(archive_entry* entry, bool directory) {
+    const char* utf8 = archive_entry_pathname_utf8(entry);
+    if (!utf8) {
+        return std::nullopt;
+    }
+    QString name = QString::fromUtf8(utf8);
+    while (name.endsWith(u'/')) {
+        name.chop(1);
+    }
+    if (name.isEmpty() || name.contains(QChar(0xfffd))) {
+        return std::nullopt;
+    }
+    return directory ? name + u'/' : name;
+}
+
+QString ReadLibArchiveEntries(const QString& path, ArchiveFormat format,
+                              QList<ArchiveEntry>& entries) {
+    const QString unsafe = u"The archive is malformed or contains unsafe entries."_s;
+    LibArchiveReader reader(path, format);
+    if (!reader.IsOpen()) {
+        return unsafe;
+    }
+    EntryPaths paths(true);
+    quint64 expanded = 0;
+    archive_entry* header = nullptr;
+    int status;
+    while ((status = archive_read_next_header(reader.Handle(), &header)) == ARCHIVE_OK) {
+        const EntryKind kind = ClassifyEntry(header);
+        if (kind == EntryKind::Encrypted) {
+            return u"The archive is password-protected, so it cannot be installed."_s;
+        }
+        if (kind == EntryKind::Unsafe || entries.size() >= MaxExternalEntries) {
+            return unsafe;
+        }
+        const bool directory = kind == EntryKind::Directory;
+        const quint64 size = directory ? 0 : static_cast<quint64>(archive_entry_size(header));
+        const auto name = EntryName(header, directory);
+        if (!name || size > MaxExternalExpandedBytes - expanded) {
+            return unsafe;
+        }
+        auto parts = paths.Add(*name, directory);
+        if (!parts) {
+            return unsafe;
+        }
+        expanded += size;
+        entries.append({std::move(*parts), {}, 0, size, 0, 0, directory});
+        if (archive_read_data_skip(reader.Handle()) != ARCHIVE_OK) {
+            return unsafe;
+        }
+    }
+    if (status != ARCHIVE_EOF) {
+        return archive_read_has_encrypted_entries(reader.Handle()) > 0
+                   ? u"The archive is password-protected, so it cannot be installed."_s
+                   : unsafe;
+    }
+    return entries.isEmpty() ? unsafe : QString{};
+}
+
+bool ExtractLibArchive(const QString& path, ArchiveFormat format,
+                       const QList<ArchiveEntry>& entries, const QDir& stage) {
+    LibArchiveReader reader(path, format);
+    if (!reader.IsOpen()) {
+        return false;
+    }
+    QSet<QString> directories;
+    std::array<char, ChunkSize> buffer;
+    archive_entry* header = nullptr;
+    for (const ArchiveEntry& entry : entries) {
+        if (archive_read_next_header(reader.Handle(), &header) != ARCHIVE_OK) {
+            return false;
+        }
+        const EntryKind kind = ClassifyEntry(header);
+        const auto name = EntryName(header, entry.directory);
+        if (kind != (entry.directory ? EntryKind::Directory : EntryKind::File) || !name ||
+            QStringView(*name).chopped(entry.directory ? 1 : 0) != entry.parts.join(u'/')) {
+            return false;
+        }
+        if (entry.relative_path.isEmpty() || entry.directory) {
+            QFile unused;
+            if ((!entry.relative_path.isEmpty() &&
+                 !OpenOutput(stage, entry, directories, unused)) ||
+                archive_read_data_skip(reader.Handle()) != ARCHIVE_OK) {
+                return false;
+            }
+            continue;
+        }
+        QFile output;
+        if (!OpenOutput(stage, entry, directories, output)) {
+            return false;
+        }
+        quint64 written = 0;
+        for (;;) {
+            const la_ssize_t bytes =
+                archive_read_data(reader.Handle(), buffer.data(), buffer.size());
+            if (bytes < 0) {
+                return false;
+            }
+            if (bytes == 0) {
+                break;
+            }
+            if (static_cast<quint64>(bytes) > entry.expanded_size - written ||
+                output.write(buffer.data(), bytes) != bytes) {
+                return false;
+            }
+            written += static_cast<quint64>(bytes);
+        }
+        output.close();
+        if (written != entry.expanded_size || output.error() != QFileDevice::NoError) {
+            return false;
+        }
+    }
+    return archive_read_next_header(reader.Handle(), &header) == ARCHIVE_EOF;
+}
+
+bool HasFreeSpace(const QString& root, const QList<ArchiveEntry>& entries) {
+    quint64 needed = FreeSpaceMargin;
+    for (const ArchiveEntry& entry : entries) {
+        if (!entry.directory && !entry.relative_path.isEmpty()) {
+            needed += entry.expanded_size;
+        }
+    }
+    QString existing = QDir(root).absolutePath();
+    while (!QFileInfo::exists(existing) && QDir(existing).cdUp()) {
+        existing = QFileInfo(existing).absolutePath();
+    }
+    const QStorageInfo storage(existing);
+    return !storage.isValid() || storage.bytesAvailable() < 0 ||
+           static_cast<quint64>(storage.bytesAvailable()) >= needed;
 }
 
 QString NormalizedBuildId(const QString& id, bool cheat) {
@@ -626,7 +1005,7 @@ QString NormalizedBuildId(const QString& id, bool cheat) {
     return id.toUpper().leftJustified(cheat ? 16 : 64, u'0');
 }
 
-bool IsPatchMember(const ZipEntry& entry, const GitHubPatch& patch, const QString& build_id,
+bool IsPatchMember(const ArchiveEntry& entry, const GitHubPatch& patch, const QString& build_id,
                    const QString& title) {
     if (entry.directory || entry.expanded_size > MaxPatchBytes) {
         return false;
@@ -653,7 +1032,7 @@ bool IsPatchMember(const ZipEntry& entry, const GitHubPatch& patch, const QStrin
     return MatchesGitHubIpsFilename(filename, build_id);
 }
 
-bool ReadPatchMember(QuaZip& zip, const QList<ZipEntry>& entries, const GitHubPatch& patch,
+bool ReadPatchMember(QuaZip& zip, const QList<ArchiveEntry>& entries, const GitHubPatch& patch,
                      const QString& build_id, const QString& title, QByteArray& bytes) {
     if (entries.isEmpty() || !zip.goToFirstFile()) {
         return false;
@@ -882,6 +1261,9 @@ QString InstallPreparedMod(const QString& root, const QString& title, const QStr
     if (details.file_date.isValid()) {
         object.insert(u"file_date"_s, details.file_date.toUTC().toString(Qt::ISODate));
     }
+    if (!details.components.isEmpty()) {
+        object.insert(u"components"_s, QJsonArray::fromStringList(details.components));
+    }
     if (!WriteNewFile(stage.filePath(ManifestName),
                       QJsonDocument(object).toJson(QJsonDocument::Compact))) {
         return u"Could not write the mod ownership manifest."_s;
@@ -933,29 +1315,80 @@ bool MatchesGitHubIpsFilename(const QString& filename, QStringView build_id) {
            ips_id.match(stem).hasMatch() && stem.leftJustified(64, u'0') == build_id;
 }
 
-QString InstallMod(const QString& root, const QString& title_id, const QString& mod_id,
-                   const QString& name, const QString& version, const QString& archive_path,
-                   const QByteArray& sha256, bool external, const InstallDetails& details) {
-    if (!IsInstallInfo(root, title_id, mod_id, name, version, sha256)) {
-        return u"The mod installation information is invalid."_s;
+InstallResult InstallMod(const QString& root, const QString& title_id, const QString& mod_id,
+                         const QString& name, const QString& version, const QString& archive_path,
+                         const QByteArray& sha256, bool external, const InstallDetails& details) {
+    if (!IsInstallInfo(root, title_id, mod_id, name, version, sha256) ||
+        details.components.size() > MaxComponents) {
+        return {u"The mod installation information is invalid."_s};
     }
     QTemporaryFile snapshot;
-    if (const QString error = SnapshotSource(snapshot, archive_path, sha256, false);
+    if (const QString error = SnapshotSource(snapshot, archive_path, sha256, false, external);
         !error.isEmpty()) {
-        return error;
+        return {error};
+    }
+    const auto format = DetectFormat(snapshot);
+    if (!format || (!external && format != ArchiveFormat::Zip)) {
+        return {external ? u"The download is not a ZIP, RAR or 7z archive."_s
+                         : u"The download is not a ZIP archive."_s};
     }
     QuaZip zip(&snapshot);
-    QList<ZipEntry> entries = ReadArchive(snapshot, zip, external);
-    if (entries.isEmpty()) {
-        return u"The ZIP is malformed or contains unsafe entries."_s;
+    QList<ArchiveEntry> entries;
+    if (format == ArchiveFormat::Zip) {
+        entries = ReadArchive(snapshot, zip, external, external ? ExternalLimits : PackageLimits);
+        if (entries.isEmpty()) {
+            return {u"The ZIP is malformed or contains unsafe entries."_s};
+        }
+    } else if (const QString error = ReadLibArchiveEntries(snapshot.fileName(), *format, entries);
+               !error.isEmpty()) {
+        return {error};
     }
     const QString title = title_id.toUpper();
-    if (!PlanExtraction(entries, title, external)) {
-        return u"The ZIP does not contain a single supported mod layout for this title."_s;
+    const QList<QStringList> roots = FindComponents(entries, title, external);
+    const QString no_layout = u"The archive does not contain a supported mod layout for this "
+                              u"title (exefs, romfs or cheats folders)."_s;
+    if (roots.isEmpty()) {
+        return {no_layout};
     }
-    return InstallPreparedMod(root, title, mod_id, name, version, sha256, details,
-                              u"Could not extract the mod ZIP safely."_s,
-                              [&](const QDir& stage) { return ExtractArchive(zip, entries, stage); });
+    QList<QStringList> selected;
+    if (details.components.isEmpty()) {
+        if (roots.size() > 1) {
+            return {{}, DescribeComponents(entries, roots, title, name)};
+        }
+        selected = roots;
+    } else {
+        for (const QString& key : details.components) {
+            const auto match = std::ranges::find(
+                roots, key, [](const QStringList& candidate) { return candidate.join(u'/'); });
+            if (match == roots.cend() || selected.contains(*match)) {
+                return {u"The chosen parts of the mod are not in this archive."_s};
+            }
+            selected.append(*match);
+        }
+    }
+    if (!PlanExtraction(entries, selected, external)) {
+        return {selected.size() > 1
+                    ? u"The chosen parts of the mod replace the same files. Choose one of them."_s
+                    : no_layout};
+    }
+    if (!HasFreeSpace(root, entries)) {
+        return {u"There is not enough free disk space to install this mod."_s};
+    }
+    InstallDetails recorded = details;
+    if (roots.size() == 1) {
+        recorded.components.clear();
+    }
+    const QString extract_error = u"Could not extract the mod archive safely."_s;
+    if (format == ArchiveFormat::Zip) {
+        return {InstallPreparedMod(
+            root, title, mod_id, name, version, sha256, recorded, extract_error,
+            [&](const QDir& stage) { return ExtractArchive(zip, entries, stage); })};
+    }
+    return {InstallPreparedMod(root, title, mod_id, name, version, sha256, recorded, extract_error,
+                               [&](const QDir& stage) {
+                                   return ExtractLibArchive(snapshot.fileName(), *format, entries,
+                                                            stage);
+                               })};
 }
 
 QString InstallGitHubPatch(const QString& root, const QString& title_id, const QString& mod_id,
@@ -986,7 +1419,7 @@ QString InstallGitHubPatch(const QString& root, const QString& title_id, const Q
         }
     } else {
         QuaZip zip(&snapshot);
-        const auto entries = ReadArchive(snapshot, zip, true);
+        const auto entries = ReadArchive(snapshot, zip, true, PackageLimits);
         if (!ReadPatchMember(zip, entries, patch, build_id, title, bytes)) {
             return u"The ZIP does not contain the expected safe patch member."_s;
         }

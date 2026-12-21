@@ -6,6 +6,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
@@ -74,13 +75,13 @@ private:
         std::span<Shader::Environment* const> envs, bool use_shader_workers,
         bool force_context_flush = false);
 
-    std::unique_ptr<ComputePipeline> CreateComputePipeline(const ComputePipelineKey& key,
-                                                           const VideoCommon::ShaderInfo* shader);
+    std::unique_ptr<ComputePipeline> CreateComputePipeline(
+        const ComputePipelineKey& key, const VideoCommon::ShaderInfo* shader,
+        std::optional<u32>* refused_bound_buffer = nullptr);
 
-    std::unique_ptr<ComputePipeline> CreateComputePipeline(ShaderContext::ShaderPools& pools,
-                                                           const ComputePipelineKey& key,
-                                                           Shader::Environment& env,
-                                                           bool force_context_flush = false);
+    std::unique_ptr<ComputePipeline> CreateComputePipeline(
+        ShaderContext::ShaderPools& pools, const ComputePipelineKey& key, Shader::Environment& env,
+        bool force_context_flush = false, std::optional<u32>* refused_bound_buffer = nullptr);
 
     std::unique_ptr<ShaderWorker> CreateWorkers() const;
 
@@ -102,6 +103,15 @@ private:
     ::Common::unordered_map<ComputePipelineLookupKey, std::unique_ptr<ComputePipeline>,
                             ComputePipelineLookupHash>
         compute_cache;
+    /// A CheckComputeHandleBanks refusal cached in compute_cache (as no pipeline): the bound-buffer
+    /// register it was translated with and how often a dispatch translated it again
+    struct ComputeHandleBankRefusal {
+        u32 bound_buffer;
+        u32 retries;
+    };
+    ::Common::unordered_map<ComputePipelineLookupKey, ComputeHandleBankRefusal,
+                            ComputePipelineLookupHash>
+        compute_bank_refusals;
 
     Shader::Profile profile;
     Shader::HostTranslateInfo host_info;

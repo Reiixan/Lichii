@@ -26,6 +26,7 @@
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/savedata_factory.h"
+#include "core/file_sys/system_archive/mii_model.h"
 #include "core/file_sys/system_archive/system_archive.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hle/result.h"
@@ -515,6 +516,26 @@ Result FSP_SRV::OpenDataStorageByDataId(OutInterface<IStorage> out_interface,
     auto data = romfs_controller->OpenRomFS(title_id, storage_id, FileSys::ContentRecordType::Data);
 
     if (!data) {
+        if (FileSys::SystemArchive::IsSwitch2MiiModelId(title_id)) {
+            if (auto sw1_data = romfs_controller->OpenRomFS(
+                    FileSys::SystemArchive::Switch1MiiModelId, storage_id,
+                    FileSys::ContentRecordType::Data)) {
+                if (auto sw1_dir = FileSys::ExtractRomFS(std::move(sw1_data))) {
+                    if (auto adapted =
+                            FileSys::SystemArchive::AdaptSwitch1MiiModelForSwitch2(sw1_dir)) {
+                        if (auto adapted_romfs = FileSys::CreateRomFS(std::move(adapted))) {
+                            LOG_INFO(Service_FS,
+                                     "Serving Switch 1 MiiModel archive for Switch 2 system data "
+                                     "{:016X}",
+                                     title_id);
+                            *out_interface =
+                                std::make_shared<IStorage>(system, std::move(adapted_romfs));
+                            R_SUCCEED();
+                        }
+                    }
+                }
+            }
+        }
         const auto archive = FileSys::SystemArchive::SynthesizeSystemArchive(title_id);
 
         if (archive != nullptr) {

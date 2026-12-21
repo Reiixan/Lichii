@@ -31,6 +31,10 @@ namespace {
 std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_counters{};
 // EDEN_NX2_STUTTER_TRACE: each core's counters already added to the stutter trace.
 std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_traced{};
+#ifdef ARCHITECTURE_x86_64
+// A core sharing emitted code must refetch its cached code page after another core invalidates it.
+std::atomic<u64> g_code_invalidations{1};
+#endif
 
 void TraceJit(size_t core) {
     const auto& now = g_jit_counters[core];
@@ -89,16 +93,39 @@ Dynarmic::A64::Vector DynarmicCallbacks64::MemoryRead128(u64 vaddr) {
 }
 
 std::optional<u32> DynarmicCallbacks64::MemoryReadCode(u64 vaddr) {
-    if (!m_memory.IsValidVirtualAddressRange(vaddr, sizeof(u32)))
+    if ((vaddr >> 48) != 0) {
         return std::nullopt;
-    auto const aligned_vaddr = vaddr & ~Core::Memory::LICHII_PAGEMASK;
-    const u32 generation = code_generation.load(std::memory_order_acquire);
-    if (last_code_addr != aligned_vaddr || cached_code_generation != generation) {
-        m_memory.ReadBlock(aligned_vaddr, &cached_code_page, sizeof(cached_code_page));
-        last_code_addr = aligned_vaddr;
-        cached_code_generation = generation;
     }
-    const u32 instruction = cached_code_page.inst[(vaddr & Core::Memory::LICHII_PAGEMASK) / sizeof(u32)];
+    u32 instruction = 0;
+    if ((vaddr & (sizeof(u32) - 1)) == 0) {
+        const u64 aligned_vaddr = vaddr & ~Core::Memory::LICHII_PAGEMASK;
+        const u64 generation = code_generation->load(std::memory_order_acquire);
+        const u64 map_gen = m_memory.GetMapGeneration();
+        const size_t slot_idx =
+            (aligned_vaddr >> Core::Memory::LICHII_PAGEBITS) & (CodePageCacheSize - 1);
+        CodePageEntry& slot = code_page_cache[slot_idx];
+        const u8* page_ptr = nullptr;
+        if (slot.aligned_vaddr == aligned_vaddr && slot.generation == generation &&
+            slot.map_generation == map_gen && slot.host_ptr != nullptr) {
+            page_ptr = slot.host_ptr;
+        } else {
+            page_ptr = m_memory.GetPointerSilent(aligned_vaddr);
+            if (page_ptr == nullptr) {
+                return std::nullopt;
+            }
+            slot.aligned_vaddr = aligned_vaddr;
+            slot.host_ptr = page_ptr;
+            slot.generation = generation;
+            slot.map_generation = map_gen;
+        }
+        std::memcpy(&instruction, page_ptr + (vaddr & Core::Memory::LICHII_PAGEMASK),
+                    sizeof(instruction));
+    } else {
+        if (!m_memory.IsValidVirtualAddressRange(vaddr, sizeof(u32))) {
+            return std::nullopt;
+        }
+        m_memory.ReadBlock(vaddr, &instruction, sizeof(instruction));
+    }
     if (WindowTrace::Enabled() && m_process->GetProgramId() == WindowTrace::ProgramId) {
         if (!m_window_trace) {
             m_window_trace = WindowTrace::sessions.Find(m_process);
@@ -150,7 +177,7 @@ bool DynarmicCallbacks64::MemoryWriteExclusive128(u64 vaddr, Dynarmic::A64::Vect
 }
 
 void DynarmicCallbacks64::InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) {
-    last_code_addr = u64(-1); //invalidate cached page
+    code_generation->fetch_add(1, std::memory_order_release);
     switch (op) {
     case Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU: {
         static constexpr u64 ICACHE_LINE_SIZE = 64;
@@ -557,12 +584,86 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         // address: the CPU's return predictor predicts guest returns instead of one shared
         // indirect jump through the return stack buffer (multicore only, no cycle counter).
         config.host_call_return = !config.enable_cycle_counting;
+        // One code cache for all cores of the process: a block is compiled once, not per core
+        // (72-74% of the six caches' code was duplicated in Ocarina of Time). 1 GiB of address
+        // space, committed as used.
+        if (m_shared_code_cache && config.host_call_return && page_table &&
+            !config.check_halt_on_memory_access) {
+            config.shared_code_cache = m_shared_code_cache;
+            config.code_cache_size = std::uint32_t(1_GiB);
+            m_cb->code_generation = &g_code_invalidations;
+        }
     }
 #endif
+    m_shared_code_cache = config.shared_code_cache;
     m_jit.emplace(config);
 }
 
+#ifdef ARCHITECTURE_x86_64
+void ArmDynarmic64::RegisterStaticModule(std::string_view name, u64 base, size_t size) {
+    if (m_shared_code_cache && Settings::values.static_cpu.GetValue() &&
+        size >= sizeof(u32) && size <= 512_MiB && size % sizeof(u32) == 0) {
+        m_static_modules.push_back({std::string{name}, base, size});
+    }
+}
+
+void ArmDynarmic64::CompileStaticModules() {
+    using namespace std::chrono;
+    if (m_static_modules.empty() || m_next_report) {
+        return;
+    }
+    auto& process = *m_cb->m_process;
+    std::erase_if(m_static_modules, [&](const StaticModule& module) {
+        const auto& [name, base, size] = module;
+        const auto start = steady_clock::now();
+        Kernel::KMemoryInfo info{};
+        Kernel::Svc::PageInfo page{};
+        if (R_FAILED(process.GetPageTable().QueryInfo(&info, &page, base)) ||
+            info.GetEndAddress() - base < size ||
+            info.GetPermission() != Kernel::KMemoryPermission::UserReadExecute) {
+            return true;
+        }
+        std::vector<u32> text(size / sizeof(u32));
+        if (!process.GetMemory().ReadBlock(base, text.data(), size)) {
+            return true;
+        }
+        const auto budget = name == "main" || name == "nro" || name == "nso" ? 65536 : 4096;
+        const auto stats = m_jit->CompileStatic(base, text, budget);
+        const auto elapsed = duration_cast<microseconds>(steady_clock::now() - start);
+        LOG_INFO(Core_ARM,
+                 "StaticCPU {{\"event\":\"compiled\",\"program_id\":\"{:016X}\",\"module\":\"{}\","
+                 "\"base\":\"{:#x}\",\"text_bytes\":{},\"planned\":{},\"compiled\":{},"
+                 "\"guest_instructions\":{},\"native_bytes\":{},\"executed\":0,\"prepare_us\":{}}}",
+                 process.GetProgramId(), name, base, size, stats.planned, stats.compiled,
+                 stats.guest_instructions, stats.native_bytes, elapsed.count());
+        return false;
+    });
+    if (!m_static_modules.empty()) {
+        m_next_report = steady_clock::now() + seconds{2};
+    }
+}
+
+void ArmDynarmic64::ReportStaticExecution() const {
+    for (const auto& [name, base, size] : m_static_modules) {
+        const auto stats = m_jit->GetStaticStats(base);
+        LOG_INFO(Core_ARM,
+                 "StaticCPU {{\"event\":\"execution\",\"program_id\":\"{:016X}\",\"module\":\"{}\","
+                 "\"base\":\"{:#x}\",\"executed\":{},\"jit_compiled\":{},\"invalidations\":{},"
+                 "\"cache_clears\":{}}}",
+                 m_cb->m_process->GetProgramId(), name, base, stats.executed, stats.jit_compiled,
+                 stats.invalidations, stats.cache_clears);
+    }
+}
+#endif
+
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
+#ifdef ARCHITECTURE_x86_64
+    if (m_next_report && (++m_static_runs % 1024) == 0 &&
+        std::chrono::steady_clock::now() >= *m_next_report) {
+        ReportStaticExecution();
+        m_next_report = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    }
+#endif
     m_jit->ClearExclusiveState();
     if (m_core_index >= g_jit_counters.size()) {
         return TranslateHaltReason(m_jit->Run());
@@ -623,17 +724,24 @@ void ArmDynarmic64::RewindBreakpointInstruction() {
     this->SetContext(m_breakpoint_context);
 }
 
-ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProcess* process, DynarmicExclusiveMonitor& exclusive_monitor, std::size_t core_index)
+ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProcess* process, DynarmicExclusiveMonitor& exclusive_monitor, std::size_t core_index, std::shared_ptr<Dynarmic::A64::SharedCodeCache> shared_code_cache)
     : ArmInterface{uses_wall_clock}, m_system{system}, m_exclusive_monitor{exclusive_monitor}
     , m_cb(std::in_place, *this, process)
     , m_core_index{core_index}
+    , m_shared_code_cache{std::move(shared_code_cache)}
 {
     auto& page_table = process->GetPageTable().GetBasePageTable();
     auto& page_table_impl = page_table.GetImpl();
     MakeJit(&page_table_impl, page_table.GetAddressSpaceWidth());
 }
 
-ArmDynarmic64::~ArmDynarmic64() = default;
+ArmDynarmic64::~ArmDynarmic64() {
+#ifdef ARCHITECTURE_x86_64
+    if (m_next_report) {
+        ReportStaticExecution();
+    }
+#endif
+}
 
 void ArmDynarmic64::SetTpidrroEl0(u64 value) {
     m_cb->m_tpidrro_el0 = value;
@@ -680,7 +788,7 @@ void ArmDynarmic64::SignalInterrupt(Kernel::KThread* thread) {
 }
 
 void ArmDynarmic64::ClearInstructionCache() {
-    m_cb->code_generation.fetch_add(1, std::memory_order_release);
+    m_cb->code_generation->fetch_add(1, std::memory_order_release);
     m_jit->ClearCache();
 }
 
@@ -688,7 +796,7 @@ void ArmDynarmic64::InvalidateCacheRange(u64 addr, std::size_t size) {
     // Drop the cached code page too: blocks recompiled after the invalidation would
     // otherwise still decode the old instructions (e.g. a gdbstub breakpoint written
     // into or removed from that page).
-    m_cb->code_generation.fetch_add(1, std::memory_order_release);
+    m_cb->code_generation->fetch_add(1, std::memory_order_release);
     m_jit->InvalidateCacheRange(addr, size);
 }
 

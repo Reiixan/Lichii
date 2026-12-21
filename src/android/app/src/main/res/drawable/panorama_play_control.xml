@@ -1,0 +1,5 @@
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/panorama_play_control" />
+    <stroke android:color="@color/panorama_play_control_outline" android:width="1.5dp" />
+    <corners android:radius="24dp" />
+</shape>

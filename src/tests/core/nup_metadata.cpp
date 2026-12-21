@@ -464,6 +464,164 @@ TEST_CASE("NUP metadata selects the latest update without a base", "[nup][metada
     CheckContainer(archive, "Latest update", {'i', 'c', 'o', 'n', ' ', '2'}, 2);
 }
 
+TEST_CASE("NUP metadata edits use the numbering of each package", "[nup][metadata]") {
+    TempDir temp;
+    const auto archive = temp.path / "mixed.nup";
+    auto bytes = Fixture();
+    const std::string id(32, '\xFF');
+    const auto shifted = Tlv(0, "META") + Tlv(3, "1.2.3") + Tlv(4, "Game") +
+                         Tlv(5, "Developer") + Tlv(6, id);
+    std::size_t index{};
+    SECTION("shifted base") {
+        index = 0;
+    }
+    SECTION("shifted newest update") {
+        index = 2;
+    }
+    AppendMeta(bytes, index, shifted);
+    Write(archive, bytes);
+
+    const auto before = FileSys::Nup::ProbeNupMetadata(archive);
+    CHECK(before.title_name == (index == 0 ? "Game" : "title 0"));
+    CHECK(before.display_version == (index == 2 ? "1.2.3" : "version 2"));
+    REQUIRE(UpdateMetadata(archive, {.title_name = "Renamed"}) == PackResult::Success);
+    FileSys::Nup::MetadataEdit edit;
+    edit.display_version = "4.5.6";
+    edit.icon = std::vector<u8>{0xFF, 0xD8};
+    edit.localized_titles.emplace().emplace_back("nl", "Titel");
+    REQUIRE(FileSys::Nup::EditNupMetadata(archive, edit) == FileSys::Nup::EditResult::Success);
+
+    FileSys::RealVfsFilesystem real;
+    NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    const auto& packages = nup.GetPackages();
+    CHECK(packages[0].title_name == "Renamed");
+    CHECK(packages[0].icon == *edit.icon);
+    CHECK(packages[0].localized_titles == *edit.localized_titles);
+    CHECK(packages[0].display_version == "4.5.6");
+    CHECK(packages[1].display_version == "version 1");
+    CHECK(packages[2].display_version == "4.5.6");
+    CHECK(packages[index].publisher == "Developer");
+    CHECK(Meta(Read(archive), index).find(id) != std::string::npos);
+}
+
+TEST_CASE("NUP metadata distinguishes control and icon records before editing", "[nup][metadata]") {
+    TempDir temp;
+    const auto archive = temp.path / "records.nup";
+    auto bytes = Fixture();
+    const std::string control(0x4000, '\0');
+    std::string icon;
+    SECTION("standard control with a vendor tag and 32-byte publisher") {
+        AppendMeta(bytes, 0, Tlv(0, "META vendor") + Tlv(2, control) + Tlv(4, "1.2.3") +
+                                 Tlv(5, "Game") + Tlv(6, std::string(32, 'P')));
+    }
+    SECTION("shifted control and an equally sized opaque icon") {
+        icon.assign(0x4000, 'I');
+        AppendMeta(bytes, 0, Tlv(0, "META") + Tlv(1, control) + Tlv(2, icon) + Tlv(3, "1.2.3") +
+                                 Tlv(4, "Game"));
+    }
+    SECTION("mixed control with a valid ACI0 offset but no source name") {
+        std::string npdm(0xC0, '\0');
+        npdm.replace(0, 4, "META");
+        SetLe(npdm, 0x70, 0x80, 4);
+        npdm.replace(0x80, 4, "ACI0");
+        AppendMeta(bytes, 0, Tlv(0, npdm) + Tlv(2, control) + Tlv(3, "1.2.3") + Tlv(4, "Game") +
+                                 Tlv(6, std::string(32, '\x91')));
+    }
+    Write(archive, bytes);
+    const auto check = [&](std::string_view title) {
+        FileSys::RealVfsFilesystem real;
+        NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+        REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+        const auto& base = nup.GetPackages().front();
+        CHECK(base.title_name == title);
+        CHECK(base.display_version == "1.2.3");
+        CHECK(std::ranges::equal(base.nacp, control));
+        CHECK(std::ranges::equal(base.icon, icon));
+    };
+    check("Game");
+    REQUIRE(UpdateMetadata(archive, {.title_name = "Renamed"}) == PackResult::Success);
+    check("Renamed");
+    FileSys::Nup::MetadataEdit edit;
+    edit.title_name = "Edited";
+    edit.icon.emplace();
+    REQUIRE(FileSys::Nup::EditNupMetadata(archive, edit) == FileSys::Nup::EditResult::Success);
+    icon.clear();
+    check("Edited");
+}
+
+TEST_CASE("NUP loads shifted application fields with a standard control record",
+          "[nup][metadata]") {
+    TempDir temp;
+    const auto archive = temp.path / "game.nup";
+    const auto root = temp.path / "Game";
+    fs::create_directories(root / "Base/exefs");
+    fs::create_directories(root / "Base/romfs");
+    fs::create_directories(root / "dlc/0400ABCD00011001/0/romfs");
+    Write(root / "Base/exefs/main", "synthetic main");
+    std::string npdm(1860, '\0');
+    npdm.replace(0, 4, "META");
+    npdm.replace(0x80, 4, "ACI0");
+    SetLe(npdm, 0x90, 0x0400ABCD00010001ULL, 8);
+    Write(root / "Base/exefs/main.npdm", npdm);
+    Write(root / "Base/romfs/dummy", "base");
+    Write(root / "dlc/0400ABCD00011001/0/romfs/dummy", "addon");
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == PackResult::Success);
+
+    auto bytes = Read(archive);
+    REQUIRE(Le(bytes, Toc + 4, 4) == 2);
+    REQUIRE(Le(bytes, Package(0) + 0x18, 1) == 0);
+    REQUIRE(Le(bytes, Package(1) + 0x18, 1) == 2);
+    const std::string title(80, 'T');
+    const std::string id(32, '\x91');
+    std::string control(0x4000, '\0');
+    control.replace(0x3060, 5, "1.2.1");
+    AppendMeta(bytes, 0, Tlv(0, npdm) + Tlv(4, title) + Tlv(6, id) + Tlv(7, "source") +
+                             Tlv(2, control));
+    AppendMeta(bytes, 1, Tlv(7, "source"));
+    Write(archive, bytes);
+
+    const auto check = [&](std::string_view name, std::string_view version) {
+        FileSys::RealVfsFilesystem real;
+        Loader::AppLoader_NUP loader{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+        std::string value;
+        REQUIRE(loader.ReadDisplayVersion(value) == Loader::ResultStatus::Success);
+        REQUIRE(value == version);
+        REQUIRE(loader.ReadTitle(value) == Loader::ResultStatus::Success);
+        CHECK(value == name);
+        const auto probed = FileSys::Nup::ProbeNupMetadata(archive);
+        CHECK(probed.title_name == name);
+        CHECK(probed.display_version == version);
+        CHECK(probed.publisher.empty());
+        FileSys::NACP nacp;
+        REQUIRE(loader.ReadControlData(nacp) == Loader::ResultStatus::Success);
+        CHECK(nacp.GetVersionString() == "1.2.1");
+        const auto metadata = Meta(Read(archive), 0);
+        CHECK(metadata.find(control) != std::string::npos);
+        CHECK(metadata.find(id) != std::string::npos);
+    };
+    check(title, "1.2.1");
+    const std::vector<u8> ambiguous_icon(0x4000, 'I');
+    CHECK(UpdateMetadata(archive, {.icon = ambiguous_icon}) == PackResult::InvalidSource);
+    CHECK((Read(archive) == bytes));
+    CHECK(FileSys::Nup::EditNupMetadata(archive, {.icon = ambiguous_icon}) ==
+          FileSys::Nup::EditResult::InvalidSource);
+    REQUIRE((Read(archive) == bytes));
+    auto icon = ambiguous_icon;
+    icon[0] = 0xFF;
+    icon[1] = 0xD8;
+    REQUIRE(UpdateMetadata(archive, {.title_name = "New title", .icon = icon}) ==
+            PackResult::Success);
+    check("New title", "1.2.1");
+    CHECK(FileSys::Nup::ProbeNupMetadata(archive).icon == icon);
+    FileSys::Nup::MetadataEdit edit;
+    edit.display_version = "2.0.0";
+    edit.icon.emplace();
+    REQUIRE(FileSys::Nup::EditNupMetadata(archive, edit) == FileSys::Nup::EditResult::Success);
+    check("New title", "2.0.0");
+    CHECK(FileSys::Nup::ProbeNupMetadata(archive).icon.empty());
+}
+
 TEST_CASE("NUP metadata accepts an EOF boundary and absent package metadata", "[nup][metadata]") {
     TempDir temp;
     const auto archive = temp.path / "archive.nup";

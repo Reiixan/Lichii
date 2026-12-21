@@ -20,6 +20,7 @@ void RemoveCurrentThread();
 void SetTargetWorkDuration(std::chrono::nanoseconds target);
 
 void ReportFrameInterval();
+void ReportFrameInterval(std::chrono::nanoseconds elapsed, std::chrono::nanoseconds target);
 
 void Shutdown();
 

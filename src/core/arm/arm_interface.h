@@ -6,6 +6,7 @@
 #include <array>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/common_funcs.h"
@@ -55,6 +56,9 @@ public:
 
     // Perform any backend-specific initialization.
     virtual void Initialize() {}
+
+    virtual void RegisterStaticModule(std::string_view, u64, size_t) {}
+    virtual void CompileStaticModules() {}
 
     // Runs the CPU until an event happens.
     virtual HaltReason RunThread(Kernel::KThread* thread) = 0;

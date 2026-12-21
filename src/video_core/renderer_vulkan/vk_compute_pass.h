@@ -75,6 +75,18 @@ private:
     ComputePassDescriptorQueue& descriptor_queue;
 };
 
+class DepthStencilPackPass final : public ComputePass {
+public:
+    DepthStencilPackPass(const Device& device, Scheduler& scheduler,
+                         DescriptorPool& descriptor_pool, ComputePassDescriptorQueue& queue);
+    void Pack(VkBuffer buffer, VkDeviceSize depth_offset, VkDeviceSize stencil_offset,
+              VkDeviceSize texels, bool float_depth, bool stencil_low);
+
+private:
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& descriptor_queue;
+};
+
 class Uint8Pass final : public ComputePass {
 public:
     explicit Uint8Pass(const Device& device_, Scheduler& scheduler_,
@@ -198,6 +210,16 @@ public:
                 VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset,
                 u32 source_width = 0, u32 source_height = 0, bool srgb = false);
 
+    /// Batched version of Encode across all mip levels of one layer batch, binding the compute
+    /// pipeline once and recording a single command-buffer closure. base_width and base_height
+    /// are the output's level 0; a non-zero source size is the sampled image's level 0, as in
+    /// Encode.
+    void EncodeLevels(std::span<const vk::ImageView> level_views, u32 base_width, u32 base_height,
+                      u32 levels, u32 layers, bool bc3, VkBuffer buffer, VkDeviceSize buffer_offset,
+                      VkDeviceSize buffer_size, std::span<const u64> level_offsets,
+                      std::span<const u64> layer_bytes, u32 base_layer, u32 source_width = 0,
+                      u32 source_height = 0, bool srgb = false);
+
 private:
     Scheduler& scheduler;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
@@ -231,8 +253,8 @@ void TranscodeAstcBatches(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                           std::span<const vk::ImageView> level_views, u32 batch, bool bc3,
                           VkBuffer output, VkDeviceSize output_offset, VkDeviceSize output_size,
                           std::span<const u64> level_offsets, std::span<const u64> layer_bytes,
-                          u32 host_width = 0, u32 host_height = 0, bool srgb = false,
-                          bool decode_in_use = false);
+                          bool decode_in_use = false, u32 host_width = 0, u32 host_height = 0,
+                          bool srgb = false);
 
 class BlockLinearUnswizzle3DPass final : public ComputePass {
 public:

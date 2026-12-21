@@ -21,27 +21,27 @@ void BFE(TranslatorVisitor& v, u64 insn, const IR::U32& src) {
 
     // Common constants
     const IR::U32 zero{v.ir.Imm32(0)};
-    const IR::U32 one{v.ir.Imm32(1)};
     const IR::U32 max_size{v.ir.Imm32(32)};
     // Edge case conditions
     const IR::U1 zero_count{v.ir.IEqual(count, zero)};
-    const IR::U1 exceed_count{v.ir.IGreaterThanEqual(v.ir.IAdd(offset, count), max_size, false)};
     const IR::U1 replicate{v.ir.IGreaterThanEqual(offset, max_size, false)};
+    // Only the bits of the field below bit 32 are extracted, sign-extended from bit 31 when they
+    // reach it: SPIR-V leaves a field past the word undefined.
+    const IR::U32 safe_offset{v.ir.Select(replicate, max_size, offset)};
+    const IR::U32 remaining_size{v.ir.ISub(max_size, safe_offset)};
+    const IR::U1 exceed_count{v.ir.IGreaterThan(count, remaining_size, false)};
+    const IR::U32 safe_count{v.ir.Select(exceed_count, remaining_size, count)};
 
     IR::U32 base{v.X(bfe.offset_reg)};
     if (bfe.brev != 0) {
         base = v.ir.BitReverse(base);
     }
-    IR::U32 result{v.ir.BitFieldExtract(base, offset, count, bfe.is_signed != 0)};
+    IR::U32 result{v.ir.BitFieldExtract(base, safe_offset, safe_count, bfe.is_signed != 0)};
     if (bfe.is_signed != 0) {
         const IR::U1 is_negative{v.ir.ILessThan(base, zero, true)};
         const IR::U32 replicated_bit{v.ir.Select(is_negative, v.ir.Imm32(-1), zero)};
-        const IR::U32 exceed_bit{v.ir.BitFieldExtract(base, v.ir.Imm32(31), one, false)};
         // Replicate condition
         result = IR::U32{v.ir.Select(replicate, replicated_bit, result)};
-        // Exceeding condition
-        const IR::U32 exceed_result{v.ir.BitFieldInsert(result, exceed_bit, v.ir.Imm32(31), one)};
-        result = IR::U32{v.ir.Select(exceed_count, exceed_result, result)};
     }
     // Zero count condition
     result = IR::U32{v.ir.Select(zero_count, zero, result)};

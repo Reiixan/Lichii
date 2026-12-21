@@ -13,7 +13,7 @@ endfunction()
 
 get_timestamp(BUILD_DATE)
 
-if (LICHII_BUILD_TAG MATCHES "^build-[0-9]+$")
+if (LICHII_BUILD_TAG MATCHES "^build-[0-9]+$" OR LICHII_BUILD_TAG STREQUAL "nightly")
     set(BUILD_VERSION "${LICHII_BUILD_TAG}")
     set(IS_DEV_BUILD false)
 elseif (DEFINED GIT_RELEASE)
@@ -26,13 +26,25 @@ else()
     set(IS_DEV_BUILD true)
 endif()
 
-if (NIGHTLY_BUILD)
+if (NIGHTLY_BUILD OR LICHII_BUILD_TAG STREQUAL "nightly")
     set(IS_NIGHTLY_BUILD true)
 else()
     set(IS_NIGHTLY_BUILD false)
 endif()
 
 set(GIT_DESC ${BUILD_VERSION})
+if (NOT (LICHII_BUILD_TAG MATCHES "^build-[1-9][0-9]*$" OR LICHII_BUILD_TAG STREQUAL "nightly"))
+    set(LICHII_BUILD_LABEL "")
+endif()
+string(REPLACE "\\" "\\\\" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
+string(REPLACE "\"" "\\\"" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
+string(REPLACE "\n" "\\n" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
+string(REPLACE "\r" "\\r" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
+# The nightly tag moves, so the log's version line names the commit.
+if (LICHII_BUILD_TAG STREQUAL "nightly")
+    string(SUBSTRING ${GIT_COMMIT} 0 10 GIT_DESC)
+    set(GIT_DESC "nightly-${GIT_DESC}")
+endif()
 
 # Generate cpp with Git revision from template
 

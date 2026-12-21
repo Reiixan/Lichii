@@ -1,0 +1,153 @@
+<resources>
+    <string name="panorama_play_paused">Paused</string>
+    <string name="panorama_play_resume">Resume</string>
+    <string name="panorama_play_touch">Touch controls</string>
+    <string name="panorama_play_more">More options</string>
+    <string name="panorama_play_speed">Speed</string>
+    <string name="panorama_play_scaling">Scaling filter</string>
+    <string name="panorama_play_aa">Anti-aliasing</string>
+    <string name="panorama_play_exit">Exit game</string>
+    <string name="panorama_play_exit_title">Exit %1$s?</string>
+    <string name="panorama_play_warning">Any unsaved progress will be lost.</string>
+    <string name="panorama_play_select">Select</string>
+    <string name="panorama_play_key_a" translatable="false">A</string>
+    <string name="panorama_play_key_b" translatable="false">B</string>
+
+    <color name="panorama_play_danger">#FFA0B3</color>
+    <color name="panorama_play_control">#C210111B</color>
+    <color name="panorama_play_control_outline">#77FFFFFF</color>
+    <dimen name="panorama_play_sheet_margin">12dp</dimen>
+    <dimen name="panorama_play_sheet_end">32dp</dimen>
+    <dimen name="panorama_play_sheet_radius">24dp</dimen>
+    <dimen name="panorama_play_row_height">48dp</dimen>
+    <dimen name="panorama_play_quick_padding">14dp</dimen>
+    <dimen name="panorama_play_quick_width">482dp</dimen>
+    <dimen name="panorama_play_quick_gap">12dp</dimen>
+    <bool name="panorama_play_show_hints">false</bool>
+
+    <style name="panorama_play_theme">
+        <item name="colorPrimary">@color/panorama_accent</item>
+        <item name="colorOnPrimary">@color/panorama_on_accent</item>
+        <item name="colorSurface">@color/panorama_surface</item>
+        <item name="colorOnSurface">@color/panorama_text</item>
+        <item name="colorOnSurfaceVariant">@color/panorama_muted</item>
+        <item name="colorSurfaceVariant">@color/panorama_raised</item>
+        <item name="android:textColorPrimary">@color/panorama_text</item>
+        <item name="android:colorControlHighlight">#30FFFFFF</item>
+        <item name="materialSwitchStyle">@style/panorama_play_switch</item>
+    </style>
+
+    <style name="panorama_play_switch" parent="Widget.Material3.CompoundButton.MaterialSwitch">
+        <item name="thumbTint">@color/panorama_play_thumb</item>
+        <item name="trackTint">@color/panorama_play_track</item>
+    </style>
+
+    <style name="panorama_play_action" parent="Widget.Material3.Button">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:paddingVertical">8dp</item>
+        <item name="android:paddingHorizontal">12dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">18sp</item>
+        <item name="android:letterSpacing">-0.018</item>
+        <item name="android:textColor">@color/panorama_on_accent</item>
+        <item name="backgroundTint">@color/panorama_accent</item>
+        <item name="iconTint">@color/panorama_on_accent</item>
+        <item name="iconGravity">textStart</item>
+        <item name="iconSize">22dp</item>
+        <item name="cornerRadius">28dp</item>
+    </style>
+
+    <style name="panorama_play_exit" parent="panorama_play_action">
+        <item name="android:text">@string/panorama_play_exit</item>
+        <item name="android:textColor">@color/panorama_play_danger</item>
+        <item name="android:textSize">17sp</item>
+        <item name="backgroundTint">#16FF7099</item>
+        <item name="strokeColor">#48FF7099</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="iconTint">@color/panorama_play_danger</item>
+    </style>
+
+    <style name="panorama_play_row">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:minHeight">@dimen/panorama_play_row_height</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:paddingVertical">4dp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:letterSpacing">-0.018</item>
+        <item name="android:textColor">@color/panorama_text</item>
+        <item name="android:drawablePadding">7dp</item>
+        <item name="android:drawableTint">@color/panorama_text</item>
+        <item name="android:drawableEnd">@drawable/panorama_play_chevron</item>
+        <item name="android:background">@drawable/panorama_play_line</item>
+        <item name="android:foreground">?attr/selectableItemBackground</item>
+        <item name="android:focusable">true</item>
+        <item name="android:clickable">true</item>
+    </style>
+
+    <style name="panorama_play_pair">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:orientation">horizontal</item>
+        <item name="android:baselineAligned">false</item>
+        <item name="android:gravity">center_vertical</item>
+    </style>
+
+    <style name="panorama_play_icon">
+        <item name="android:layout_width">46dp</item>
+        <item name="android:layout_height">46dp</item>
+        <item name="android:scaleType">centerCrop</item>
+        <item name="android:contentDescription">@null</item>
+        <item name="shapeAppearance">@style/panorama_play_icon_shape</item>
+    </style>
+
+    <style name="panorama_play_icon_shape">
+        <item name="cornerSize">12dp</item>
+    </style>
+
+    <style name="panorama_play_title">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:layout_marginHorizontal">14dp</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:maxLines">2</item>
+        <item name="android:textColor">@color/panorama_text</item>
+        <item name="android:textSize">25sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:letterSpacing">-0.04</item>
+    </style>
+
+    <style name="panorama_play_round">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:background">@drawable/panorama_play_round</item>
+        <item name="android:foreground">?attr/selectableItemBackgroundBorderless</item>
+        <item name="android:tint">@color/panorama_text</item>
+    </style>
+
+    <style name="panorama_play_key">
+        <item name="android:layout_width">24dp</item>
+        <item name="android:layout_height">24dp</item>
+        <item name="android:background">@drawable/circle_white</item>
+        <item name="android:textColor">@color/panorama_background</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:gravity">center</item>
+        <item name="android:layout_marginEnd">9dp</item>
+    </style>
+
+    <style name="panorama_play_hint">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">@color/panorama_text</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+</resources>

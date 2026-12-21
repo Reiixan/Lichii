@@ -1,75 +1,40 @@
 {
-  "summary": "All the changes since build 410: a new design, Switch 2 online play through Nextendo, more mods, and game fixes.",
+  "summary": "Faster shader compilation and CPU startup, Mario Kart 8 Deluxe 8-player 60 FPS, Metroid Prime 4 120 FPS Performance mode, Pokémon Legends: Z-A & Scarlet, Super Mario Odyssey, Splatoon Raiders, Mario Kart World, and JoyCon2Link Direct support.",
   "changes": [
     {
-      "icon": "apps",
-      "title": "The new design",
-      "body": "Browse a searchable grid, list, or carousel with larger artwork that scales to the window and display. The library toolbar remembers your artwork size. Windows Snap and snap layouts work again. Search global and per-game settings, press Ctrl+G for the in-game menu, or press Alt for the classic menu bar."
-    },
-    {
-      "icon": "globe",
-      "title": "Switch 2 online play through Nextendo",
-      "body": "Mario Kart World 1.8.0 now connects instead of hanging. The Legend of Zelda: Ocarina of Time 1.1.1 requires NextRupees permission. Reconnect your Nextendo account if Lichii asks. Nextendo is a community service, separate from Nintendo's online services."
-    },
-    {
-      "icon": "download",
-      "title": "More Switch 2 mods in the Mod Store",
-      "body": "The GameBanana importer can recover missing Ocarina of Time and Pokémon Pokopia listings and recognizes mods marked for Kirby and the Forgotten Land's Switch 2 Edition. The live catalogue updates separately."
+      "icon": "clock",
+      "title": "Faster shader compilation, caching, and CPU startup",
+      "body": "Reworks shader compilation with asynchronous stage translation, stage reuse across pipelines, cached Graphics Pipeline Libraries, boot compute filtering, and a 10x speedup in GlobalMemoryToStorageBufferPass. Adds an opt-in Compile CPU code at startup setting for multicore x64 Dynarmic (very experimental — only enable if you know what you're doing) and reduces A64 JIT cache clears."
     },
     {
       "icon": "gamepad",
-      "title": "Splatoon 2, Splatoon 3, and Splatoon Raiders",
-      "body": "Splatoon 2 and 3 run at 1x so scaling no longer inflates turf points or charges specials too fast. Saved resolution settings stay unchanged. Splatoon Raiders avoids a hang in automatic mode and reuses depth images on RADV."
-    },
-    {
-      "icon": "bug",
-      "title": "Mario Kart World on macOS",
-      "body": "Fix a Metal crash when blending into integer targets. Large textures share one memory allowance and keep lower-detail levels when they cannot fit, addressing the nearly black terrain seen on Apple Silicon."
-    },
-    {
-      "icon": "layers",
-      "title": "Ocarina of Time and Fast Fusion upscaling",
-      "body": "Ocarina of Time keeps its upscaling history during normal camera movement, handles smaller tonemaps in No Sharpening, and fixes DLSS banding in skies and haze. Fast Fusion uses the corrected race upscaler."
+      "title": "Mario Kart 8 Deluxe and Super Mario Odyssey (Switch 2)",
+      "body": "Mario Kart 8 Deluxe runs at 60 FPS (including 8-player races), fixes corrupted Switch 1-style GOB textures alongside Super Mario Odyssey, adds Switch 2 MiiModel archive support (adapting installed Switch 1 firmware or showing a stand-in head), and fixes the Create a Mii applet."
     },
     {
       "icon": "gamepad",
-      "title": "Star Fox and Pokémon Pokopia",
-      "body": "Star Fox boots in HDR and the opening cutscenes no longer show a corrupted band. Pokémon Pokopia fixes flickering outdoor shadows with Extended Dynamic State disabled, and fixes a memory-write issue on macOS."
+      "title": "Metroid Prime 4: Beyond (Switch 2 Edition)",
+      "body": "120 FPS Performance mode works, and audio burst refills are spaced for smoother playback pacing."
     },
     {
       "icon": "gamepad",
-      "title": "Xenoblade Chronicles Switch 2 Editions",
-      "body": "Correct the texture layout for affected title-screen art in Xenoblade Chronicles 2 and the colour-grading texture linked to cyan and magenta tiles in Definitive Edition."
+      "title": "Pokémon Legends: Z-A and Pokémon Scarlet (Switch 2)",
+      "body": "Fixes black scenes, flickering patches, and shimmer in Pokémon Legends: Z-A on Switch 2. Fixes world vibration on Linux/Vulkan in Pokémon Scarlet Switch 2 by routing temporal upscaling through host FSR 3.1 when Streamline DLSS is unavailable."
     },
     {
       "icon": "gamepad",
-      "title": "Fire Emblem and Kirby Air Riders",
-      "body": "Keep scene textures intact when opening menus in Fire Emblem: Fortune's Weave and improve shader translation. Fix an NVIDIA GPU hang in Kirby Air Riders City Trial and two problems translating its compute shaders."
-    },
-    {
-      "icon": "gamepad",
-      "title": "More game fixes",
-      "body": "Mario Tennis Fever can fall back to the built-in font instead of stalling at launch. Fix misplaced auroras in Orbitals, missing prompts in Shine Post: Be Your Idol!, and shader capture and temporary buffer cleanup in Yoshi and the Mysterious Book."
-    },
-    {
-      "icon": "apps",
-      "title": "Desktop and controller fixes",
-      "body": "Search filters the carousel as you type. Press Enter to launch the sole result, bind Tab on a controller, and turn off rumble without losing its saved strength. DSU touch reaches the emulated screen, and disconnected pads no longer leave inputs held."
+      "title": "Splatoon Raiders, Mario Kart World, and Xenoblade",
+      "body": "Fixes flickering water in Splatoon Raiders by preserving opaque depth for refraction, fixes Mario Kart World map terrain with GPU-accelerated MaxwellDMA depth-stencil downloads, and preserves native GOB provenance in Xenoblade Switch 2 textures."
     },
     {
       "icon": "cpu",
-      "title": "Vulkan graphics and performance",
-      "body": "Recover from more presentation failures and keep GPU buffers from wrapping onto data still in use. Fix 24-bit depth backing on AMD's proprietary driver. Apple Silicon avoids a slow MoltenVK driver cache, and supported four-core Linux systems give the GPU back thread a core of its own."
+      "title": "Vulkan, memory, and session stability",
+      "body": "Clears Switch 2 QMD scheduler state cleanly between sessions, avoids push descriptors on Qualcomm 512.676.53, invalidates GPU memory on Mapped-to-Mapped remaps, preserves newer buffer writes across posted downloads, and rerecords dynamic vertex input on stride changes."
     },
     {
-      "icon": "clock",
-      "title": "Shader and boot fixes",
-      "body": "Shader warm-up no longer opens every loose RomFS file. Incomplete shader records can rebuild, some shader builds recover from low memory, and a failed guest memory allocation stops boot cleanly."
-    },
-    {
-      "icon": "bug",
-      "title": "Save errors and emulation stability",
-      "body": "Games see errors when buffered save writes fail at commit or a requested flush fails. This release also fixes GPU synchronization and shutdown races, audio resampling, ARM emulation, and launches handed off from the emulated HOME Menu."
+      "icon": "apps",
+      "title": "JoyCon2Link Direct, daily nightlies, and UI polish",
+      "body": "Adds optional JoyCon2Link Direct support for Switch 2 Joy-Con controllers (with Join/Split controls and GL/GR bindings), daily UTC nightly builds, zero-based NUP display versions, and fixes for Windows 10 titlebars, Add-ons layout, and Public Room Browser borders."
     }
   ]
 }

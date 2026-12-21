@@ -99,28 +99,50 @@ public:
         boost::container::small_vector<u32, 16> handles;
         /// Buffer descriptor entries.
         boost::container::small_vector<DescriptorUpdateEntry, 16> entries;
+        /// Deferred clean small compute uniform buffers resolved on GPURender.
+        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> stream_uniforms;
         /// The buffer commands, played on GPURender as the dispatch's stamp.
         VideoCommon::CommandArena commands;
+        size_t channel_id{};
         u64 stamp{};
+        u64 inline_ring_end{};
     };
     /// Whether the pipeline's dispatches can go unlent: built and bound, no texture or image
     /// buffers, no byte-addressed images.
     [[nodiscard]] bool CanUnlend() const noexcept {
         return unlend_ok && IsBuilt() && IsBound();
     }
+    [[nodiscard]] bool HasStorageImages() const noexcept {
+        return !info.image_descriptors.empty();
+    }
+    struct HandleCbufRange {
+        u32 cbuf_index;
+        u32 offset;
+        u32 size;
+    };
     /// The constant buffers the back reads handles and storage buffer descriptors from (all of
     /// them where a handle is computed at dispatch time).
     [[nodiscard]] u32 HandleConstBuffers() const noexcept {
         return handle_cbufs;
+    }
+    /// Constant buffers that need a full-buffer owed-word check (dynamic handle programs).
+    [[nodiscard]] u32 DynamicHandleConstBuffers() const noexcept {
+        return dynamic_handle_cbufs;
+    }
+    /// Fixed constant-buffer byte ranges read by ConfigureBack (SSBO descriptors & direct handles).
+    [[nodiscard]] std::span<const HandleCbufRange> HandleConstBufferRanges() const noexcept {
+        return handle_cbuf_ranges;
     }
     /// The back: the buffer bindings and the handle values.
     void ConfigureBack(Tegra::Engines::KeplerCompute& kepler_compute,
                        Tegra::MemoryManager& gpu_memory, BufferCache& buffer_cache, BackHalf& half,
                        GuestDescriptorQueue& capture);
     /// GPURender: the images, the descriptors and the binding, from `pools`.
-    bool ConfigureRender(const BackHalf& half, const VideoCommon::ComputePools& pools,
+    bool ConfigureRender(BackHalf& half, const VideoCommon::ComputePools& pools,
                          Scheduler& scheduler, TextureCache& texture_cache,
-                         BufferCacheRuntime& buffer_runtime, BindCommand* deferred_bind);
+                         BufferCacheRuntime& buffer_runtime,
+                         Tegra::MaxwellDeviceMemoryManager& device_memory,
+                         BindCommand* deferred_bind);
 
     /// Whether the bindings fit an Ocarina upscale pass: one written image, no other writes.
     [[nodiscard]] bool CanReplaceOcarinaUpscale() const;
@@ -131,6 +153,10 @@ public:
 
     [[nodiscard]] u64 ShaderHash() const noexcept {
         return shader_hash;
+    }
+
+    [[nodiscard]] const Shader::Info& ShaderInfo() const noexcept {
+        return info;
     }
 
     /// Whether the driver build has finished (or failed: then IsBound is false), so KeptSpirv() is
@@ -209,6 +235,8 @@ private:
     u32 num_descriptor_entries{};
     bool unlend_ok{};
     u32 handle_cbufs{};
+    u32 dynamic_handle_cbufs{};
+    boost::container::small_vector<HandleCbufRange, 16> handle_cbuf_ranges;
     boost::container::small_vector<VideoCommon::ImageViewId, 8> written_images;
     bool wait_logged{};
     std::vector<SampledImage> sampled_images;

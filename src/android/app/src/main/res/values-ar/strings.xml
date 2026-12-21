@@ -5,8 +5,8 @@
     <string name="notice_notification_channel_name">الإشعارات والأخطاء</string>
     <string name="notice_notification_channel_description">عرض الإشعارات عند حدوث خطأ ما.</string>
     <string name="notification_permission_not_granted">لم يتم منح إذن الإشعار!</string>
-    <string name="app_notification_channel_description">إشعارات محاكي Eden Switch</string>
-    <string name="app_notification_running">Eden قيد التشغيل</string>
+    <string name="app_notification_channel_description">إشعارات محاكي Lichii Switch</string>
+    <string name="app_notification_running">Lichii قيد التشغيل</string>
     <string name="seconds">ثواني</string>
 
     <!-- Spinbox strings -->
@@ -201,7 +201,7 @@
 
     <!-- Setup strings -->
     <string name="welcome">مرحبًا!</string>
-    <string name="welcome_description">تعلم كيفية إعداد <b>Eden</b> والبدء في المحاكاة.</string>
+    <string name="welcome_description">تعلم كيفية إعداد <b>Lichii</b> والبدء في المحاكاة.</string>
     <string name="get_started">ابدأ الآن</string>
     <string name="keys">المفاتيح</string>
     <string name="keys_description">حدد ملف <b>prod.keys</b> الخاص بك باستخدام الزر أدناه.</string>
@@ -239,7 +239,7 @@
     <string name="home_settings">الإعدادات</string>
     <string name="empty_gamelist">لم يتم العثور على أي ملفات أو لم يتم تحديد أي مجلد ألعاب بعد.</string>
     <string name="manage_game_folders">إدارة مجلدات اللعبة</string>
-    <string name="select_games_folder_description">يسمح لـ Eden بملء قائمة الألعاب</string>
+    <string name="select_games_folder_description">يسمح لـ Lichii بملء قائمة الألعاب</string>
     <string name="add_games_warning">تخطي تحديد مجلد الألعاب؟</string>
     <string name="add_games_warning_description">لن يتم عرض الألعاب في قائمة الألعاب إذا لم يتم تحديد مجلد.</string>
     <string name="home_search_games">البحث عن ألعاب</string>
@@ -373,11 +373,11 @@
     <string name="settings_description">ضبط إعدادات المحاكي</string>
     <string name="search_recently_played">تم تشغيلها مؤخرًا</string>
     <string name="search_recently_added">أضيفت مؤخراً</string>
-    <string name="open_user_folder">فتح مجلد Eden</string>
-    <string name="open_user_folder_description">إدارة الملفات الداخلية لـ Eden</string>
+    <string name="open_user_folder">فتح مجلد Lichii</string>
+    <string name="open_user_folder_description">إدارة الملفات الداخلية لـ Lichii</string>
     <string name="app_settings_description">تعديل سلوك ومظهر التطبيق</string>
     <string name="no_file_manager">لم يتم العثور على مدير الملفات</string>
-    <string name="notification_no_directory_link">تعذر فتح مجلد Eden</string>
+    <string name="notification_no_directory_link">تعذر فتح مجلد Lichii</string>
     <string name="notification_no_directory_link_description">يرجى تحديد موقع مجلد المستخدم يدويًا باستخدام اللوحة الجانبية لمدير الملفات.</string>
     <string name="manage_save_data">إدارة بيانات الحفظ</string>
     <string name="manage_save_data_description">تم العثور على بيانات محفوظة. يرجى تحديد أحد الخيارات أدناه.</string>
@@ -395,10 +395,10 @@
     <string name="firmware_installed_failure_description">تأكد من أن ملفات الفيرموير nca موجودة في جذر ملف مضغوط وحاول مرة أخرى.</string>
     <string name="firmware_uninstalled_failure">فشل إلغاء تثبيت الفيرموير</string>
     <string name="share_log">مشاركة سجلات التصحيح</string>
-    <string name="share_log_description">مشاركة ملف سجل Eden لتصحيح الأخطاء</string>
+    <string name="share_log_description">مشاركة ملف سجل Lichii لتصحيح الأخطاء</string>
     <string name="share_log_missing">لم يتم العثور على ملف السجل</string>
     <string name="share_gpu_log">مشاركة سجلات وحدة معالجة الرسومات</string>
-    <string name="share_gpu_log_description">شارك ملف سجل وحدة معالجة الرسومات الخاص بـ Eden لتصحيح مشكلات الرسومات</string>
+    <string name="share_gpu_log_description">شارك ملف سجل وحدة معالجة الرسومات الخاص بـ Lichii لتصحيح مشكلات الرسومات</string>
     <string name="share_gpu_log_missing">لم يتم العثور على ملف سجل وحدة معالجة الرسومات</string>
     <string name="install_game_content">تثبيت محتوى اللعبة</string>
     <string name="install_game_content_description">تثبيت تحديثات اللعبة أو المحتوى القابل للتنزيل</string>
@@ -412,7 +412,7 @@
     <string name="install_game_content_success_overwrite">%1$d تمت الكتابة فوقه بنجاح</string>
     <string name="custom_driver_not_supported">برامج التشغيل المخصصة غير مدعومة</string>
     <string name="custom_driver_not_supported_description">لا يتم دعم تحميل برنامج التشغيل المخصص حاليًا لهذا الجهاز.\nتحقق من هذا الخيار مرة أخرى في المستقبل لمعرفة ما إذا تمت إضافة الدعم!</string>
-    <string name="manage_lichii_data">إدارة بيانات Eden</string>
+    <string name="manage_lichii_data">إدارة بيانات Lichii</string>
     <string name="manage_lichii_data_description">استيراد/تصدير فيرموير والمفاتيح وبيانات المستخدم والمزيد</string>
     <string name="game_folders">مجلدات اللعبة</string>
     <string name="deep_scan">فحص عميق</string>
@@ -480,13 +480,13 @@
     <string name="about_app_description">محاكي Switch مفتوح المصدر</string>
     <string name="contributors">المساهمين</string>
     <string name="contributors_description">الأشخاص الذين جعلوا تطبيق Eden لنظام Android ممكنًا</string>
-    <string name="licenses_description">المشاريع التي تجعل Eden لأجهزة Android ممكنة</string>
+    <string name="licenses_description">المشاريع التي تجعل Lichii لأجهزة Android ممكنة</string>
     <string name="build">الإصدار</string>
     <string name="user_data">بيانات المستخدم</string>
     <string name="user_data_description">استيراد/تصدير جميع بيانات التطبيق.\nعند استيراد بيانات المستخدم، سيتم حذف جميع بيانات المستخدم الموجودة!\nقد يُسبب استيراد البيانات من Citron بعض المشاكل. يُنصح باستيراد جميع البيانات المطلوبة يدويًا.</string>
     <string name="exporting_user_data">جارٍ تصدير بيانات المستخدم...</string>
     <string name="importing_user_data">جارٍ استيراد بيانات المستخدم...</string>
-    <string name="invalid_lichii_backup">نسخة احتياطية Eden غير صالحة</string>
+    <string name="invalid_lichii_backup">نسخة احتياطية Lichii غير صالحة</string>
     <string name="user_data_export_success">تم تصدير بيانات المستخدم بنجاح</string>
     <string name="user_data_import_success">تم استيراد بيانات المستخدم بنجاح</string>
     <string name="user_data_export_cancelled">تم إلغاء التصدير</string>
@@ -644,7 +644,7 @@
     <string name="extended_logging">تفعيل التسجيل الموسع</string>
     <string name="extended_logging_description">يزيد الحد الأقصى لحجم ملف السجل من 100 ميجابايت إلى 1 جيجابايت.</string>
     <string name="log_filter">مرشح السجلات</string>
-    <string name="log_filter_description">يتحكم في فئات سجلات Eden. مثال: *:Info Service.LM:Debug</string>
+    <string name="log_filter_description">يتحكم في فئات سجلات Lichii. مثال: *:Info Service.LM:Debug</string>
 
     <!-- GPU Logging strings -->
     <string name="gpu_logging_header">تسجيل وحدة معالجة الرسومات</string>
@@ -884,7 +884,7 @@
     <string name="clear_shader_cache_warning_description">ستواجه المزيد من التقطع مع إعادة إنشاء ذاكرة التخزين المؤقتة للتظلل</string>
     <string name="cleared_shaders_successfully">تم مسح التظليل بنجاح</string>
     <string name="driver_shader_wipe_dialog_title">تم مسح التظليلات</string>
-    <string name="driver_shader_wipe_dialog_message">لقد قام Eden تلقائيًا بمسح جميع ذاكرات التخزين المؤقتة لبرامج التظليل للحفاظ على صحة خط أنابيب Vulkan. وهذا ضروري عند تبديل برامج تشغيل وحدة معالجة الرسومات لمنع حدوث أعطال وتلف الرسومات. قد تواجه بعض التقطعات أثناء إعادة بناء التظليل.</string>
+    <string name="driver_shader_wipe_dialog_message">لقد قام Lichii تلقائيًا بمسح جميع ذاكرات التخزين المؤقتة لبرامج التظليل للحفاظ على صحة خط أنابيب Vulkan. وهذا ضروري عند تبديل برامج تشغيل وحدة معالجة الرسومات لمنع حدوث أعطال وتلف الرسومات. قد تواجه بعض التقطعات أثناء إعادة بناء التظليل.</string>
     <string name="addons_game">إضافات: %1$s</string>
     <string name="save_data">البيانات المحفوظة</string>
     <string name="save_data_description">إدارة البيانات المحفوظة الخاصة بهذه اللعبة</string>
@@ -1181,7 +1181,7 @@
     <string name="app_language_system">اتبع النظام</string>
     <!-- Static Themes -->
     <string name="static_theme_color">لون السمة</string>
-    <string name="eden_theme">إيدن</string>
+    <string name="eden_theme">Lichii</string>
     <string name="violet">بنفسجي</string>
     <string name="blue">أزرق</string>
     <string name="cyan">سماوي</string>

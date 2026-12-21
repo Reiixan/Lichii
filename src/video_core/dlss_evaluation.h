@@ -6,6 +6,18 @@ namespace VideoCommon {
 
 enum class DlssEvaluationResult { Succeeded, OptionsFailed, TokenFailed, ConstantsFailed, EvaluateFailed };
 
+template <typename Wait, typename Failed, typename Draw>
+bool CommitDlssOutput(bool preserve_native, Wait wait, Failed failed, Draw draw) {
+    if (preserve_native) {
+        wait();
+        if (failed()) {
+            return false;
+        }
+    }
+    draw();
+    return true;
+}
+
 template <typename Options, typename Token, typename Begin, typename Constants, typename Evaluate,
           typename Restore>
 DlssEvaluationResult RecordDlssEvaluation(Options options, Token token, Begin begin,

@@ -2,7 +2,7 @@
 
 ## Introduction
 
-Eden is a very complicated piece of software, there are many knobs and toggles that can be configured. Most of these are invisible to normal users, however, power users may be able to leverage them to their advantage.
+Lichii is a very complicated piece of software, there are many knobs and toggles that can be configured. Most of these are invisible to normal users, however, power users may be able to leverage them to their advantage.
 
 This handbook primarily describes such knobs and toggles. Normal configuration options are described within the emulator itself and will not be covered in detail.
 
@@ -29,14 +29,13 @@ If your GPU doesn't support or is just behind by a minor version, see Mesa envir
 
 ### Configuration directories
 
-Eden will store configuration files in the following directories:
+Lichii will store configuration files in the following directories:
 
-- **Windows**: `%AppData%\Roaming`.
+- **Windows**: `%APPDATA%\lichii` (`config` and `cache` are subfolders of it).
 - **Android**: Data is stored internally.
-- **Linux, macOS, FreeBSD, Solaris, OpenBSD**: `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, `$XDG_CONFIG_HOME`.
-- **HaikuOS**: `/boot/home/config/settings/eden`
+- **Linux, macOS, FreeBSD, Solaris, OpenBSD, HaikuOS**: `$XDG_DATA_HOME/lichii`, `$XDG_CACHE_HOME/lichii`, `$XDG_CONFIG_HOME/lichii`. If a variable is unset (or not an absolute path), the defaults are `$HOME/.local/share/lichii`, `$HOME/.cache/lichii` and `$HOME/.config/lichii`.
 
-If a `user` directory is present in the current working directory, that will override all global configuration directories and the emulator will use the `user` directory instead.
+If a `user` directory is present, that will override all global configuration directories and the emulator will use the `user` directory instead. On Windows it must be next to `lichii.exe`; on other platforms it must be in the current working directory.
 
 ### Environment variables
 
@@ -47,7 +46,7 @@ The recommended way is to create a `.bat` file alongside the emulator `.exe`; co
 ```bat
 set "__GL_THREADED_OPTIMIZATIONS=1"
 set "SOME_OTHER_VAR=1"
-eden.exe
+lichii.exe
 ```
 
 Android doesn't have a convenient way to set environment variables.
@@ -57,11 +56,11 @@ For other platforms, the recommended method is using a shell script:
 ```sh
 export __GL_THREADED_OPTIMIZATIONS=1
 export SOME_OTHER_VAR=1
-./eden
+./lichii
 ```
 
 Then just running `chmod +x script.sh && source script.sh`.
 
 ## Compatibility list
 
-Eden doesn't maintain a compatibility list. However, [EmuReady](https://www.emuready.com/) has more fine-grained compatibility information for multiple emulators/forks as well.
+After stopping a game in the desktop app, you can right-click it and choose **More > Submit compatibility report…** to send an opt-in report to the [Lichii compatibility site](https://lichii.zortos.me); see [Opt-in desktop compatibility reports](../compatibility-report.md). [EmuReady](https://www.emuready.com/) has more fine-grained compatibility information for multiple emulators/forks as well.

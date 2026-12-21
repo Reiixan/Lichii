@@ -14,7 +14,6 @@
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/style.h"
 #include "lichii/spotlight/theme.h"
-#include "qt_common/config/uisettings.h"
 
 namespace Spotlight {
 
@@ -72,9 +71,10 @@ int ContentWidth(const QMenu& menu) {
 void PaintMenu(QMenu& menu, const QPaintEvent& event) {
     QPainter painter(&menu);
     painter.setRenderHint(QPainter::Antialiasing);
-    QStyleOption panel;
-    panel.initFrom(&menu);
-    menu.style()->drawPrimitive(QStyle::PE_PanelMenu, &panel, &painter, &menu);
+    painter.setPen(QPen(Color::BlendOver(Color::MenuStroke(), Color::MenuSurface()), 1));
+    painter.setBrush(Color::MenuSurface());
+    painter.drawRoundedRect(QRectF(menu.rect()).adjusted(0.5, 0.5, -0.5, -0.5), Radius::Panel,
+                            Radius::Panel);
     const auto ratio = menu.devicePixelRatioF();
     const auto direction = menu.layoutDirection();
     const auto align = (direction == Qt::RightToLeft ? Qt::AlignRight : Qt::AlignLeft) |
@@ -183,7 +183,9 @@ protected:
 
 } // namespace
 
-Menu::Menu(QWidget* parent) : QMenu(parent) {}
+Menu::Menu(QWidget* parent) : QMenu(parent) {
+    PreparePopupWindow(this);
+}
 
 Menu* Menu::AddSubmenu(const QIcon& icon, const QString& title) {
     auto* menu = new Menu(this);

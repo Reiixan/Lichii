@@ -181,6 +181,17 @@ std::optional<UUID> ProfileManager::GetUser(std::size_t index) const {
     return profiles[index].user_uuid;
 }
 
+std::optional<UUID> ProfileManager::GetCurrentUser() const {
+    if (IsScratch()) {
+        if (const auto last = GetLastOpenedUser(); last.IsValid() && UserExists(last)) {
+            return last;
+        }
+        return GetUser(0);
+    }
+
+    return GetUser(Settings::values.current_user.GetValue());
+}
+
 /// Returns a users profile index based on their user id.
 std::optional<std::size_t> ProfileManager::GetUserIndex(const UUID& uuid) const {
     if (uuid.IsInvalid()) {
@@ -475,13 +486,7 @@ void ProfileManager::WriteUserSaveFile() {
     const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
                          "profiles.dat");
 
-    if (FS::IsFile(save_path) && !FS::RemoveFile(save_path)) {
-        LOG_WARNING(Service_ACC, "Could not remove existing profiles.dat");
-        return;
-    } else {
-        LOG_INFO(Service_ACC, "Writing profiles.dat to {}",
-                 Common::FS::PathToUTF8String(save_path));
-    }
+    LOG_INFO(Service_ACC, "Writing profiles.dat to {}", Common::FS::PathToUTF8String(save_path));
 
     if (!FS::CreateParentDirs(save_path)) {
         LOG_WARNING(Service_ACC, "Failed to create full path of profiles.dat. Create the directory "
@@ -490,11 +495,22 @@ void ProfileManager::WriteUserSaveFile() {
         return;
     }
 
-    FS::IOFile save(save_path, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
-
-    if (!save.IsOpen() || !save.SetSize(sizeof(ProfileDataRaw)) || !save.WriteObject(raw)) {
+    auto temporary_path = save_path;
+    temporary_path += ".tmp";
+    bool written = false;
+    {
+        FS::IOFile save(temporary_path, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
+        written = save.IsOpen() && save.SetSize(sizeof(ProfileDataRaw)) &&
+                  save.WriteObject(raw) && save.Commit() && save.Close();
+    }
+    std::error_code error;
+    if (written) {
+        std::filesystem::rename(temporary_path, save_path, error);
+    }
+    if (!written || error) {
         LOG_WARNING(Service_ACC, "Failed to write save data to file... No changes to user data "
                                  "made in current session will be saved.");
+        void(FS::RemoveFile(temporary_path));
         return;
     }
 

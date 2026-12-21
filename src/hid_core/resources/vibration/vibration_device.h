@@ -30,7 +30,7 @@ public:
                  NpadVibration* handler);
     Result Unmount();
 
-    Result SendVibrationValue(const Core::HID::VibrationValue& value);
+    Result SendVibrationValue(const Core::HID::VibrationValue& value, bool nx2_mode2);
     Result SendVibrationNotificationPattern(u32 pattern);
 
     Result GetActualVibrationValue(Core::HID::VibrationValue& out_value) const;

@@ -32,6 +32,7 @@
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/file_sys/vfs/vfs_vector.h"
+#include "core/frontend/applets/profile_select.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/api_version.h"
@@ -40,7 +41,14 @@
 #include "core/hle/service/acc/acc.h"
 #include "core/hle/service/acc/errors.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "core/hle/service/am/applet.h"
+#include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/am/frontend/applet_profile_select.h"
+#include "core/hle/service/am/library_applet_storage.h"
+#include "core/hle/service/am/service/library_applet_accessor.h"
+#include "core/hle/service/am/service/library_applet_self_accessor.h"
+#include "core/hle/service/am/service/storage.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/glue/time/time_zone_binary.h"
 #include "core/hle/service/hle_ipc.h"
@@ -1153,4 +1161,282 @@ TEST_CASE("Strict FSP binds its caller and only serves exact read-only system da
 
     REQUIRE(read(legacy, 2, offset, 1, 1) == ResultSuccess.raw);
     CHECK(owner->GetMemory().Read8(output_address) == 0x17);
+}
+
+TEST_CASE("Isolated time-zone mount falls back to UTC or GMT within the isolated archive",
+          "[core][native_home_time_data]") {
+    using FileSys::VectorVfsDirectory;
+    using FileSys::VectorVfsFile;
+    using FileSys::VirtualDir;
+    using FileSys::VirtualFile;
+    using Service::Glue::Time::TimeZoneBinary;
+    using Service::PSC::Time::LocationName;
+
+    ScopedSystemTestContext environment;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    const auto original_zone = Settings::values.time_zone_index.GetValue();
+    SCOPE_EXIT { Settings::values.time_zone_index.SetValue(original_zone); };
+
+    const auto gmt_rule = MakeTimeZoneRule(30);
+    const auto utc_rule = MakeTimeZoneRule(45);
+    const LocationName gmt{"GMT"};
+    const LocationName utc{"UTC"};
+
+    // Configured zone missing from isolated archive -> falls back to GMT when only GMT exists.
+    Settings::values.time_zone_index.SetValue(Settings::TimeZone::Japan);
+    TimeZoneBinary isolated{system};
+    REQUIRE(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+                {SystemDataAsset::TimeZoneBinary, TimeZoneRomFS("gmt-only", gmt_rule)},
+            })).IsSuccess());
+    CHECK(isolated.GetConfiguredLocation() == gmt);
+    std::span<const u8> rule;
+    size_t rule_size{};
+    REQUIRE(isolated.GetTimeZoneRule(rule, rule_size, gmt).IsSuccess());
+    CHECK(std::ranges::equal(rule, gmt_rule));
+
+    // When both UTC and GMT exist in the isolated archive, fallback prefers UTC.
+    const auto utc_and_gmt_zoneinfo = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(utc_rule, "UTC"),
+            std::make_shared<VectorVfsFile>(gmt_rule, "GMT"),
+        },
+        std::vector<VirtualDir>{}, "zoneinfo");
+    const auto utc_and_gmt = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(std::vector<u8>{'u', 't', 'c'}, "version.txt"),
+            std::make_shared<VectorVfsFile>(
+                std::vector<u8>{'U', 'T', 'C', '\n', 'G', 'M', 'T', '\n'}, "binaryList.txt"),
+        },
+        std::vector<VirtualDir>{utc_and_gmt_zoneinfo});
+    REQUIRE(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+                {SystemDataAsset::TimeZoneBinary, utc_and_gmt},
+            })).IsSuccess());
+    CHECK(isolated.GetConfiguredLocation() == utc);
+    REQUIRE(isolated.GetTimeZoneRule(rule, rule_size, utc).IsSuccess());
+    CHECK(std::ranges::equal(rule, utc_rule));
+
+    // Auto mode also falls back within the isolated archive regardless of the host zone name.
+    Settings::values.time_zone_index.SetValue(Settings::TimeZone::Auto);
+    const std::string host_auto = Settings::GetTimeZoneString(Settings::TimeZone::Auto);
+    const std::string_view auto_fallback_name = host_auto == "UTC" ? "GMT" : "UTC";
+    const auto& auto_fallback_rule = host_auto == "UTC" ? gmt_rule : utc_rule;
+    const LocationName auto_expected = host_auto == "UTC" ? gmt : utc;
+    const auto auto_zoneinfo = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(auto_fallback_rule, std::string{auto_fallback_name}),
+        },
+        std::vector<VirtualDir>{}, "zoneinfo");
+    const std::string auto_list = std::string{auto_fallback_name} + "\n";
+    const auto auto_archive = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(std::vector<u8>{'a', 'u', 't', 'o'}, "version.txt"),
+            std::make_shared<VectorVfsFile>(std::vector<u8>(auto_list.begin(), auto_list.end()),
+                                            "binaryList.txt"),
+        },
+        std::vector<VirtualDir>{auto_zoneinfo});
+    REQUIRE(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+                {SystemDataAsset::TimeZoneBinary, auto_archive},
+            })).IsSuccess());
+    CHECK(isolated.GetConfiguredLocation() == auto_expected);
+
+    // If neither configured zone nor UTC/GMT exists in the isolated archive, Mount still fails.
+    Settings::values.time_zone_index.SetValue(Settings::TimeZone::Japan);
+    auto missing_fallback = TimeZoneRomFS("no-utc-or-gmt", gmt_rule);
+    REQUIRE(missing_fallback->GetSubdirectory("zoneinfo")->DeleteFile("GMT"));
+    CHECK(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+              {SystemDataAsset::TimeZoneBinary, std::move(missing_fallback)},
+          })) == FileSys::ResultTargetNotFound);
+    CHECK_FALSE(isolated.GetConfiguredLocation());
+}
+
+TEST_CASE("Scratch applets use System's scratch ProfileManager without touching shared profiles",
+          "[core][native_home_accounts]") {
+    using Common::FS::EdenPath;
+    using namespace Service::Account;
+    using namespace Service::AM;
+
+    ScopedSystemTestContext environment;
+    const auto nand = Common::FS::GetEdenPath(EdenPath::NANDDir);
+    const auto avators = nand / "system/save/8000000000000010/su/avators";
+    const auto previous_backend = Settings::values.renderer_backend.GetValue();
+    const auto previous_auto_stub = Settings::values.use_auto_stub.GetValue();
+    const auto previous_user = Settings::values.current_user.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    Settings::values.use_auto_stub.SetValue(true);
+    SCOPE_EXIT {
+        Settings::values.current_user.SetValue(previous_user);
+        Settings::values.use_auto_stub.SetValue(previous_auto_stub);
+        Settings::values.renderer_backend.SetValue(previous_backend);
+    };
+
+    const auto run_scratch_checks = [&](const Common::UUID& forbidden_legacy_id,
+                                        const Common::UUID& forbidden_default_id,
+                                        int configured_user_index) {
+        Settings::values.current_user.SetValue(configured_user_index);
+        const auto before = SnapshotProfile(nand);
+
+        Core::System scratch{ProfileStorage::Scratch};
+        const auto scratch_uuid = scratch.GetProfileManager().GetCurrentUser();
+        REQUIRE(scratch_uuid.has_value());
+        REQUIRE(scratch_uuid->IsValid());
+        CHECK(*scratch_uuid != forbidden_legacy_id);
+        CHECK(*scratch_uuid != forbidden_default_id);
+
+        // 1. DefaultProfileSelectApplet uses System's scratch ProfileManager.
+        std::optional<Common::UUID> selected_uuid;
+        Core::Frontend::DefaultProfileSelectApplet default_applet{scratch.GetProfileManager()};
+        default_applet.SelectProfile(
+            [&](std::optional<Common::UUID> uuid) { selected_uuid = uuid; }, {});
+        REQUIRE(selected_uuid.has_value());
+        CHECK(*selected_uuid == *scratch_uuid);
+
+        // 2 & 3. ILibraryAppletSelfAccessor::GetMainAppletAvailableUsers and
+        // ILibraryAppletAccessor::PopOutData both resolve through System's ProfileManager.
+        IpcTestWindow window;
+        REQUIRE(scratch.Initialize());
+        auto& kernel = scratch.Kernel();
+        Kernel::KThread bootstrap{kernel};
+        REQUIRE(Kernel::KThread::InitializeDummyThread(scratch, &bootstrap, nullptr).IsSuccess());
+        kernel.SetCurrentEmuThread(&bootstrap);
+        SCOPE_EXIT {
+            kernel.SetCurrentEmuThread(nullptr);
+            kernel.UnregisterKernelObject(&bootstrap);
+        };
+        REQUIRE(scratch.InitializeForGpuReplay(window, 0) == Core::SystemResultStatus::Success);
+        SCOPE_EXIT { scratch.ShutdownMainProcess(); };
+
+        auto* process = Kernel::KProcess::Create(kernel);
+        REQUIRE(process);
+        REQUIRE(process->LoadFromMetadata(kernel, FileSys::ProgramMetadata::GetDefault(), 0x1000,
+                                          {}, 0)
+                    .IsSuccess());
+        Kernel::KProcess::Register(kernel, process);
+        SCOPE_EXIT { process->Close(kernel); };
+
+        Kernel::KScopedResourceReservation reservation{
+            kernel, process, Kernel::LimitableResource::ThreadCountMax};
+        REQUIRE(reservation.Succeeded());
+        auto* client = Kernel::KThread::Create(kernel);
+        REQUIRE(client);
+        REQUIRE(Kernel::KThread::InitializeUserThread(scratch, client, {}, 0, {}, 44, 0, process)
+                    .IsSuccess());
+        reservation.Commit();
+        Kernel::KThread::Register(kernel, client);
+        SCOPE_EXIT {
+            kernel.GlobalSchedulerContext().RemoveThread(client);
+            client->Close(kernel);
+        };
+
+        Kernel::KProcessAddress heap{};
+        REQUIRE(process->GetPageTable().SetMaxHeapSize(0x4000).IsSuccess());
+        REQUIRE(process->GetPageTable().SetHeapSize(&heap, 0x4000).IsSuccess());
+        const auto buffer_address = GetInteger(heap);
+        const auto tls = GetInteger(client->GetTlsAddress());
+        auto& memory = process->GetMemory();
+
+        Kernel::KServerSession session{kernel};
+        Service::ServerManager server{scratch};
+        server.SkipLoop();
+
+        auto applet =
+            std::make_shared<Applet>(scratch, std::make_unique<Service::Process>(scratch), false);
+        applet->applet_id = AppletId::ProfileSelect;
+        auto broker = std::make_shared<AppletDataBroker>(scratch);
+        applet->caller_applet_broker = broker;
+
+        // 2. ILibraryAppletSelfAccessor::GetMainAppletAvailableUsers (cmd 110)
+        {
+            auto mgr = std::make_shared<Service::SessionRequestManager>(kernel, server);
+            mgr->SetSessionHandler(std::make_shared<ILibraryAppletSelfAccessor>(scratch, applet));
+
+            std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+            IPC::CommandHeader header{};
+            header.type.Assign(IPC::CommandType::Request);
+            header.num_buf_b_descriptors.Assign(1);
+            header.data_size.Assign(8);
+            std::memcpy(words.data(), &header, sizeof(header));
+            IPC::BufferDescriptorABW out_buf{};
+            out_buf.size_bits_0_31 = static_cast<u32>(8 * sizeof(Common::UUID));
+            out_buf.address_bits_0_31 = static_cast<u32>(buffer_address);
+            out_buf.address_bits_32_35.Assign(static_cast<u32>((buffer_address >> 32) & 0xf));
+            out_buf.address_bits_36_38.Assign(static_cast<u32>((buffer_address >> 36) & 0x7));
+            std::memcpy(words.data() + 2, &out_buf, sizeof(out_buf));
+            words[8] = 0x49434653; // SFCI
+            words[10] = 110;       // GetMainAppletAvailableUsers
+            memory.WriteBlock(tls, words.data(), sizeof(words));
+
+            Service::HLERequestContext ctx{kernel, memory, &session, client};
+            ctx.SetSessionRequestManager(mgr);
+            REQUIRE(ctx.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+            REQUIRE(mgr->CompleteSyncRequest(&session, ctx).IsSuccess());
+            memory.ReadBlock(tls, words.data(), sizeof(words));
+            REQUIRE(words[6] == ResultSuccess.raw);
+            CHECK((words[8] & 0xff) == 1);
+            CHECK(static_cast<s32>(words[9]) == 1);
+            Common::UUID returned_uuid{};
+            memory.ReadBlock(buffer_address, &returned_uuid, sizeof(returned_uuid));
+            CHECK(returned_uuid == *scratch_uuid);
+        }
+
+        // 3. ILibraryAppletAccessor::PopOutData (cmd 101) fills empty ProfileSelect UUID from
+        // System's scratch ProfileManager.
+        {
+            Frontend::UiReturnArg empty_arg{};
+            auto storage_impl = CreateStorage(std::vector<u8>(sizeof(empty_arg), 0));
+            broker->GetOutData().Push(kernel, std::make_shared<IStorage>(scratch, storage_impl));
+
+            auto mgr = std::make_shared<Service::SessionRequestManager>(kernel, server);
+            mgr->SetSessionHandler(std::make_shared<ILibraryAppletAccessor>(scratch, broker, applet));
+            mgr->ConvertToDomain();
+
+            std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+            IPC::CommandHeader header{};
+            header.type.Assign(IPC::CommandType::Request);
+            header.data_size.Assign(12);
+            std::memcpy(words.data(), &header, sizeof(header));
+            IPC::DomainMessageHeader domain{};
+            domain.command.Assign(IPC::DomainMessageHeader::CommandType::SendMessage);
+            domain.size.Assign(4 * sizeof(u32));
+            domain.object_id = 1;
+            std::memcpy(words.data() + 4, &domain, sizeof(domain));
+            words[8] = 0x49434653; // SFCI
+            words[10] = 101;       // PopOutData
+            memory.WriteBlock(tls, words.data(), sizeof(words));
+
+            Service::HLERequestContext ctx{kernel, memory, &session, client};
+            ctx.SetSessionRequestManager(mgr);
+            REQUIRE(ctx.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+            REQUIRE(mgr->CompleteSyncRequest(&session, ctx).IsSuccess());
+            memory.ReadBlock(tls, words.data(), sizeof(words));
+            REQUIRE(words[10] == ResultSuccess.raw);
+
+            Frontend::UiReturnArg updated_arg{};
+            storage_impl->Read(0, &updated_arg, sizeof(updated_arg));
+            CHECK(updated_arg.result == 0);
+            CHECK(updated_arg.uuid_selected == *scratch_uuid);
+        }
+
+        CHECK(Settings::values.current_user.GetValue() == configured_user_index);
+        CHECK(SnapshotProfile(nand) == before);
+    };
+
+    // Case A: No profiles.dat exists on disk; scratch must not create one or reset current_user.
+    REQUIRE_FALSE(std::filesystem::exists(avators / "profiles.dat"));
+    run_scratch_checks(Common::InvalidUUID, Common::InvalidUUID, 7);
+    CHECK_FALSE(std::filesystem::exists(avators / "profiles.dat"));
+
+    // Case B: profiles.dat exists with legacy users; scratch must never hand back legacy IDs.
+    const auto legacy_id = Common::UUID::MakeRandomWithSeed(91);
+    Common::UUID legacy_default_id{};
+    {
+        Core::System legacy;
+        auto& profiles = legacy.GetProfileManager();
+        legacy_default_id = profiles.GetUser(0).value_or(Common::InvalidUUID);
+        REQUIRE(legacy_default_id.IsValid());
+        REQUIRE(profiles.CreateNewUser(legacy_id, "LegacyOnly").IsSuccess());
+        profiles.WriteUserSaveFile();
+        REQUIRE(std::filesystem::exists(avators / "profiles.dat"));
+    }
+    run_scratch_checks(legacy_id, legacy_default_id, 1);
 }

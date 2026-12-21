@@ -110,17 +110,13 @@ object Settings {
     const val APP_FULLSCREEN_DEFAULT = false
 
     enum class EmulationOrientation(val int: Int) {
-        Unspecified(0),
         SensorLandscape(5),
         Landscape(1),
-        ReverseLandscape(2),
-        SensorPortrait(6),
-        Portrait(4),
-        ReversePortrait(3);
+        ReverseLandscape(2);
 
         companion object {
             fun from(int: Int): EmulationOrientation =
-                entries.firstOrNull { it.int == int } ?: Unspecified
+                entries.firstOrNull { it.int == int } ?: SensorLandscape
         }
     }
 

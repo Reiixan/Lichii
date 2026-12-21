@@ -1,0 +1,19 @@
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true" android:state_pressed="true" android:drawable="@drawable/panorama_primary" />
+    <item android:state_selected="true" android:state_focused="true">
+        <shape>
+            <solid android:color="@color/panorama_text" />
+            <stroke android:width="3dp" android:color="@color/panorama_accent" />
+            <corners android:radius="32dp" />
+        </shape>
+    </item>
+    <item android:state_selected="true">
+        <shape>
+            <solid android:color="@color/panorama_text" />
+            <corners android:radius="32dp" />
+        </shape>
+    </item>
+    <item android:state_focused="true" android:drawable="@drawable/panorama_button" />
+    <item android:state_pressed="true" android:drawable="@drawable/panorama_button" />
+    <item android:drawable="@android:color/transparent" />
+</selector>

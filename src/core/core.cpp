@@ -18,6 +18,7 @@
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
+#include "common/nextendo_game_catalog.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -100,6 +101,7 @@ namespace Core {
 std::atomic<u64> g_nx2_present_count{};
 static_assert(std::atomic<u64>::is_always_lock_free);
 std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns{};
+std::atomic<void (*)(u64)> g_nx2_present_hook{};
 
 void RecordGuestPresent() {
     const u64 present = g_nx2_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -108,6 +110,9 @@ void RecordGuestPresent() {
                                .count();
     g_nx2_present_times_ns[present % g_nx2_present_times_ns.size()].store(
         present_ns, std::memory_order_relaxed);
+    if (const auto hook = g_nx2_present_hook.load(std::memory_order_acquire)) {
+        hook(present);
+    }
 }
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
@@ -621,6 +626,16 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        // Without a catalogue only a Switch 2 title is known: a Switch 1 title stays locked until
+        // the frontend's download decides.
+        if (const auto cached_catalog = Common::Nextendo::LoadCachedGameCatalog();
+            cached_catalog || (params.program_id >> 56) == 0x04) {
+            Common::Nextendo::SetGameOnlineSupported(Common::Nextendo::IsTitleSupported(
+                cached_catalog.value_or(Common::Nextendo::GameCatalog{}), params.program_id));
+        }
+#if defined(ARCHITECTURE_x86_64)
+        core_timing.RefreshInlineCntpct();
+#endif
 
         // Track launch time for frontend launches
         LaunchTimestampCache::SaveLaunchTimestamp(params.program_id);

@@ -25,7 +25,7 @@ public:
 
     explicit Hero(QWidget* parent = nullptr);
     void SetGame(const QString& name, Lichii::LibraryPlatform platform, u64 seconds,
-                 u64 program_id);
+                 u64 program_id, const QString& game_version);
     void SetEmpty(bool has_library, bool filtered);
 
 signals:
@@ -47,6 +47,7 @@ private:
     QWidget* details;
     QLabel* platform;
     QLabel* playtime;
+    QLabel* version;
     NextendoGameLine* online;
     QLabel* title;
     PillButton* play;

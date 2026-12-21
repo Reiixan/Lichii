@@ -2518,8 +2518,10 @@ void Call(Core::System& system, u32 imm) {
         if (colon == nullptr) return std::pair<u64, u64>{0, ~u64{}};
         return std::pair<u64, u64>{std::strtoull(text, nullptr, 10), std::strtoull(colon + 1, nullptr, 10)};
     }();
-    const u64 presents = Core::g_nx2_present_count.load(std::memory_order_relaxed);
-    const bool svc_trace = presents >= trace_range.first && presents <= trace_range.second;
+    const bool svc_trace = trace_range.first <= trace_range.second && [&] {
+        const u64 presents = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+        return presents >= trace_range.first && presents <= trace_range.second;
+    }();
     if (svc_trace) {
         LOG_INFO(Kernel_SVC, "svc {:#04x} in  t{} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x}", imm,
                  GetCurrentThread(kernel).GetThreadId(),

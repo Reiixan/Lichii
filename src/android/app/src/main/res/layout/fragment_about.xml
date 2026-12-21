@@ -63,7 +63,7 @@
                     android:textAlignment="center" />
 
                 <com.google.android.material.textview.MaterialTextView
-                    style="@style/SynthwaveText.Body"
+                    style="@style/TextAppearance.Material3.BodyMedium"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
@@ -199,6 +199,7 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/EdenButton.Secondary"
                     android:id="@+id/button_discord"
+                    android:contentDescription="@string/about_discord"
                     android:layout_width="0dp"
                     android:layout_height="56dp"
                     android:layout_weight="1"
@@ -213,6 +214,7 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/EdenButton.Secondary"
                     android:id="@+id/button_stoat"
+                    android:contentDescription="@string/about_stoat"
                     android:layout_width="0dp"
                     android:layout_height="56dp"
                     android:layout_weight="1"
@@ -227,6 +229,7 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/EdenButton.Secondary"
                     android:id="@+id/button_x"
+                    android:contentDescription="@string/about_x"
                     android:layout_width="0dp"
                     android:layout_height="56dp"
                     android:layout_weight="1"
@@ -241,6 +244,7 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/EdenButton.Secondary"
                     android:id="@+id/button_website"
+                    android:contentDescription="@string/about_compatibility"
                     android:layout_width="0dp"
                     android:layout_height="56dp"
                     android:layout_weight="1"
@@ -254,6 +258,7 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/button_github"
+                    android:contentDescription="@string/about_github"
                     style="@style/EdenButton.Secondary"
                     android:layout_width="0dp"
                     android:layout_height="56dp"

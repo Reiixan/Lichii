@@ -131,8 +131,9 @@ public:
         std::optional<std::array<u64, 4>> tic_raw{};
     };
 
-    /// A uniform or storage buffer binding. Its bytes come from guest memory, or from the host
-    /// buffer when the GPU wrote the range and guest memory may be stale.
+    /// A uniform or storage buffer binding, or a vertex (kind 2) or index (kind 3) buffer of a
+    /// draw. Its bytes come from guest memory, or from the host buffer when the GPU wrote the
+    /// range and guest memory may be stale.
     struct BoundBuffer {
         u32 stage;
         bool storage;
@@ -146,6 +147,7 @@ public:
         VkBuffer host;
         u32 host_offset;
         std::vector<u8> guest;
+        u32 buffer_kind{};
     };
 
     explicit FrameDump(const Device& device, MemoryAllocator& memory_allocator,
@@ -308,7 +310,7 @@ private:
     /// (compute shader hash, image address, format/level/layer) already read back this frame.
     std::vector<std::tuple<u64, GPUVAddr, u32>> dispatch_sampled;
     /// (shader hash, storage, binding index, device address, size) already recorded this frame.
-    std::vector<std::tuple<u64, bool, u32, u64, u32>> seen_buffers;
+    std::vector<std::tuple<u64, bool, u32, u64, u32, u32>> seen_buffers;
     /// Content hashes of the buffer files written; writer thread only.
     std::vector<u64> written_buffers;
     /// Pipelines and program file names recorded under shaders/ this frame.

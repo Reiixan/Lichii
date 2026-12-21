@@ -379,9 +379,10 @@ std::string GetLogName(const VfsFile& file);
 // at about one and a half times the size once all of it is delivered.
 //
 // It bounds only what reports a short read. Of an NCA section's storages, a section without
-// encryption or with AES-CTR does; AES-XTS, the region switch of AES-CTR with skipped hash layers,
-// AES-CTR-EX and indirect storages return the size asked for whatever their base delivered, and a
-// sparse layer delivers zeros for its holes, so a claimed range behind them is read in full.
+// encryption, with AES-CTR, AES-XTS or AES-CTR-EX, or the region switch of AES-CTR with skipped
+// hash layers does; indirect storages return the size asked for whatever their entries' storages
+// delivered, and a sparse layer delivers zeros for its holes, so a claimed range behind them is
+// read in full.
 std::vector<u8> ReadDeliveredBytes(const VfsFile& file, std::size_t size, std::size_t offset = 0);
 
 } // namespace FileSys

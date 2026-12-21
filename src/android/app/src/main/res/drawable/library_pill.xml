@@ -1,0 +1,10 @@
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape>
+            <solid android:color="#BD22232B" />
+            <stroke android:width="2dp" android:color="@color/panorama_accent" />
+            <corners android:radius="32dp" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/panorama_button" />
+</selector>

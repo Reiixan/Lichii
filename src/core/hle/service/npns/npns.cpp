@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "core/core.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -40,7 +41,7 @@ public:
             {23, nullptr, "DestroyToken"},
             {24, nullptr, "DestroyTokenWithApplicationId"},
             {25, nullptr, "QueryIsTokenValid"},
-            {26, nullptr, "ListenToMyApplicationId"},
+            {26, C<&INpnsSystem::ListenToMyApplicationId>, "ListenToMyApplicationId"},
             {27, nullptr, "DestroyTokenAll"},
             {28, nullptr, "CreateTokenWithName"}, // 18.0.0+
             {29, nullptr, "DestroyTokenWithName"}, // 18.0.0+
@@ -96,9 +97,13 @@ public:
     ~INpnsSystem() override = default;
 
 private:
-    Result ListenTo(u32 program_id) {
-        LOG_WARNING(Service_NPNS, "(STUBBED) called, program_id={}", program_id);
+    Result ListenTo(u64 program_id) {
+        LOG_WARNING(Service_NPNS, "(STUBBED) called, program_id={:016X}", program_id);
         R_SUCCEED();
+    }
+
+    Result ListenToMyApplicationId(ClientProcessId process_id) {
+        return ListenTo(system.GetProgramIdForProcessId(*process_id));
     }
 
     Result GetReceiveEvent(OutCopyHandle<Kernel::KReadableEvent> out_event) {
@@ -160,7 +165,7 @@ public:
             {21, nullptr, "CreateToken"},
             {23, nullptr, "DestroyToken"},
             {25, nullptr, "QueryIsTokenValid"},
-            {26, nullptr, "ListenToMyApplicationId"},
+            {26, C<&INpnsUser::ListenToMyApplicationId>, "ListenToMyApplicationId"},
             {101, nullptr, "Suspend"},
             {102, nullptr, "Resume"},
             {103, nullptr, "GetState"},
@@ -183,6 +188,10 @@ private:
         R_SUCCEED();
     }
 
+    Result ListenToMyApplicationId(ClientProcessId process_id) {
+        return ListenTo(system.GetProgramIdForProcessId(*process_id));
+    }
+
     Result ListenToByName(InBuffer<BufferAttr_HipcMapAlias> name_buffer) {
         const std::string name(reinterpret_cast<const char*>(name_buffer.data()), name_buffer.size());
         LOG_DEBUG(Service_NPNS, "called, name={}", name);
@@ -203,11 +212,18 @@ private:
     Event get_receive_event;
 };
 
+std::shared_ptr<ServiceFrameworkBase> CreateSystemService(Core::System& system) {
+    return std::make_shared<INpnsSystem>(system);
+}
+
+std::shared_ptr<ServiceFrameworkBase> CreateUserService(Core::System& system) {
+    return std::make_shared<INpnsUser>(system);
+}
+
 void LoopProcess(Core::System& system) {
     auto server_manager = std::make_unique<ServerManager>(system);
-
-    server_manager->RegisterNamedService("npns:s", std::make_shared<INpnsSystem>(system));
-    server_manager->RegisterNamedService("npns:u", std::make_shared<INpnsUser>(system));
+    server_manager->RegisterNamedService("npns:s", CreateSystemService(system));
+    server_manager->RegisterNamedService("npns:u", CreateUserService(system));
     ServerManager::RunServer(std::move(server_manager));
 }
 

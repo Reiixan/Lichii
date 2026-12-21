@@ -1,0 +1,4 @@
+<resources>
+    <dimen name="panorama_setup_mark">124dp</dimen>
+    <dimen name="panorama_setup_title">34sp</dimen>
+</resources>

@@ -48,6 +48,7 @@ void ForEachRecommendedSetting(Values& settings, Func&& func) {
     entry(settings.use_reactive_flushing, true);
     entry(settings.barrier_feedback_loops, true);
     entry(settings.enable_buffer_history, false);
+    entry(settings.render_thread, true);
 
     // Graphics > Extras
     entry(settings.skip_cpu_inner_invalidation, false);

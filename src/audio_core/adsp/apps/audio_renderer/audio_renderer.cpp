@@ -14,6 +14,7 @@
 #include "common/thread.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/hle/kernel/k_process.h"
 
 namespace AudioCore::ADSP::AudioRenderer {
 
@@ -194,7 +195,11 @@ void AudioRenderer::Main(std::stop_token stop_token) {
                     command_list_processor.SetProcessTimeMax(max_time);
 
                     if (index == 0) {
-                        streams[index]->WaitFreeSpace(stop_token);
+                        constexpr u64 MetroidPrime4Switch2 = 0x040019A01E2F2001ULL;
+                        const bool pace_aux_returns =
+                            command_buffer.remaining_command_count == 0 &&
+                            command_buffer.process->GetProgramId() == MetroidPrime4Switch2;
+                        streams[index]->WaitFreeSpace(stop_token, pace_aux_returns);
                     }
 
                     // Process the command list

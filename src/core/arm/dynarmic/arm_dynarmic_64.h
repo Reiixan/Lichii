@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include "common/container/unordered_map.h"
 
@@ -44,7 +45,7 @@ public:
     Dynarmic::A64::Vector MemoryRead128(u64 vaddr) override;
     std::optional<u32> MemoryReadCode(u64 vaddr) override;
     void InstructionSynchronizationBarrierRaised() override {
-        last_code_addr = u64(-1); //reset back, force refetch
+        code_generation->fetch_add(1, std::memory_order_release);
     }
     void MemoryWrite(Dynarmic::A64::VAddr vaddr, u64 value, std::size_t size) override;
     void MemoryWrite128(u64 vaddr, Dynarmic::A64::Vector value) override;
@@ -62,10 +63,16 @@ public:
     bool CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type);
     void ReturnException(u64 pc, Dynarmic::HaltReason hr);
 
-    Dynarmic::CodePage cached_code_page;
-    u64 last_code_addr = u64(-1);
-    u32 cached_code_generation = 0;
-    std::atomic<u32> code_generation{0};
+    static constexpr size_t CodePageCacheSize = 64;
+    struct CodePageEntry {
+        u64 aligned_vaddr = u64(-1);
+        const u8* host_ptr = nullptr;
+        u64 generation = 0;
+        u64 map_generation = 0;
+    };
+    std::array<CodePageEntry, CodePageCacheSize> code_page_cache{};
+    std::atomic<u64> local_code_generation{1};
+    std::atomic<u64>* code_generation{&local_code_generation};
     ArmDynarmic64& m_parent;
     Core::Memory::Memory& m_memory;
     u64 m_tpidrro_el0{};
@@ -81,9 +88,16 @@ public:
 
 class ArmDynarmic64 final : public ArmInterface {
 public:
+    /// `shared_code_cache`: the process's cores share one JIT code cache, where supported.
     ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProcess* process,
-                  DynarmicExclusiveMonitor& exclusive_monitor, std::size_t core_index);
+                  DynarmicExclusiveMonitor& exclusive_monitor, std::size_t core_index,
+                  std::shared_ptr<Dynarmic::A64::SharedCodeCache> shared_code_cache = {});
     ~ArmDynarmic64() override;
+
+#ifdef ARCHITECTURE_x86_64
+    void RegisterStaticModule(std::string_view name, u64 base, size_t size) override;
+    void CompileStaticModules() override;
+#endif
 
     Architecture GetArchitecture() const override {
         return Architecture::AArch64;
@@ -118,8 +132,21 @@ private:
     void MakeJit(Common::PageTable* page_table, std::size_t address_space_bits);
     std::optional<DynarmicCallbacks64> m_cb{};
     std::size_t m_core_index{};
+    std::shared_ptr<Dynarmic::A64::SharedCodeCache> m_shared_code_cache;
 
     std::optional<Dynarmic::A64::Jit> m_jit{};
+
+#ifdef ARCHITECTURE_x86_64
+    struct StaticModule {
+        std::string name;
+        u64 base;
+        size_t size;
+    };
+    std::vector<StaticModule> m_static_modules;
+    std::optional<std::chrono::steady_clock::time_point> m_next_report;
+    u32 m_static_runs{};
+    void ReportStaticExecution() const;
+#endif
 
     // SVC callback
     u32 m_svc{};

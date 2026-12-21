@@ -24,6 +24,7 @@
 #include "common/spin_recursive_mutex.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_render_follower.h"
+#include "video_core/page_filter.h"
 
 namespace Core {
 class System;
@@ -202,6 +203,10 @@ public:
     [[nodiscard]] static bool OnBackThread() {
         return on_back_thread || render_lent;
     }
+    /// Whether the calling thread is GPURender (outside or inside a lent call).
+    [[nodiscard]] static bool OnRenderThread() {
+        return on_render_thread;
+    }
     /// Marks the calling thread as the GPU thread (the front, or the only one without the split).
     static void MarkGpuThread() {
         on_gpu_thread = true;
@@ -297,6 +302,8 @@ public:
         WaitForIdle,    ///< EDEN_NX2_RENDER_POST_WFI: a wait for idle with no query sync owed
         FenceReport,    ///< EDEN_NX2_RENDER_POST_FENCE_REPORT: a fence-flagged payload report
         ListWords,      ///< EDEN_NX2_RENDER_LIST_WORDS_E: a list word snapshot or owed word copy
+        PayloadWrite,   ///< Immediate payload release posted to GPURender when behind
+        BindChannel,    ///< Render-side channel switch posted to GPURender
         Count,
     };
     /// Why a fence the back could post was lent (EDEN_NX2_RENDER_POST_FENCE).
@@ -342,6 +349,9 @@ public:
     [[nodiscard]] static bool SoftReleasesOnBack() {
         return on_back_thread && instance.soft_release_e;
     }
+    [[nodiscard]] bool SoftReleasesEnabled() const noexcept {
+        return soft_release_e;
+    }
     void NoteSoftRelease() {
         ++soft_releases;
     }
@@ -351,11 +361,13 @@ public:
     [[nodiscard]] static bool PayloadsOnBack() {
         return on_back_thread && instance.payload_e;
     }
-    enum class PayloadWrite : u8 { OnBack, LentBehind, LentDownload };
+    enum class PayloadWrite : u8 { OnBack, Posted, LentBehind, LentDownload };
     void NotePayloadOnBack(PayloadWrite where) {
         switch (where) {
         case PayloadWrite::OnBack:
             ++payloads.written;
+            break;
+        case PayloadWrite::Posted:
             break;
         case PayloadWrite::LentBehind:
             ++payloads.behind;
@@ -438,7 +450,7 @@ public:
         return on_back_thread && instance.unlend_clear;
     }
     /// Why the back lent a clear with EDEN_NX2_RENDER_UNLEND_CLEAR on.
-    enum class ClearLent : u8 { Diagnostics, Verify, Volume, Gather, Count };
+    enum class ClearLent : u8 { Diagnostics, Verify, Volume, ZeroClear, Gather, Count };
     void NoteClearLent(ClearLent reason) {
         ++clears.lent[static_cast<size_t>(reason)];
     }
@@ -599,29 +611,290 @@ public:
             CheckRenderLocks();
         }
     }
+    /// The back: constructs an unlent draw, clear or dispatch in-place in GPURender's ring.
+    template <typename Packet, typename Init>
+    void EmplaceUnlent(Init&& init, UnlentKind kind = UnlentKind::Draw) {
+        ++(kind == UnlentKind::Draw    ? unlend.unlent
+           : kind == UnlentKind::Clear ? clears.unlent
+                                       : dispatches.unlent);
+        const u64 pos = back_entry_start;
+        if (render_follower->Emplace<Packet>(pos, [&](Packet& packet) {
+                packet.position = pos;
+                init(packet);
+            })) {
+            CheckRenderLocks();
+        }
+    }
     /// The back, at each unlent draw: GPURender reads the TIC and TSC pools in these ranges.
-    void NotePools(GPUVAddr tic, u64 tic_size, GPUVAddr tsc, u64 tsc_size);
+    void NotePools(GPUVAddr tic, u64 tic_size, GPUVAddr tsc, u64 tsc_size) {
+        if (tic == last_pool_tic && tic_size == last_pool_tic_size && tsc == last_pool_tsc &&
+            tsc_size == last_pool_tsc_size) [[likely]] {
+            const u64 packet = render_follower->Pushed() + 1;
+            if (last_pool_tic_slot != ~u32{0}) {
+                pool_ranges[last_pool_tic_slot].packet = packet;
+            }
+            if (last_pool_tsc_slot != ~u32{0}) {
+                pool_ranges[last_pool_tsc_slot].packet = packet;
+            }
+            return;
+        }
+        NotePoolsSlow(tic, tic_size, tsc, tsc_size);
+    }
+    void NotePoolsSlow(GPUVAddr tic, u64 tic_size, GPUVAddr tsc, u64 tsc_size);
+    [[nodiscard]] u64 PushedPacket() const noexcept {
+        return render_follower ? render_follower->Pushed() : 0;
+    }
+    [[nodiscard]] u64 PlayedPacket() const noexcept {
+        return render_follower ? render_follower->Played() : 0;
+    }
+    /// Whether any page in [device_addr, device_addr + size) has conflicted with an unplayed
+    /// deferred GPURender read (i.e. an in-place stream-written cbuf page).
+    [[nodiscard]] bool IsStreamWritten(DAddr device_addr, u64 size) const noexcept {
+        return !hot_stream_written_pages || hot_stream_written_pages->Any(device_addr, size);
+    }
+    /// Sequence number of the unlent packet currently being constructed on GPUBack (0 if none).
+    [[nodiscard]] u64 NextDeferredPacketSeq() const noexcept {
+        return (deferred_read_pkt && render_follower) ? (render_follower->Pushed() + 1) : 0;
+    }
+    /// Fast hoisted version of NoteDeferredRenderRead when `seq = NextDeferredPacketSeq()`.
+    void NoteDeferredRenderReadFast(DAddr device_addr, u64 size, u64 seq) noexcept {
+        if (seq == 0 || size == 0) [[unlikely]] {
+            return;
+        }
+        const u64 first = device_addr >> 12;
+        const u64 last = (device_addr + size - 1) >> 12;
+        u64* const pkt = deferred_read_pkt.get();
+        if (first == last) [[likely]] {
+            pkt[first & DeferredReadMask] = seq;
+            return;
+        }
+        for (u64 p = first; p <= last; ++p) {
+            pkt[p & DeferredReadMask] = seq;
+        }
+    }
+    /// Records that the unlent GPURender packet currently being built will read a large (>64 KiB)
+    /// guest memory range [device_addr, +size) in O(1) without per-page scanning.
+    void NoteDeferredRenderReadLarge(DAddr device_addr, u64 size) noexcept {
+        if (!render_follower || size == 0) {
+            return;
+        }
+        const u64 seq = render_follower->Pushed() + 1;
+        const DAddr end = device_addr + size;
+        size_t victim = 0;
+        u64 oldest = ~u64{0};
+        for (size_t i = 0; i < large_deferred_ranges.size(); ++i) {
+            auto& r = large_deferred_ranges[i];
+            if (r.begin == device_addr && r.end == end) {
+                r.packet = seq;
+                max_large_deferred_pkt = seq;
+                return;
+            }
+            if (r.packet < oldest) {
+                oldest = r.packet;
+                victim = i;
+            }
+        }
+        large_deferred_ranges[victim] = {device_addr, end, seq};
+        if (device_addr < large_deferred_min) {
+            large_deferred_min = device_addr;
+        }
+        if (end > large_deferred_max) {
+            large_deferred_max = end;
+        }
+        max_large_deferred_pkt = seq;
+    }
+    /// Records that the unlent GPURender packet currently being built will read guest memory in
+    /// [device_addr, +size).
+    void NoteDeferredRenderRead(DAddr device_addr, u64 size) noexcept {
+        NoteDeferredRenderReadFast(device_addr, size, NextDeferredPacketSeq());
+    }
+    /// Records that an unlent posted PayloadWrite packet will write guest memory in
+    /// [device_addr, +size) on GPURender.
+    void NotePendingPayloadWrite(DAddr device_addr, u64 size) noexcept {
+        if (!pending_payload_pkt || !render_follower || size == 0) {
+            return;
+        }
+        const u64 seq = render_follower->Pushed() + 1;
+        const u64 first = device_addr >> 12;
+        const u64 last = (device_addr + size - 1) >> 12;
+        PendingPayloadSlot* const slots = pending_payload_pkt.get();
+        for (u64 p = first; p <= last; ++p) {
+            auto& slot = slots[p & DeferredReadMask];
+            if (slot.packet > cached_played_pkt && slot.page != p) {
+                slot.page = ~u64{0};
+            } else {
+                slot.page = p;
+            }
+            slot.packet = seq;
+        }
+        max_pending_payload_pkt = seq;
+    }
+    /// Whether the current thread holds any cache lock that GPURender packets may take.
+    [[nodiscard]] bool HoldsRenderLock() const noexcept {
+        for (const auto* const lock : render_locks) {
+            if (lock != nullptr && lock->HeldByCurrentThread()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /// Whether GPUBack has any posted PayloadWrite that GPURender may not have executed yet.
+    [[nodiscard]] bool HasPendingPayload() const noexcept {
+        return on_back_thread && max_pending_payload_pkt > cached_played_pkt &&
+               pending_payload_pkt && render_follower;
+    }
+    /// Ensures any posted PayloadWrite touching [device_addr, +size) has executed on GPURender
+    /// before GPUBack reads or overwrites guest RAM there. Never waits while holding a cache lock
+    /// that GPURender packets may take (would deadlock against GPURender).
+    void GuardPendingPayload(DAddr device_addr, u64 size) {
+        if (!HasPendingPayload() || size == 0 || HoldsRenderLock()) [[likely]] {
+            return;
+        }
+        GuardPendingPayloadSlow(device_addr, size);
+    }
+    void GuardPendingPayloadSlow(DAddr device_addr, u64 size);
+    void GuardLargeDeferredSlow(DAddr device_addr, u64 size);
+    /// Checks whether any unplayed GPURender packet deferred a read of [device_addr, +size);
+    /// if so, waits for GPURender before guest RAM is mutated and marks the page hot so future
+    /// draws won't defer reads of an in-place stream-written page.
+#ifdef _MSC_VER
+    __forceinline
+#endif
+    void NoteStreamWritten(DAddr device_addr, u64 size) {
+        if (!on_back_thread || !render_unlend || !deferred_read_pkt || !render_follower ||
+            size == 0) {
+            return;
+        }
+        if (device_addr < large_deferred_max && device_addr + size > large_deferred_min &&
+            max_large_deferred_pkt > cached_played_pkt) [[unlikely]] {
+            const DAddr end = device_addr + size;
+            for (const auto& r : large_deferred_ranges) {
+                if (r.packet > cached_played_pkt && device_addr < r.end && end > r.begin)
+                    [[unlikely]] {
+                    GuardLargeDeferredSlow(device_addr, size);
+                    break;
+                }
+            }
+        }
+        const u64 first = device_addr >> 12;
+        const u64 last = (device_addr + size - 1) >> 12;
+        if (first == last) [[likely]] {
+            const size_t slot = static_cast<size_t>(first & DeferredReadMask);
+            if (max_pending_payload_pkt > cached_played_pkt &&
+                pending_payload_pkt[slot].packet > cached_played_pkt &&
+                (pending_payload_pkt[slot].page == first ||
+                 pending_payload_pkt[slot].page == ~u64{0})) [[unlikely]] {
+                GuardPendingPayloadSlow(device_addr, size);
+            }
+            const u64 req = deferred_read_pkt[slot];
+            if (req <= cached_played_pkt) [[likely]] {
+                return;
+            }
+            cached_played_pkt = render_follower->Played();
+            if (req <= cached_played_pkt) [[likely]] {
+                return;
+            }
+            if (Guarding()) {
+                WaitRender();
+            }
+            cached_played_pkt = render_follower->Played();
+            if (hot_stream_written_pages) {
+                hot_stream_written_pages->Mark(device_addr, size);
+            }
+            return;
+        }
+        if (max_pending_payload_pkt > cached_played_pkt) [[unlikely]] {
+            GuardPendingPayloadSlow(device_addr, size);
+        }
+        u64 max_req = 0;
+        for (u64 p = first; p <= last; ++p) {
+            const u64 req = deferred_read_pkt[p & DeferredReadMask];
+            if (req > max_req) {
+                max_req = req;
+            }
+        }
+        if (max_req <= cached_played_pkt) [[likely]] {
+            return;
+        }
+        cached_played_pkt = render_follower->Played();
+        if (max_req <= cached_played_pkt) [[likely]] {
+            return;
+        }
+        if (Guarding()) {
+            WaitRender();
+        }
+        cached_played_pkt = render_follower->Played();
+        if (hot_stream_written_pages) {
+            hot_stream_written_pages->Mark(device_addr, size);
+        }
+    }
     /// The back, before it writes guest memory without the caches: waits for GPURender while a
     /// draw it has not played reads a pool there (Fritchii's GuardStreamWrite, e18356afa), and
     /// stamps the pages for CheckRenderRead.
     [[nodiscard]] bool Guarding() const {
-        return on_back_thread && render_unlend && render_follower->Pending();
+        if (!on_back_thread || !render_unlend) {
+            return false;
+        }
+        const u64 seq = render_follower->Pushed();
+        if (seq == last_quiet_seq) {
+            return false;
+        }
+        if (!render_follower->Pending()) {
+            last_quiet_seq = seq;
+            return false;
+        }
+        return true;
     }
     void GuardStreamWrite(GPUVAddr gpu_addr, u64 size) {
-        if (Guarding()) [[unlikely]] {
+        if (Guarding()) [[likely]] {
             GuardPools(gpu_addr, size);
         }
     }
+    /// True when StampWrite performs work on the current thread.
+    [[nodiscard]] bool StampsWrites() const noexcept {
+        return on_back_thread && render_unlend;
+    }
     /// The back's direct guest writes, by path, as CheckRenderRead names them.
     enum class Writer : u8 { Word, Block, ConstantData, Payload, Gather, Count };
+#ifdef _MSC_VER
+    __forceinline
+#endif
     void StampWrite(DAddr device_addr, u64 size, Writer writer) {
-        if (Guarding()) [[unlikely]] {
-            Stamp(device_addr, size, writer);
+        if (!on_back_thread || !render_unlend) [[unlikely]] {
+            return;
+        }
+        const u64 seq = render_follower->Pushed();
+        const u64 first_page = device_addr >> 12;
+        const u64 last_page = (device_addr + (std::max)(size, u64{1}) - 1) >> 12;
+        if (first_page == last_page && first_page == last_stamp_page &&
+            seq == last_stamp_seq && writer == last_stamp_writer) [[likely]] {
+            return;
+        }
+        if (writer != Writer::Gather) {
+            NoteStreamWritten(device_addr, size);
+        }
+        if (seq == last_quiet_seq) {
+            return;
+        }
+        if (!render_follower->Pending()) {
+            last_quiet_seq = seq;
+            return;
+        }
+        Stamp(device_addr, size, writer);
+        if (first_page == last_page) {
+            last_stamp_page = first_page;
+            last_stamp_seq = seq;
+            last_stamp_writer = writer;
+        } else {
+            last_stamp_page = ~u64{0};
         }
     }
     /// GPURender reading guest memory for an unlent draw (image uploads): bytes the back wrote
     /// after it posted the draw are counted (texture reads ahead, must be 0; Fritchii c389ff6cb).
     void CheckRenderRead(DAddr device_addr, u64 size);
+    [[nodiscard]] u64 RenderReadsAhead() const {
+        return unlend.reads_ahead.load(std::memory_order_relaxed);
+    }
     /// GPURender playing an unlent draw: its flush of guest memory leaves out the back's half
     /// (the buffer cache, the CPU write gather; Fritchii ba647008e).
     void NoteSkippedBackFlush() {
@@ -679,15 +952,50 @@ public:
         idle_hook = hook;
         idle_argument = argument;
     }
+    /// Called on GPURender when woken by RequestIdleHook() or before parking with deferred work.
+    void SetRenderFlushHook(void (*hook)(void*), void* argument) {
+        render_flush_hook = hook;
+        render_flush_argument = argument;
+    }
     /// Any thread: whether the back thread runs (false before it starts and once it stopped).
     [[nodiscard]] bool BackRunning() const {
         return back_running.load(std::memory_order_acquire);
     }
-    /// Any thread: has the back call the idle hook soon, between entries or at once if it sleeps.
+    /// Any thread: whether GPURender is running and handles RequestIdleHook() directly.
+    [[nodiscard]] bool RenderFlushActive() const {
+        return render_flush_active.load(std::memory_order_acquire);
+    }
+    /// Any thread: has the scheduler owner call its flush hook soon, or at once if it sleeps.
     void RequestIdleHook() {
+        if (render_flush_active.load(std::memory_order_acquire)) {
+            render_flush_requested.store(true, std::memory_order_seq_cst);
+            if (render_sleeping.load(std::memory_order_seq_cst)) {
+                render_wake.fetch_add(1, std::memory_order_seq_cst);
+                render_wake.notify_one();
+            }
+            return;
+        }
         hook_requested.store(true, std::memory_order_seq_cst);
-        wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        if (back_waiting.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            wake.notify_one();
+        }
+    }
+    /// Front: ends the back's idle spin so it runs its idle hook and marks back_quiet at once,
+    /// while also signaling GPURender's flush hook when active.
+    void RequestBackQuiet() {
+        if (render_flush_active.load(std::memory_order_acquire)) {
+            render_flush_requested.store(true, std::memory_order_seq_cst);
+            if (render_sleeping.load(std::memory_order_seq_cst)) {
+                render_wake.fetch_add(1, std::memory_order_seq_cst);
+                render_wake.notify_one();
+            }
+        }
+        hook_requested.store(true, std::memory_order_seq_cst);
+        if (back_waiting.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            wake.notify_one();
+        }
     }
 
     /// Starts the back thread once the split is wanted (EDEN_NX2_SPLIT=1, a Switch 2 title,
@@ -709,6 +1017,10 @@ public:
         return on_back_thread && render_terminal_draw &&
                render_posting.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] bool CanPostRenderCallback() const {
+        return on_back_thread && render_follower.has_value() &&
+               render_posting.load(std::memory_order_relaxed);
+    }
     /// Lets the debug server stop and resume posting draws to a running follower, so one scene
     /// can be timed both ways. Returns the previous state.
     bool SetRenderPosting(bool on) {
@@ -724,6 +1036,15 @@ public:
     template <typename Packet>
     void PostRender(Packet&& packet) {
         ASSERT(CanPostRender());
+        if (render_follower->Post(back_entry_start, std::forward<Packet>(packet))) {
+            CheckRenderLocks();
+        }
+    }
+    /// The back, outside a terminal draw (e.g. async composite from RequestSyncOperation): posts
+    /// a callback into GPURender's follower ring in order without parking GPUBack.
+    template <typename Packet>
+    void PostRenderCallback(Packet&& packet) {
+        ASSERT(CanPostRenderCallback());
         if (render_follower->Post(back_entry_start, std::forward<Packet>(packet))) {
             CheckRenderLocks();
         }
@@ -812,6 +1133,26 @@ public:
         NoteWrites(writes);
     }
 
+    /// Coalesced subsequent draw.begin increments for an active Maxwell3D instance loop.
+    void AddInstances(Tegra::Engines::EngineInterface* engine, u32 count) {
+        SelectEngine(engine);
+        u64* const entry = Reserve(1);
+        entry[0] = static_cast<u64>(Kind::AddInstances) | (u64{count} << 32);
+        Commit(1);
+        NoteWrites(Writes::Noted);
+    }
+
+    /// Direct Maxwell3D bind_groups[stage].raw_config write (skips CallMethod/ProcessShadowRam).
+    void CbBind(Tegra::Engines::EngineInterface* engine, u32 stage, u32 value, bool anywhere) {
+        SelectEngine(engine);
+        u64* const entry = Reserve(1);
+        entry[0] = static_cast<u64>(Kind::CbBind) | (u64{stage & 0xff} << 8) | (u64{value} << 32);
+        Commit(1);
+        if (anywhere) {
+            NoteCacheWrite();
+        }
+    }
+
     /// A Maxwell3D state register write (not in execution_mask) from the front, shadow RAM
     /// applied (not in replay) and changing the front's copy of the register. Writes in a row go
     /// to the back as one entry once another entry follows or the front publishes or waits; the
@@ -819,8 +1160,14 @@ public:
     /// `flags`: the dirty flags the register sets; `breaks`: changing it ends fast draw reuse;
     /// `anywhere`: the back may issue a deferred draw with it, which can write guest memory
     /// anywhere. Port of Damfortx's state blocks (76548f0bf1), after #717's StateDelta.
+#ifdef _MSC_VER
+    __forceinline
+#endif
     void StateWrite(Tegra::Engines::EngineInterface* engine, u32 method, u32 value,
                     std::array<u8, 2> flags, bool breaks, bool anywhere) {
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbDataSlow();
+        }
         if (engine != state_engine || state_count == MaxStateWrites) {
             FlushState();
             state_engine = engine;
@@ -834,6 +1181,36 @@ public:
             state_breaks = true;
         }
         state_anywhere = state_anywhere || anywhere;
+    }
+
+    /// Consecutive Maxwell3D const_buffer.buffer[0..15] writes from the front (not in replay),
+    /// coalesced into one CbData entry (WriteConstBufferBlock) and one NoteWrite on flush.
+#ifdef _MSC_VER
+    __forceinline
+#endif
+    void CbDataWrite(Tegra::Engines::EngineInterface* engine, Tegra::MemoryManager& memory,
+                     u32 slot, GPUVAddr gpu_addr, u32 value, bool anywhere) {
+        if (state_count != 0) [[unlikely]] {
+            FlushStateSlow();
+        }
+        if (cb_count != 0 &&
+            (engine != cb_engine || cb_count == MaxCbWords ||
+             gpu_addr != cb_start_addr + u64{cb_count} * sizeof(u32))) {
+            FlushCbDataSlow();
+        }
+        if (cb_count == 0) {
+            cb_engine = engine;
+            cb_memory = &memory;
+            cb_start_addr = gpu_addr;
+            cb_slot_mask = 0;
+            cb_anywhere = anywhere;
+        } else {
+            cb_anywhere = cb_anywhere || anywhere;
+        }
+        const u32 idx = cb_count++;
+        cb_words[idx] = value;
+        cb_slot_mask |= static_cast<u16>(1u << slot);
+        cb_slot_last[slot] = static_cast<u8>(idx);
     }
 
     /// Defer flag: the call doesn't end fast draw reuse (nx2_fast_draw.h).
@@ -855,12 +1232,12 @@ public:
     /// Defer, calling `func` with a copy of `words` (a std::span<const u32>).
     template <typename Func>
     void DeferWords(const Func& func, std::span<const u32> words,
-                    Writes writes = Writes::Anywhere) {
+                    Writes writes = Writes::Anywhere, u64 flags = 0) {
         static_assert(std::is_trivially_copyable_v<Func> && alignof(Func) <= alignof(u64));
         constexpr size_t function_words = (sizeof(Func) + sizeof(u64) - 1) / sizeof(u64);
         const size_t payload = function_words + 1 + (words.size() + 1) / 2;
         u64* const entry = Reserve(2 + payload);
-        entry[0] = static_cast<u64>(Kind::Call) | (u64{payload} << 8);
+        entry[0] = static_cast<u64>(Kind::Call) | flags | (u64{payload} << 8);
         entry[1] = reinterpret_cast<u64>(&CallWordsThunk<Func>);
         std::memcpy(entry + 2, &func, sizeof(Func));
         entry[2 + function_words] = words.size();
@@ -922,7 +1299,7 @@ public:
     /// runs its idle hook (the deferred submit) and sleeps now instead of spinning for more, as it
     /// did when every poll drained (Drain asks for the hook), but without the wait.
     void SettleIdleBack() {
-        if (state_count != 0) {
+        if (state_count != 0 || cb_count != 0) {
             Publish();
             return;
         }
@@ -931,7 +1308,7 @@ public:
             return;
         }
         Count(g_acquire_stats.settles);
-        RequestIdleHook();
+        RequestBackQuiet();
     }
     /// Logs g_acquire_stats every 10 s (front, while they count).
     void ReportAcquire();
@@ -953,6 +1330,8 @@ public:
     bool WaitUntil(u64 position, DrainSite site) {
         return WaitFor((std::min)(position, write_position), site);
     }
+    /// Waits on the engine for a targeted acquire dependency without forcing BackQuiet().
+    bool WaitUntilOnEngine(u64 position, DrainSite site);
     /// Whether the back executed everything sent before `position`. It may tell so a little
     /// late: the back stores its position every few thousand words and when it runs out of work.
     [[nodiscard]] bool Ran(u64 position) const {
@@ -963,9 +1342,16 @@ public:
     void NoteWriter() {
         last_writer_position = write_position;
     }
+    /// Placed compute SSBO or copy destination range: avoids stalling unrelated command lists.
+    void NotePlacedWriter(DAddr device_begin, u64 size);
+    void NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// Waits until the back executed the compute and copy work sent so far (not what came after).
     /// Returns whether any of it was still queued.
     bool WaitForWriters();
+    /// Waits for unplaced writers plus any placed writer overlapping [address, address + size).
+    bool WaitForListCopyWriters(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
+    /// Waits for synced unplaced writers plus any synced placed writer overlapping [address, address + size).
+    bool WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// A host-level wait was just sent (a syncpoint acquire, a host WFI, a GP entry with its sync
     /// bit; semaphore acquires drain, or note it when a release still queued meets them): the
     /// guest's GPU work before it is complete before the commands after it are fetched.
@@ -1010,6 +1396,15 @@ public:
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
+    /// Records a mirrored semaphore release into `device_address` (used to settle diverted words
+    /// without draining when Nx2MirrorShadow holds mirrored values).
+    void NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known, Landing landing);
+    [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedMirrorSemaphoreWriteAt(
+        u64 device_address) const;
+    /// Records a queued syncpoint increment for `id` (syncpoint shim reads settle without draining
+    /// while no increment for that id is in flight).
+    void NoteSyncpointIncrement(u32 id, Landing landing);
+    [[nodiscard]] bool SyncpointIncrementLanded(u32 id) const;
     struct SettledWord {
         u32 value;
         std::optional<u64> release; ///< The position the back runs the noted release by
@@ -1021,9 +1416,11 @@ public:
     /// every write sent there, shader stores included, and each landed. None, with `why`, where
     /// queued work may still change it or acquires read it elsewhere. Every release the front did
     /// not note must have landed for either. Sends the state writes gathered so far first.
-    [[nodiscard]] std::optional<SettledWord> SettledWordAt(const Tegra::MemoryManager& memory,
-                                                           GPUVAddr address, u64 device_address,
-                                                           AcquireUnsettled& why);
+    [[nodiscard]] std::optional<SettledWord> SettledWordAt(
+        const Tegra::MemoryManager& memory, GPUVAddr address, u64 device_address,
+        AcquireUnsettled& why, std::optional<u32>* cache_only_value = nullptr,
+        bool* fenced_ran = nullptr, u64* unsettled_target = nullptr,
+        std::optional<u32>* current_word = nullptr);
     /// A release just sent writes `size` bytes from `device_address` that the front does not
     /// value (a report's timestamp, a mirrored release): noted word by word as unknown, so that
     /// nothing takes memory there for what the back finds until they landed.
@@ -1087,13 +1484,19 @@ public:
     /// the writers a command list fetched now is ordered after. Returns whether any of it was
     /// still queued.
     bool WaitForSyncedWriters();
+    /// Whether WaitForSyncedWriters may need to synchronize with the back thread.
+    [[nodiscard]] bool SyncedWritersPending() const noexcept {
+        return waits_e || consumed_cache < (std::min)(synced_writer_position, write_position);
+    }
 
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
     void NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
-    /// The same for a one-word release to `address` noted with NoteSemaphoreWrite. Placed apart
-    /// from the other writes: the noted releases are known word by word, so one to the next word
-    /// leaves what a note tells of this one (OtherWritesTarget). Readers wait for both.
-    void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address);
+    /// The same for a release to [address, address + size) whose words are each noted with
+    /// NoteSemaphoreWrite / NoteMirrorSemaphoreWrite. Placed apart from other writes so one
+    /// release leaves neighboring words in the same granule clear (OtherWritesTarget). Readers
+    /// wait for both.
+    void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
+                              u64 size = sizeof(u32));
     /// The same for the entry that ends at `position`, sent earlier (the releases of a QMD signal
     /// the front valued late).
     void NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size, u64 position);
@@ -1110,6 +1513,11 @@ public:
     /// The entry just sent may write the GPU caches anywhere (Writes::Caches).
     void NoteCacheWrite() {
         last_any_write = write_position;
+    }
+    /// The entry just sent updates a syncpoint shim (reads through macro DMA wait for it;
+    /// non-shim guest semaphore memory does not change).
+    void NoteShimWrite() {
+        last_shim_write = write_position;
     }
     void NoteWrites(Writes writes) {
         if (writes == Writes::Anywhere) {
@@ -1154,8 +1562,12 @@ private:
         Method, ///< Bits 8-23 method, 32-63 argument; flags IsLast, HasSegment (word 1)
         Multi,  ///< Bits 8-23 method, 32-63 amount; word 1 methods pending, [segment], words
         Call,   ///< Bits 8-31 payload size in words; word 1 thunk, then the payload
-        State,  ///< Bits 8-23 last method that breaks, 32-63 count; flag HasBreak; words 1-4
-                ///< dirty flags; then (method | value << 32) per write (StateWrite)
+        State,        ///< Bits 8-23 last method that breaks, 32-63 count; flag HasBreak; words 1-4
+                      ///< dirty flags; then (method | value << 32) per write (StateWrite)
+        CbData,       ///< Bits 16-31 slot mask, 32-63 word count; words 1-2 last word idx per slot;
+                      ///< then count u32 constant buffer words (CbDataWrite)
+        CbBind,       ///< Bits 8-15 stage, 32-63 raw_config (Maxwell3D BindConstBufferFast)
+        AddInstances, ///< Bits 32-63 count: coalesced draw.begin(Subsequent) increments
     };
     static constexpr u64 IsLast = 1 << 4;
     static constexpr u64 HasSegment = 1 << 5;
@@ -1167,7 +1579,7 @@ private:
     static constexpr size_t RingWords = size_t{1} << 20; // 8 MiB
     static constexpr size_t RingMask = RingWords - 1;
     static constexpr u32 MaxMultiWords = 8192;
-    static constexpr size_t PublishEvery = 256;
+    static constexpr size_t PublishEvery = 64;
     /// Words a back waiting for work gets without a publish_every (Commit).
     static constexpr size_t PublishAfterWait = 8;
 
@@ -1182,10 +1594,10 @@ private:
     /// a read of a QMD only once they pushed it out of its set.
     static constexpr u32 WriteGranuleBits = 8;
     static constexpr u64 MaxNotedBytes = 0x4000;
-    static constexpr u32 WriteSlotBits = 12; ///< Sets
+    static constexpr u32 WriteSlotBits = 14; ///< Sets
     static constexpr u32 CoarseGranuleBits = 16;
     static constexpr u64 MaxCoarseNotedBytes = u64{16} << 20;
-    static constexpr u32 CoarseSlotBits = 10;
+    static constexpr u32 CoarseSlotBits = 12;
     /// Sets of the one-word releases NoteSemaphoreRelease places, by 256-byte granule as well.
     static constexpr u32 SemaphoreSlotBits = 8;
     static constexpr size_t WriteWays = 4;
@@ -1233,23 +1645,30 @@ private:
                                  static_cast<size_t>(payload[function_words])});
     }
 
-    /// Sends the state writes gathered so far (before any other entry, publish or wait).
+    /// Sends the state or constant-buffer writes gathered so far (before any other entry, publish or wait).
     void FlushState() {
-        if (state_count != 0) {
+        if (state_count != 0) [[unlikely]] {
             FlushStateSlow();
+        }
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbDataSlow();
         }
     }
     void FlushStateSlow();
+    void FlushCbDataSlow();
 
     /// Room for an entry of `words` at the write position (never across the ring's end).
-    u64* Reserve(size_t words) {
-        FlushState();
+    u64* ReserveUnflushed(size_t words) {
         const size_t index = write_position & RingMask;
         if (index + words <= RingWords && write_position + words - consumed_cache <= RingWords)
             [[likely]] {
             return &ring[index];
         }
         return ReserveSlow(words);
+    }
+    u64* Reserve(size_t words) {
+        FlushState();
+        return ReserveUnflushed(words);
     }
     u64* ReserveSlow(size_t words);
     void Commit(size_t words) {
@@ -1318,6 +1737,8 @@ private:
     }
     /// The back after storing "consumed", GPURender after each packet: raises "played".
     void RaisePlayed();
+    /// Variant called on the back immediately after a seq_cst store of `pos` to `consumed`.
+    bool RaisePlayedAfterConsumed(u64 pos);
 
     void BackLoop(std::stop_token stop_token);
     void RenderLoop();
@@ -1355,11 +1776,16 @@ private:
     };
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
-    size_t semaphore_writes_limit = 1024; ///< Forget what the back ran past this many
+    size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
+    Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
+    size_t mirror_semaphore_writes_limit = 4096;
+    static constexpr size_t NumTrackedSyncpoints = 192;
+    std::array<SemaphoreWrite, NumTrackedSyncpoints> syncpoint_writes{};
     /// After the last entry that may write guest memory anywhere, the caches included
     /// (NoteCacheWrite) or not (NoteUnplacedWrite), the last one that may change the mappings
     /// (NoteAnyWrite), the last one NoteWrite placed, and the placed writes by granule.
     u64 last_any_write{};
+    u64 last_shim_write{};
     u64 last_unplaced_write{};
     u64 last_mapping_change{};
     u64 last_noted_write{};
@@ -1383,6 +1809,29 @@ private:
     bool state_anywhere{};
     std::array<u64, StateFlagWords> state_flags{};
     std::array<u64, MaxStateWrites> state_writes{};
+    /// Placed compute/copy destination ranges (NotePlacedWriter) in flight on the back.
+    static constexpr size_t MaxPlacedWriters = 2048;
+    static constexpr size_t PlacedWritersMask = MaxPlacedWriters - 1;
+    struct PlacedWriter {
+        DAddr begin{};
+        DAddr end{};
+        u64 position{};
+    };
+    u64 PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                            u64 max_position);
+    u64 placed_head{};
+    u64 placed_tail{};
+    std::array<PlacedWriter, MaxPlacedWriters> placed_writers{};
+    /// Consecutive const_buffer.buffer[0..15] writes being gathered (CbDataWrite).
+    static constexpr u32 MaxCbWords = 64;
+    Tegra::Engines::EngineInterface* cb_engine{};
+    Tegra::MemoryManager* cb_memory{};
+    GPUVAddr cb_start_addr{};
+    u32 cb_count{};
+    u16 cb_slot_mask{};
+    bool cb_anywhere{};
+    std::array<u8, 16> cb_slot_last{};
+    std::array<u32, MaxCbWords> cb_words{};
 
     // Back side, in its own block.
     alignas(128) Tegra::Engines::EngineInterface* back_engine{};
@@ -1540,6 +1989,32 @@ private:
         u64 packet;
     };
     std::array<PoolRange, 4> pool_ranges{};
+    GPUVAddr last_pool_tic{};
+    u64 last_pool_tic_size{};
+    GPUVAddr last_pool_tsc{};
+    u64 last_pool_tsc_size{};
+    u32 last_pool_tic_slot{~u32{0}};
+    u32 last_pool_tsc_slot{~u32{0}};
+    static constexpr size_t DeferredReadSlots = 4096;
+    static constexpr u64 DeferredReadMask = DeferredReadSlots - 1;
+    struct PendingPayloadSlot {
+        u64 page{};
+        u64 packet{};
+    };
+    std::unique_ptr<FastPageBitmap> hot_stream_written_pages;
+    std::unique_ptr<u64[]> deferred_read_pkt;
+    std::unique_ptr<PendingPayloadSlot[]> pending_payload_pkt;
+    struct LargeDeferredRange {
+        DAddr begin{};
+        DAddr end{};
+        u64 packet{};
+    };
+    std::array<LargeDeferredRange, 4> large_deferred_ranges{};
+    DAddr large_deferred_min{~DAddr{0}};
+    DAddr large_deferred_max{0};
+    u64 max_large_deferred_pkt{};
+    u64 max_pending_payload_pkt{};
+    u64 cached_played_pkt{};
     void GuardPools(GPUVAddr gpu_addr, u64 size);
     void Stamp(DAddr device_addr, u64 size, Writer writer);
     /// Texture reads ahead by the writer of the stamp, and whether it wrote sparse memory.
@@ -1549,6 +2024,10 @@ private:
     u64 idle_post_count{};
     /// Device page and the back's packet count when it wrote there (CheckRenderRead), hashed.
     std::unique_ptr<std::atomic<u64>[]> stamps;
+    u64 last_stamp_page{~u64{0}};
+    u64 last_stamp_seq{~u64{0}};
+    mutable u64 last_quiet_seq{~u64{0}};
+    Writer last_stamp_writer{Writer::Count};
     void LogUnlend() const;
     /// Must be 0: uses of GPURender's objects on the back, and of the back's on GPURender
     /// outside a lent call.
@@ -1595,12 +2074,18 @@ private:
     SiteCounts lend_sites;
     void (*idle_hook)(void*){};
     void* idle_argument{};
+    void (*render_flush_hook)(void*){};
+    void* render_flush_argument{};
     void* (*lend_enter)(void*){};
     void (*lend_leave)(void*, void*){};
     void* lend_argument{};
     alignas(64) std::atomic<bool> hook_requested{};
     std::atomic<bool> back_running{};
-    std::atomic<bool> back_quiet{true};
+    alignas(64) std::atomic<bool> back_quiet{true};
+    alignas(64) std::atomic<bool> render_flush_active{};
+    std::atomic<bool> render_flush_requested{};
+    alignas(64) std::atomic<u32> render_wake{};
+    std::atomic<bool> render_sleeping{};
 
     // 128 bytes: x86 spatial prefetchers pull 64-byte lines in pairs. back_waiting and wake are
     // always touched together by both threads, so they share a block.

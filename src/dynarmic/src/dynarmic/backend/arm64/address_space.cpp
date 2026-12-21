@@ -102,6 +102,9 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
 }
 
 void AddressSpace::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& descriptors) {
+    if (descriptors.empty()) {
+        return;
+    }
     UnprotectCodeMemory();
 
     for (const auto& descriptor : descriptors) {

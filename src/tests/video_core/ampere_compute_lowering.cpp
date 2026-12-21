@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
@@ -32,10 +33,15 @@ TEST_CASE("Ampere Ocarina high effective address negates the register base",
     }
 }
 
+TEST_CASE("Ampere array reduction reserves three coordinate registers", "[ampere][za_reduction]") {
+    const Instruction reduction{{(244U << 24) | 0x759fU, (4U << 29) | 0x8400U, 0x0010e000, 0}};
+    CHECK_FALSE(LowerToMaxwell(std::array{reduction, Exit}));
+}
+
 TEST_CASE("Ampere surface reductions preserve every U32 atomic operation",
           "[video_core][ampere]") {
     for (u32 op = 0; op < 8; ++op) {
-        for (const u32 dimension : {1U, 3U, 5U}) {
+        for (const u32 dimension : {1U, 3U, 4U, 5U}) {
             for (const u32 guard : {1U, 7U, 9U}) {
                 const Instruction instruction{{0x0400059fU | (guard << 12),
                     0x00008400U | (dimension << 29), 0x0010e000U | (op << 23), 0}};
@@ -152,6 +158,200 @@ TEST_CASE("Ampere DEPBAR.LE preserves shared visibility for SB0 wait lists", "[v
         }
         REQUIRE(copying.instructions.back() == 0xe30000000007000fULL);
     }
+}
+
+TEST_CASE("Ampere SHF.R.U32.W.HI wraps the count before shifting the high word in place",
+          "[video_core][ampere]") {
+    constexpr std::array<Instruction, 2> logged{{
+        {{0xff0c7819, 8, 0x00011e0c, 0x008fc800}},
+        {{0xff0d7819, 8, 0x00011e0d, 0x008fc800}},
+    }};
+    for (auto shift : logged) {
+        const u32 reg = shift.Bits(16, 8);
+        for (const u32 count : {8U, 0U, 31U, 32U, 33U, 0xffffffffU}) {
+            shift.words[1] = count;
+            const auto lowered = LowerToMaxwell(std::array{shift, Exit});
+            INFO(lowered.error);
+            REQUIRE(lowered);
+            REQUIRE(lowered.instructions.size() == 2);
+            CHECK(lowered.instructions[0] ==
+                  (0x3828000000070000ULL | (u64{count % 32} << 20) | (u64{reg} << 8) | reg));
+        }
+    }
+
+    const Instruction guarded{{0xff039819, 33, 0x00011e0d, 0}};
+    const auto lowered = LowerToMaxwell(std::array{guarded, Exit});
+    REQUIRE(lowered);
+    CHECK(lowered.instructions.front() == 0x3828000000190d03ULL);
+
+    const Instruction clamp{{0xff0c7819, 32, 0x0001160c, 0}};
+    const auto clamped = LowerToMaxwell(std::array{clamp, Exit});
+    REQUIRE(clamped);
+    CHECK(clamped.instructions.front() == 0x3828000002070c0cULL);
+    for (const u32 bit : {31U, 74U, 76U, 80U, 81U}) {
+        auto other = logged[0];
+        other.words[bit / 32] ^= 1U << (bit % 32);
+        CHECK_FALSE(LowerToMaxwell(std::array{other, Exit}));
+    }
+}
+
+TEST_CASE("Ampere Pokemon Scarlet SHF.R.32.W.HI shifts the high word by the count modulo 32",
+          "[video_core][ampere]") {
+    constexpr std::array<Instruction, 7> logged{{
+        {{0xff007819, 0x00000008, 0x00011c09, 0x000fc800}},
+        {{0xff007819, 0x00000008, 0x00011c06, 0x000fc800}},
+        {{0xff067819, 0x0000000c, 0x00011e06, 0x000fe400}},
+        {{0xff007819, 0x00000006, 0x00011e08, 0x020fc800}},
+        {{0xff067819, 0x00000010, 0x00011e09, 0x000fe400}},
+        {{0xff007819, 0x00000006, 0x00011e06, 0x020fc800}},
+        {{0xff107819, 0x00000002, 0x00011e00, 0x004fc800}},
+    }};
+    for (const auto& capture : logged) {
+        const u64 is_signed = capture.Bits(73, 1) ^ 1;
+        const u32 high = capture.Bits(64, 8);
+        const auto lowered = LowerToMaxwell(std::array{capture, Exit});
+        INFO(lowered.error);
+        REQUIRE(lowered);
+        REQUIRE(lowered.instructions.size() == 2);
+        CHECK(lowered.instructions[0] ==
+              (0x3828000000070000ULL | (is_signed << 48) | (u64{capture.words[1]} << 20) |
+               (u64{high} << 8) | capture.Bits(16, 8)));
+        for (const bool in_place : {false, true}) {
+            auto shift = capture;
+            const u32 dest = in_place ? high : 1U;
+            shift.words[0] = (shift.words[0] & ~0xff0000U) | (dest << 16);
+            for (const u32 count : {0U, 31U, 32U, 33U}) {
+                shift.words[1] = count;
+                const auto wrapped = LowerToMaxwell(std::array{shift, Exit});
+                INFO(wrapped.error);
+                REQUIRE(wrapped);
+                REQUIRE(wrapped.instructions.size() == 2);
+                CHECK(wrapped.instructions[0] ==
+                      (0x3828000000070000ULL | (is_signed << 48) | (u64{count % 32} << 20) |
+                       (u64{high} << 8) | dest));
+            }
+        }
+    }
+    for (const u32 bit : {24U, 74U, 76U, 80U}) {
+        auto other = logged[0];
+        other.words[bit / 32] ^= 1U << (bit % 32);
+        CHECK_FALSE(LowerToMaxwell(std::array{other, Exit}));
+    }
+}
+
+TEST_CASE("Ampere Pokemon Scarlet SHF.L.U32.W shifts the low word by the count modulo 32",
+          "[video_core][ampere]") {
+    constexpr Instruction capture{{0x02007819, 0x00000010, 0x00000eff, 0x001fc800}};
+    const auto lowered = LowerToMaxwell(std::array{capture, Exit});
+    INFO(lowered.error);
+    REQUIRE(lowered);
+    REQUIRE(lowered.instructions.size() == 2);
+    CHECK(lowered.instructions[0] == 0x3848000001070200ULL);
+    for (const bool in_place : {false, true}) {
+        auto shift = capture;
+        const u32 dest = in_place ? 2U : 0U;
+        shift.words[0] = (shift.words[0] & ~0xff0000U) | (dest << 16);
+        for (const u32 count : {0U, 31U, 32U, 33U}) {
+            shift.words[1] = count;
+            const auto wrapped = LowerToMaxwell(std::array{shift, Exit});
+            INFO(wrapped.error);
+            REQUIRE(wrapped);
+            REQUIRE(wrapped.instructions.size() == 2);
+            CHECK(wrapped.instructions[0] ==
+                  (0x3848000000070200ULL | (u64{count % 32} << 20) | dest));
+        }
+    }
+    for (const u32 bit : {64U, 73U, 76U, 80U}) {
+        auto other = capture;
+        other.words[bit / 32] ^= 1U << (bit % 32);
+        CHECK_FALSE(LowerToMaxwell(std::array{other, Exit}));
+    }
+}
+
+TEST_CASE("Ampere Pokemon Scarlet array depth gather reads the reference after y in Rb",
+          "[video_core][ampere]") {
+    constexpr std::array<Instruction, 2> logged{{
+        {{0x24187b63, 0xb0802822, 0x041e4f1a, 0x000f4200}},
+        {{0x341c7b63, 0xb0802814, 0x041e4f1e, 0x000f4200}},
+    }};
+    const auto mov = [](u32 target, u32 source) {
+        return 0x5c98078000070000ULL | (u64{source} << 20) | target;
+    };
+    for (const auto& capture : logged) {
+        const u32 a = capture.Bits(24, 8), b = capture.Bits(32, 8);
+        const u32 dest = capture.Bits(16, 8), second = capture.Bits(64, 8);
+        const auto lowered = LowerToMaxwell(std::array{capture, Exit});
+        INFO(lowered.error);
+        REQUIRE(lowered);
+        CHECK(lowered.required_texture_buffer == 2);
+        const std::vector<u64> expected{
+            mov(250, a), mov(251, a + 1), mov(252, b), mov(246, b + 1),
+            0xc8000000000700faULL | (u64{250} << 8) | (u64{246} << 20) | (u64{3} << 28) |
+                (u64{15} << 31) | (u64{0x28} << 36) | (u64{1} << 49) | (u64{1} << 50) |
+                (u64{7} << 51),
+            mov(dest, 250), mov(dest + 1, 251), mov(second, 252), mov(second + 1, 253),
+        };
+        REQUIRE(lowered.instructions.size() == expected.size() + 1);
+        CHECK(std::equal(expected.begin(), expected.end(), lowered.instructions.begin()));
+    }
+    auto past_limit = logged[0];
+    past_limit.words[1] = (past_limit.words[1] & ~0xffU) | 245U;
+    CHECK_FALSE(LowerToMaxwell(std::array{past_limit, Exit}));
+    for (const u32 bit : {76U, 79U, 80U}) {
+        auto other = logged[0];
+        other.words[bit / 32] ^= 1U << (bit % 32);
+        CHECK_FALSE(LowerToMaxwell(std::array{other, Exit}));
+    }
+}
+
+TEST_CASE("Ampere Pokemon Scarlet SURED.STRONG.SYS lowers as the GPU-scope reduction",
+          "[video_core][ampere]") {
+    constexpr Instruction capture{{0x0600759f, 0x60804a00, 0x01114000, 0x004fe200}};
+    const auto lowered = LowerToMaxwell(std::array{capture, Exit});
+    INFO(lowered.error);
+    REQUIRE(lowered);
+    REQUIRE(lowered.instructions.size() == 2);
+    CHECK(lowered.required_texture_buffer == 2);
+    CHECK(lowered.instructions[0] == 0xeb4804a602070600ULL);
+    auto gpu_scope = capture;
+    gpu_scope.words[2] = 0x0110e000;
+    const auto gpu = LowerToMaxwell(std::array{gpu_scope, Exit});
+    REQUIRE(gpu);
+    CHECK(gpu.instructions[0] == lowered.instructions[0]);
+    for (const u32 order : {0U, 4U, 5U, 11U}) {
+        auto other = capture;
+        other.words[2] = (other.words[2] & ~(15U << 13)) | (order << 13);
+        CHECK_FALSE(LowerToMaxwell(std::array{other, Exit}));
+    }
+}
+
+TEST_CASE("Ampere Pokemon Scarlet I2F.F64.U64 writes a register pair", "[video_core][ampere]") {
+    constexpr Instruction capture{{0x000e7312, 0x0000000e, 0x00301800, 0x000fe200}};
+    const auto lowered = LowerToMaxwell(std::array{capture, Exit});
+    INFO(lowered.error);
+    REQUIRE(lowered);
+    REQUIRE(lowered.instructions.size() == 2);
+    // Maxwell I2F: destination format 3 (F64) at 8, source format 3 (64-bit) at 10.
+    CHECK(lowered.instructions[0] == 0x5cb8000000e70f0eULL);
+    auto other = capture;
+    other.words[0] = 0x00107312;
+    other.words[2] |= 0x400U;
+    const auto signed_pair = LowerToMaxwell(std::array{other, Exit});
+    REQUIRE(signed_pair);
+    CHECK(signed_pair.instructions[0] == 0x5cb8000000e72f10ULL);
+    auto f32 = capture;
+    f32.words[2] = 0x00301000;
+    const auto single = LowerToMaxwell(std::array{f32, Exit});
+    REQUIRE(single);
+    CHECK(single.instructions[0] == 0x5cb8000000e70e0eULL);
+    for (const u32 dest : {15U, 246U, 255U}) {
+        auto unaligned = capture;
+        unaligned.words[0] = (unaligned.words[0] & ~0xff0000U) | (dest << 16);
+        CHECK_FALSE(LowerToMaxwell(std::array{unaligned, Exit}));
+    }
+    auto f16 = capture;
+    f16.words[2] = 0x00300800;
+    CHECK_FALSE(LowerToMaxwell(std::array{f16, Exit}));
 }
 
 TEST_CASE("Ampere guarded USHF.R.U32.HI lowers to a guarded SHR", "[video_core][ampere]") {

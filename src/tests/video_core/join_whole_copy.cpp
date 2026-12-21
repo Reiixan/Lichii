@@ -132,3 +132,35 @@ TEST_CASE("MarkSubresourcesWrittenWhole adds up layers copied from several image
     REQUIRE(CopiesWriteWholeImage(dst, src,
                                   std::vector{layer_copy(0), layer_copy(1), layer_copy(2)}));
 }
+
+TEST_CASE("MarkSubresourcesWrittenWhole adds up 3D depth slices joined from separate slice images",
+          "[video_core][texture_cache]") {
+    ImageInfo dst_info = Info(PixelFormat::A2B10G10R10_UNORM, 64, 64, 1, 1);
+    dst_info.type = ImageType::e3D;
+    dst_info.size.depth = 4;
+    ImageInfo src_info = dst_info;
+    src_info.size.depth = 1;
+    const ImageBase dst(dst_info, 0, 0);
+    const ImageBase src(src_info, 0, 0);
+
+    const auto slice_copy = [](s32 z) {
+        ImageCopy copy = LevelCopy(0, 64, 64, 1);
+        copy.dst_offset.z = z;
+        copy.extent.depth = 1;
+        return copy;
+    };
+
+    REQUIRE(VideoCommon::WholeImageSliceCount(dst_info) == 4);
+    std::vector<u8> written(VideoCommon::WholeImageSliceCount(dst_info));
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{slice_copy(0)}, written);
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{slice_copy(3)}, written);
+    REQUIRE(written == std::vector<u8>{1, 0, 0, 1});
+    ImageCopy partial = slice_copy(1);
+    partial.extent.width = 63;
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{partial}, written);
+    REQUIRE(written == std::vector<u8>{1, 0, 0, 1});
+    MarkSubresourcesWrittenWhole(dst, src, std::vector{slice_copy(1), slice_copy(2)}, written);
+    REQUIRE(written == std::vector<u8>{1, 1, 1, 1});
+    REQUIRE(CopiesWriteWholeImage(
+        dst, src, std::vector{slice_copy(0), slice_copy(1), slice_copy(2), slice_copy(3)}));
+}

@@ -3,7 +3,6 @@
 
 package io.github.zortos293.lichii.ui
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -11,6 +10,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.PopupMenu
 import android.widget.Toast
@@ -19,45 +19,46 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.doOnPreDraw
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.core.widget.doOnTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
+import androidx.lifecycle.Lifecycle
 import androidx.navigation.fragment.findNavController
 import androidx.preference.PreferenceManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import io.github.zortos293.lichii.HomeNavigationDirections
 import io.github.zortos293.lichii.NativeLibrary
 import io.github.zortos293.lichii.R
 import io.github.zortos293.lichii.LichiiApplication
 import io.github.zortos293.lichii.adapters.GameAdapter
 import io.github.zortos293.lichii.databinding.FragmentGamesBinding
+import io.github.zortos293.lichii.features.settings.ui.useSettingsMotion
 import io.github.zortos293.lichii.features.settings.model.BooleanSetting
 import io.github.zortos293.lichii.model.AppletInfo
 import io.github.zortos293.lichii.model.Game
 import io.github.zortos293.lichii.model.GamesViewModel
 import io.github.zortos293.lichii.model.HomeViewModel
 import io.github.zortos293.lichii.ui.main.MainActivity
-import io.github.zortos293.lichii.utils.ViewUtils.setVisible
+import io.github.zortos293.lichii.utils.GameIconUtils
 import io.github.zortos293.lichii.utils.collect
-import info.debatty.java.stringsimilarity.Jaccard
-import info.debatty.java.stringsimilarity.JaroWinkler
-import java.util.Locale
 import androidx.core.content.edit
 
 class GamesFragment : Fragment() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        useSettingsMotion(savedInstanceState != null)
+    }
+
     private var _binding: FragmentGamesBinding? = null
     private val binding get() = _binding!!
 
-    private var originalHeaderTopMargin: Int? = null
-    private var originalHeaderBottomMargin: Int? = null
-    private var originalHeaderRightMargin: Int? = null
-    private var originalHeaderLeftMargin: Int? = null
+    private val header get() = binding.libraryHeader
+    private val searchOnly get() = arguments?.getBoolean(PanoramaFragment.SEARCH) == true
 
-    private var lastViewType: Int = GameAdapter.VIEW_TYPE_GRID
     private var pendingPostReloadListSettle = false
     private var pendingPostReloadListSettleGeneration = 0
     private var gameListSubmitGeneration = 0
@@ -66,6 +67,7 @@ class GamesFragment : Fragment() {
     companion object {
         private const val SEARCH_TEXT = "SearchText"
         private const val PREF_SORT_TYPE = "GamesSortType"
+        private const val SEARCH_FILTER = "SearchFilter"
     }
 
     private val gamesViewModel: GamesViewModel by activityViewModels()
@@ -84,6 +86,7 @@ class GamesFragment : Fragment() {
         }
 
     private fun getCurrentViewType(): Int {
+        if (searchOnly) return GameAdapter.VIEW_TYPE_GRID
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val key = if (isLandscape) CarouselRecyclerView.CAROUSEL_VIEW_TYPE_LANDSCAPE else CarouselRecyclerView.CAROUSEL_VIEW_TYPE_PORTRAIT
         val fallback = if (isLandscape) GameAdapter.VIEW_TYPE_CAROUSEL else GameAdapter.VIEW_TYPE_GRID
@@ -100,18 +103,22 @@ class GamesFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = FragmentGamesBinding.inflate(inflater)
+        _binding = FragmentGamesBinding.inflate(inflater, container, false)
         return binding.root
     }
 
-    @SuppressLint("NotifyDataSetChanged")
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        homeViewModel.setStatusBarShadeVisibility(true)
+        homeViewModel.setStatusBarShadeVisibility(false)
         mainActivity = requireActivity() as MainActivity
 
+        currentFilter = if (searchOnly) {
+            savedInstanceState?.getInt(SEARCH_FILTER, R.id.all) ?: R.id.all
+        } else {
+            preferences.getInt(PREF_SORT_TYPE, View.NO_ID)
+        }
         if (savedInstanceState != null) {
-            binding.searchText.setText(savedInstanceState.getString(SEARCH_TEXT))
+            header.searchText.setText(savedInstanceState.getString(SEARCH_TEXT))
         }
 
         gameAdapter = GameAdapter(
@@ -121,47 +128,22 @@ class GamesFragment : Fragment() {
         applyGridGamesBinding()
 
         binding.swipeRefresh.apply {
-            (binding.swipeRefresh as? SwipeRefreshLayout)?.setOnRefreshListener {
-                gamesViewModel.reloadGames(false)
-            }
-            (binding.swipeRefresh as? SwipeRefreshLayout)?.setProgressBackgroundColorSchemeColor(
-                com.google.android.material.color.MaterialColors.getColor(
-                    binding.swipeRefresh,
-                    com.google.android.material.R.attr.colorPrimary
-                )
-            )
-            (binding.swipeRefresh as? SwipeRefreshLayout)?.setColorSchemeColors(
-                com.google.android.material.color.MaterialColors.getColor(
-                    binding.swipeRefresh,
-                    com.google.android.material.R.attr.colorOnPrimary
-                )
-            )
-            post {
-                if (_binding == null) {
-                    return@post
-                }
-                (binding.swipeRefresh as? SwipeRefreshLayout)?.isRefreshing = gamesViewModel.isReloading.value
-            }
+            setOnRefreshListener { gamesViewModel.reloadGames(false) }
+            setProgressBackgroundColorSchemeColor(requireContext().getColor(R.color.panorama_raised))
+            setColorSchemeColors(requireContext().getColor(R.color.panorama_accent))
         }
 
         gamesViewModel.isReloading.collect(viewLifecycleOwner) {
-            (binding.swipeRefresh as? SwipeRefreshLayout)?.isRefreshing = it
-            binding.noticeText.setVisible(
-                visible = gamesViewModel.games.value.isEmpty() && !it,
-                gone = false
-            )
+            binding.swipeRefresh.isRefreshing = it
+            updateNotice()
         }
-        gamesViewModel.games.collect(viewLifecycleOwner) {
-            if (it.isNotEmpty()) {
-                setAdapter(it)
-            }
-        }
+        gamesViewModel.games.collect(viewLifecycleOwner, Lifecycle.State.STARTED) { filterAndSearch(it) }
         gamesViewModel.shouldSwapData.collect(
             viewLifecycleOwner,
             resetState = { gamesViewModel.setShouldSwapData(false) }
         ) {
             if (it) {
-                setAdapter(gamesViewModel.games.value)
+                filterAndSearch()
             }
         }
         gamesViewModel.shouldScrollToTop.collect(
@@ -179,22 +161,14 @@ class GamesFragment : Fragment() {
         }
 
         setupTopView()
-
-        updateButtonsVisibility()
-
-        binding.addDirectory.setOnClickListener {
-            getGamesDirectory.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).data)
+        if (searchOnly && savedInstanceState == null) {
+            header.searchText.doOnPreDraw { if (_binding != null) focusSearch() }
         }
-
-        binding.launchQlaunch?.setOnClickListener {
-            launchQLaunch()
-        }
-
         setInsets()
     }
 
-    val applyGridGamesBinding = {
-        (binding.gridGames as? RecyclerView)?.apply {
+    private fun applyGridGamesBinding() {
+        binding.gridGames.apply {
             val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             val currentViewType = getCurrentViewType()
             val savedViewType = if (isLandscape || currentViewType != GameAdapter.VIEW_TYPE_CAROUSEL) currentViewType else GameAdapter.VIEW_TYPE_GRID
@@ -204,16 +178,17 @@ class GamesFragment : Fragment() {
             recycledViewPool.clear()
 
             gameAdapter.setViewType(savedViewType)
-            currentFilter = preferences.getInt(PREF_SORT_TYPE, View.NO_ID)
 
             // Set the correct layout manager
             layoutManager = when (savedViewType) {
-                GameAdapter.VIEW_TYPE_GRID -> {
-                    val columns = resources.getInteger(R.integer.game_columns_grid)
-                    GridLayoutManager(context, columns)
-                }
-                GameAdapter.VIEW_TYPE_GRID_COMPACT -> {
-                    val columns = resources.getInteger(R.integer.game_columns_grid)
+                GameAdapter.VIEW_TYPE_GRID, GameAdapter.VIEW_TYPE_GRID_COMPACT -> {
+                    val tile = if (savedViewType == GameAdapter.VIEW_TYPE_GRID_COMPACT) {
+                        R.dimen.library_tile_compact
+                    } else {
+                        R.dimen.library_tile
+                    }
+                    val width = resources.configuration.screenWidthDp * resources.displayMetrics.density
+                    val columns = (width / resources.getDimension(tile)).toInt().coerceAtLeast(2)
                     GridLayoutManager(context, columns)
                 }
                 GameAdapter.VIEW_TYPE_LIST -> {
@@ -227,16 +202,20 @@ class GamesFragment : Fragment() {
             }
             if (savedViewType != GameAdapter.VIEW_TYPE_CAROUSEL) {
                 (this as? CarouselRecyclerView)?.setupCarousel(false)
+                clipToPadding = false
+                val margin = resources.getDimensionPixelSize(R.dimen.library_margin)
+                setPadding(margin, 0, margin, margin)
             }
             adapter = gameAdapter
-            lastViewType = savedViewType
+            ViewCompat.requestApplyInsets(binding.root)
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (_binding != null) {
-            outState.putString(SEARCH_TEXT, binding.searchText.text.toString())
+            outState.putString(SEARCH_TEXT, header.searchText.text.toString())
+            outState.putInt(SEARCH_FILTER, currentFilter)
         }
     }
 
@@ -249,41 +228,40 @@ class GamesFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        if (currentFilter == R.id.recent || currentFilter == R.id.filter_recently_played) {
+            filterAndSearch()
+        }
         if (getCurrentViewType() == GameAdapter.VIEW_TYPE_CAROUSEL) {
             (binding.gridGames as? CarouselRecyclerView)?.setupCarousel(true)
             (binding.gridGames as? CarouselRecyclerView)?.restoreScrollState(gamesViewModel.lastScrollPosition)
         }
     }
 
-    private var lastSearchText: String = ""
-    private var lastFilter: Int = preferences.getInt(PREF_SORT_TYPE, View.NO_ID)
-
-    private fun setAdapter(games: List<Game>) {
-        val currentSearchText = binding.searchText.text.toString()
-        val currentFilter = binding.filterButton.id
-
-        val searchChanged = currentSearchText != lastSearchText
-        val filterChanged = currentFilter != lastFilter
-
-        if (searchChanged || filterChanged) {
-            filterAndSearch(games)
-            lastSearchText = currentSearchText
-            lastFilter = currentFilter
-        } else {
-            submitGameList(games)
-            gamesViewModel.setFilteredGames(games)
-        }
+    private fun updateNotice() {
+        binding.noticeText.isVisible =
+            gameAdapter.itemCount == 0 && !gamesViewModel.isReloading.value
+        binding.noticeText.setText(
+            when {
+                gamesViewModel.games.value.isNotEmpty() -> R.string.panorama_no_matches
+                gamesViewModel.scanFailed -> R.string.panorama_scan_failed
+                else -> R.string.panorama_empty_detail
+            }
+        )
     }
 
     private fun submitGameList(games: List<Game>) {
-        val adapter = (binding.gridGames as? RecyclerView)?.adapter as? GameAdapter
-        if (adapter == null) {
-            schedulePostReloadListSettle()
-            return
-        }
-
         val submitGeneration = ++gameListSubmitGeneration
+        val adapter = gameAdapter
+        val previous = adapter.currentList.firstOrNull()
         adapter.submitList(games) {
+            if (_binding == null || adapter !== gameAdapter) return@submitList
+            val artwork = games.firstOrNull()
+            if (artwork == null) {
+                GameIconUtils.clearGameIcon(binding.backdrop)
+            } else if (artwork != previous || binding.backdrop.drawable == null) {
+                GameIconUtils.loadGameIcon(artwork, binding.backdrop)
+            }
+            updateNotice()
             if (committedGameListSubmitGeneration < submitGeneration) {
                 committedGameListSubmitGeneration = submitGeneration
             }
@@ -303,32 +281,54 @@ class GamesFragment : Fragment() {
             }
             pendingPostReloadListSettle = false
 
-            (binding.gridGames as? CarouselRecyclerView)?.refreshView()
+            if (!header.searchText.hasFocus()) {
+                (binding.gridGames as? CarouselRecyclerView)?.refreshView()
+            }
         }
     }
-    private fun setupTopView() {
-        binding.searchText.doOnTextChanged() { text: CharSequence?, _: Int, _: Int, _: Int ->
-            if (text.toString().isNotEmpty()) {
-                binding.clearButton.visibility = View.VISIBLE
-            } else {
-                binding.clearButton.visibility = View.INVISIBLE
-            }
+
+    private fun setupTopView() = with(header) {
+        toolbar.isVisible = !searchOnly
+        filters.isVisible = searchOnly
+        done.isVisible = searchOnly
+        backHome.setOnClickListener { findNavController().popBackStack() }
+        done.setOnClickListener {
+            ViewCompat.getWindowInsetsController(root)?.hide(WindowInsetsCompat.Type.ime())
+            findNavController().popBackStack()
+        }
+        clearButton.isVisible = !searchText.text.isNullOrEmpty()
+        searchText.doOnTextChanged { text, _, _, _ ->
+            clearButton.isVisible = !text.isNullOrEmpty()
             filterAndSearch()
         }
-
-        binding.clearButton.setOnClickListener { binding.searchText.setText("") }
-        binding.searchBackground.setOnClickListener { focusSearch() }
-
-        // Setup view button
-        binding.viewButton.setOnClickListener { showViewMenu(it) }
-
-        // Setup filter button
-        binding.filterButton.setOnClickListener { view ->
-            showFilterMenu(view)
+        searchText.setOnEditorActionListener { _, action, _ ->
+            if (action != EditorInfo.IME_ACTION_SEARCH) return@setOnEditorActionListener false
+            ViewCompat.getWindowInsetsController(root)?.hide(WindowInsetsCompat.Type.ime())
+            true
         }
-
-        // Setup settings button
-        binding.settingsButton.setOnClickListener { navigateToSettings() }
+        clearButton.setOnClickListener { searchText.text.clear() }
+        if (searchOnly) {
+            val tabs = listOf(all, favorites, recent)
+            tabs.forEach { tab ->
+                tab.isSelected = tab.id == currentFilter
+                tab.setOnClickListener {
+                    tabs.forEach { it.isSelected = it == tab }
+                    currentFilter = tab.id
+                    filterAndSearch()
+                }
+            }
+        } else {
+            viewButton.setOnClickListener { showViewMenu(it) }
+            filterButton.setOnClickListener { showFilterMenu(it) }
+            settingsButton.setOnClickListener { navigateToSettings() }
+            addDirectory.isVisible = BooleanSetting.ENABLE_FOLDER_BUTTON.getBoolean()
+            addDirectory.setOnClickListener {
+                getGamesDirectory.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).data)
+            }
+            launchQlaunch.isVisible = BooleanSetting.ENABLE_QLAUNCH_BUTTON.getBoolean() &&
+                NativeLibrary.isFirmwareAvailable()
+            launchQlaunch.setOnClickListener { launchQLaunch() }
+        }
     }
 
     private fun navigateToSettings() {
@@ -337,7 +337,7 @@ class GamesFragment : Fragment() {
     }
 
     private fun showViewMenu(anchor: View) {
-        val popup = PopupMenu(requireContext(), anchor)
+        val popup = PopupMenu(anchor.context, anchor)
         popup.menuInflater.inflate(R.menu.menu_game_views, popup.menu)
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (!isLandscape) {
@@ -396,7 +396,7 @@ class GamesFragment : Fragment() {
     }
 
     private fun showFilterMenu(anchor: View) {
-        val popup = PopupMenu(requireContext(), anchor)
+        val popup = PopupMenu(anchor.context, anchor)
         popup.menuInflater.inflate(R.menu.menu_game_filters, popup.menu)
 
         // Set checked state based on current filter
@@ -425,6 +425,13 @@ class GamesFragment : Fragment() {
     private fun filterAndSearch(baseList: List<Game> = gamesViewModel.games.value) {
         val filteredList: List<Game> = when (currentFilter) {
             R.id.alphabetical -> baseList.sortedBy { it.title }
+            R.id.favorites -> {
+                val favorites = preferences.getStringSet(PanoramaFragment.FAVORITES, emptySet()).orEmpty()
+                baseList.filter { it.path in favorites }
+            }
+            R.id.recent -> baseList.filter {
+                preferences.getLong(it.keyLastPlayedTime, 0L) > 0L
+            }.sortedByDescending { preferences.getLong(it.keyLastPlayedTime, 0L) }
             R.id.filter_recently_played -> {
                 baseList.filter {
                     val lastPlayedTime = preferences.getLong(it.keyLastPlayedTime, 0L)
@@ -440,35 +447,16 @@ class GamesFragment : Fragment() {
             else -> baseList
         }
 
-        val searchTerm = binding.searchText.text.toString().lowercase(Locale.getDefault())
-        if (searchTerm.isEmpty()) {
-            submitGameList(filteredList)
-            gamesViewModel.setFilteredGames(filteredList)
-            return
-        }
-
-        val searchAlgorithm = if (searchTerm.length > 1) Jaccard(2) else JaroWinkler()
-        val sortedList = filteredList.mapNotNull { game ->
-            val title = game.title.lowercase(Locale.getDefault())
-            val score = searchAlgorithm.similarity(searchTerm, title)
-            if (score > 0.03) {
-                ScoredGame(score, game)
-            } else {
-                null
-            }
-        }.sortedByDescending { it.score }.map { it.item }
-
-        submitGameList(sortedList)
-        gamesViewModel.setFilteredGames(sortedList)
+        val results = filteredList.searchTitles(header.searchText.text.toString())
+        submitGameList(results)
+        gamesViewModel.setFilteredGames(results)
     }
 
-    private inner class ScoredGame(val score: Double, val item: Game)
-
     private fun focusSearch() {
-        binding.searchText.requestFocus()
+        header.searchText.requestFocus()
         val imm = requireActivity()
             .getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager?
-        imm?.showSoftInput(binding.searchText, InputMethodManager.SHOW_IMPLICIT)
+        imm?.showSoftInput(header.searchText, InputMethodManager.SHOW_IMPLICIT)
     }
 
     override fun onDestroyView() {
@@ -478,7 +466,7 @@ class GamesFragment : Fragment() {
 
     private fun scrollToTop() {
         if (_binding != null) {
-            (binding.gridGames as? CarouselRecyclerView)?.smoothScrollToPosition(0)
+            binding.gridGames.smoothScrollToPosition(0)
         }
     }
 
@@ -512,77 +500,23 @@ class GamesFragment : Fragment() {
         }
     }
 
-    private fun updateButtonsVisibility() {
-        val showQLaunch = BooleanSetting.ENABLE_QLAUNCH_BUTTON.getBoolean()
-        val showFolder = BooleanSetting.ENABLE_FOLDER_BUTTON.getBoolean()
-        val isFirmwareAvailable = NativeLibrary.isFirmwareAvailable()
-
-        val shouldShowQLaunch = showQLaunch && isFirmwareAvailable
-        binding.launchQlaunch.visibility = if (shouldShowQLaunch) View.VISIBLE else View.GONE
-
-        binding.addDirectory.visibility = if (showFolder) View.VISIBLE else View.GONE
-    }
-
-    private fun setInsets() =
-        ViewCompat.setOnApplyWindowInsetsListener(
-            binding.root
-        ) { _: View, windowInsets: WindowInsetsCompat ->
-            val barInsets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val cutoutInsets = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
-            val spacingNavigation = resources.getDimensionPixelSize(R.dimen.spacing_navigation)
-            resources.getDimensionPixelSize(R.dimen.spacing_navigation_rail)
-
-            (binding.swipeRefresh as? SwipeRefreshLayout)?.setProgressViewEndTarget(
-                false,
-                barInsets.top + resources.getDimensionPixelSize(R.dimen.spacing_refresh_end)
+    private fun setInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
-
-            val leftInset = barInsets.left + cutoutInsets.left
-            val rightInset = barInsets.right + cutoutInsets.right
-            val topInset = maxOf(barInsets.top, cutoutInsets.top)
-
-            val mlpSwipe = binding.swipeRefresh.layoutParams as ViewGroup.MarginLayoutParams
-            mlpSwipe.leftMargin = leftInset
-            mlpSwipe.rightMargin = rightInset
-            binding.swipeRefresh.layoutParams = mlpSwipe
-
-            val mlpHeader = binding.header.layoutParams as ViewGroup.MarginLayoutParams
-
-            // Store original margins only once
-            if (originalHeaderTopMargin == null) {
-                originalHeaderTopMargin = mlpHeader.topMargin
-                originalHeaderRightMargin = mlpHeader.rightMargin
-                originalHeaderLeftMargin = mlpHeader.leftMargin
-            }
-
-            // Always set margin as original + insets
-            mlpHeader.leftMargin = (originalHeaderLeftMargin ?: 0) + leftInset
-            mlpHeader.rightMargin = (originalHeaderRightMargin ?: 0) + rightInset
-            mlpHeader.topMargin = (originalHeaderTopMargin ?: 0) + topInset + resources.getDimensionPixelSize(
-                R.dimen.spacing_med
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val carousel = getCurrentViewType() == GameAdapter.VIEW_TYPE_CAROUSEL
+            val short = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            header.toolbar.isVisible = !searchOnly && !(short && ime.bottom > 0)
+            header.filters.isVisible = searchOnly && !(short && ime.bottom > 0)
+            binding.content.updatePadding(
+                left = bars.left,
+                top = bars.top,
+                right = bars.right,
+                bottom = maxOf(ime.bottom, if (carousel) 0 else bars.bottom)
             )
-            binding.header.layoutParams = mlpHeader
-
-            binding.noticeText.updatePadding(bottom = spacingNavigation)
-
-            binding.gridGames.updatePadding(
-                top = resources.getDimensionPixelSize(R.dimen.spacing_med)
-            )
-
-            val mlpFab = binding.addDirectory.layoutParams as ViewGroup.MarginLayoutParams
-            val fabPadding = resources.getDimensionPixelSize(R.dimen.spacing_large)
-            mlpFab.leftMargin = leftInset + fabPadding
-            mlpFab.bottomMargin = barInsets.bottom + fabPadding
-            mlpFab.rightMargin = rightInset + fabPadding
-            binding.addDirectory.layoutParams = mlpFab
-
-            binding.launchQlaunch?.let { qlaunchButton ->
-                val mlpQLaunch = qlaunchButton.layoutParams as ViewGroup.MarginLayoutParams
-                mlpQLaunch.leftMargin = leftInset + fabPadding
-                mlpQLaunch.bottomMargin = barInsets.bottom + fabPadding
-                qlaunchButton.layoutParams = mlpQLaunch
-            }
-
-            windowInsets
+            insets
         }
+    }
 }

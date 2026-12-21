@@ -133,11 +133,13 @@ NvResult nvmap::IocAlloc(IocAllocParams& params, DeviceFD fd) {
     }
     bool is_out_io{};
     auto process = container.GetSession(sessions[fd])->process;
-    ASSERT(process->GetPageTable()
-               .LockForMapDeviceAddressSpace(&is_out_io, handle_description->address,
-                                             handle_description->size,
-                                             Kernel::KMemoryPermission::None, true, false)
-               .IsSuccess());
+    const auto lock_result = process->GetPageTable().LockForMapDeviceAddressSpace(
+        &is_out_io, handle_description->address, handle_description->size,
+        Kernel::KMemoryPermission::None, true, false);
+    ASSERT(lock_result.IsSuccess());
+    if (lock_result.IsSuccess()) {
+        handle_description->device_share_owner.SetObject(process);
+    }
     return result;
 }
 
@@ -233,7 +235,7 @@ NvResult nvmap::IocParam(IocParamParams& params) {
     return NvResult::Success;
 }
 
-NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD fd) {
+NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD) {
     LOG_DEBUG(Service_NVDRV, "called");
 
     if (!params.handle) {
@@ -242,12 +244,6 @@ NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD fd) {
     }
 
     if (auto freeInfo{file.FreeHandle(params.handle, false)}) {
-        auto process = container.GetSession(sessions[fd])->process;
-        if (freeInfo->can_unlock) {
-            ASSERT(process->GetPageTable()
-                       .UnlockForDeviceAddressSpace(freeInfo->address, freeInfo->size)
-                       .IsSuccess());
-        }
         params.address = freeInfo->address;
         params.size = static_cast<u32>(freeInfo->size);
         params.flags.raw = 0;

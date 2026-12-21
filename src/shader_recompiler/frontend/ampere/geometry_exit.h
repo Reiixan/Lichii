@@ -135,8 +135,8 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
                 return fail(index, "native exit handler reads exit setup state");
             break;
         }
-        if (opcode == 0x919 || opcode == 0x923) {
-            if (opcode == 0x923) read_register(bits(index, 24, 8));
+        if (opcode == 0x919 || opcode == 0x920 || opcode == 0x923) {
+            if (opcode != 0x919) read_register(bits(index, 24, 8));
             write_register(bits(index, 16, 8));
         } else if (opcode == 0x805 || opcode == 0xab9 || opcode == 0x945) {
         } else if ((family == 0x020 || family == 0x021 || family == 0x023) && form != 0) {
@@ -196,8 +196,10 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             read_sources(false);
             write_register(bits(index, 16, 8));
         } else if (opcode == 0x322) {
-            // AST: stores 1-4 components from operand b for the vertex in c; writes nothing.
+            // AST: stores 1-4 components from operand b for the vertex in c, at the physical
+            // address in a with .PHYS; writes nothing.
             const u32 value = bits(index, 32, 8), components = bits(index, 74, 2) + 1;
+            read_register(bits(index, 24, 8));
             if (value != 255)
                 for (u32 i = 0; i < components; ++i) read_register(value + i);
             read_register(bits(index, 64, 8));

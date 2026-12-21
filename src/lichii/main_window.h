@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -170,6 +171,16 @@ namespace VkDeviceInfo {
 class Record;
 }
 
+/// How BootGame waits for the game list scan before booting.
+/// Direct launches wait for the whole scan because updates and DLC only reach the content
+/// provider through it. Library selections keep their old visible-row behaviour, and a launch
+/// that already made the decision passes None so it is not gated again.
+enum class BootScanWait {
+    None,
+    VisibleRows,
+    FullScan,
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 
@@ -281,6 +292,8 @@ private:
 
     void SetDefaultUIGeometry();
     void RestoreUIState();
+    /// Checks the window and view actions as UISettings says and applies them.
+    void SyncUIActions();
 
     void ConnectWidgetEvents();
     void ConnectMenuEvents();
@@ -293,7 +306,8 @@ private:
 
     bool LoadROM(const QString& filename, Service::AM::FrontendAppletParameters params);
     void BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
-                  StartGameType with_config = StartGameType::Normal);
+                  StartGameType with_config = StartGameType::Normal,
+                  BootScanWait scan_wait = BootScanWait::VisibleRows);
     void BootGameFromList(const QString& filename, StartGameType with_config);
     /// Ends the session and waits for it; next says on the stopping overlay what follows.
     void ShutdownGame(const QString& next = {});
@@ -396,6 +410,7 @@ private slots:
     void OnMenuLoadFolder();
     void IncrementInstallProgress();
     void OnMenuInstallToNAND();
+    void InstallFilesToNAND(u64 program_id);
     void OnMenuRecentFile();
     void OnConfigure();
     void OnConfigureTas();
@@ -421,6 +436,7 @@ private slots:
     void OnInstallFirmware();
     void OnInstallFirmwareFromZIP();
     void OnInstallDecryptionKeys();
+    void MaybeShowStartupGetStarted();
     void MaybeShowStartupWhatsNew();
     void OnWhatsNew();
     void OnAbout();
@@ -428,6 +444,11 @@ private slots:
     void OnApplyRecommendedSettings();
     void OnRestorePreviousSettings();
     void OnDataDialog();
+    void OnExportSettings();
+    void OnImportSettings();
+    void OnUndoSettingsImport();
+    /// Writes the settings files with replace and loads them again in the running launcher.
+    bool ReplaceSettingsFiles(const std::function<bool()>& replace);
     void OnFocusLibrarySearch();
     void OnToggleStatusBar();
     void OnTogglePerfOverlay();
@@ -479,13 +500,16 @@ private slots:
     // A manual check reports every outcome and ignores the skipped release and remind-later time.
     void CheckForUpdates(bool manual);
     void OnEmulatorUpdateAvailable();
+    // Sets an unset update channel to the running build's own; returns whether it did.
+    bool ResolveUpdateChannel();
+    static UpdateChecker::Channel SelectedUpdateChannel();
 #endif
     void KeepNextendoSessionAlive();
     // When a game boots with online play on: says why nextendo.network refuses it, if it does.
     void CheckNextendoOnlineStatus();
     // When a game boots with online play on: says when the signed game catalogue doesn't accept
     // its version.
-    void CheckNextendoGameVersion(u64 title_id, std::string version);
+    void CheckNextendoGameVersion(u64 title_id, std::optional<std::string> foreground_version);
     // While a game runs: refreshes the friend list the friend service reads and sends presence.
     void UpdateNextendoSocial();
     // Pulls the Nextendo nickname and picture into the current user. Not while a game runs, as
@@ -540,11 +564,14 @@ private:
     void UpdateMenuIcons();
     void UpdateUISettings();
     void UpdateInputDrivers();
+    /// Binds Player 1 to the only connected controller when no input device is configured.
+    void AutoAssignSingleController();
     void HideMouseCursor();
     void ShowMouseCursor();
     void OpenURL(const QUrl& url);
     void LoadTranslation();
     void OpenPerGameConfiguration(u64 title_id, const std::string& file_name);
+    void OpenGlobalConfiguration(bool profiles, bool get_started = false);
     bool OpenModStore(QWidget* parent, u64 initial_title_id, const std::string& file_name,
                       QSet<QString>& store_toggled);
     bool CheckFirmwarePresence();
@@ -575,12 +602,15 @@ private:
     std::unique_ptr<DiscordRPC::DiscordInterface> discord_rpc;
     std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
+    std::chrono::steady_clock::time_point last_controller_autodetect{};
+    std::string controller_autodetect_key;
 
 #ifdef ENABLE_UPDATE_CHECKER
     QFuture<UpdateChecker::CheckResult> update_future;
     QFutureWatcher<UpdateChecker::CheckResult> update_watcher;
     bool update_check_running{};
     bool update_check_manual{};
+    UpdateChecker::Channel update_check_channel{};
 #endif
 
     MultiplayerState* multiplayer_state = nullptr;
@@ -680,12 +710,16 @@ private:
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;
+    // Failsafe for a library scan that never finishes while a launch waits for it.
+    QTimer boot_wait_timer;
     bool close_pending = false;
     // The "Close Lichii?" card while it is shown (ConfirmClose)
     QPointer<QDialog> close_confirmation;
     // The path to the game currently running
     QString current_game_path;
     QString current_game_title;
+    QString current_game_version;
+    u64 booted_program_id{};
     // Whether a user was set on the command line (skips UserSelector if it's forced to show up)
     bool user_flag_cmd_line = false;
 
@@ -707,6 +741,8 @@ private:
     HotkeyRegistry hotkey_registry;
 
     QTranslator translator;
+    // Qt's own texts (standard buttons, the macOS application menu), in the same language.
+    QTranslator qt_translator;
 
     // Install progress dialog
     QProgressDialog* install_progress = nullptr;
@@ -716,6 +752,7 @@ private:
     bool nup_running{};
     QPointer<ShaderWarmDialog> shader_warm_dialog;
     QPointer<WhatsNewDialog> whats_new_dialog;
+    bool startup_get_started_pending{};
     bool startup_whats_new_pending{};
     NxTools* nx_tools = nullptr;
     bool nx_metadata_write_in_progress = false;

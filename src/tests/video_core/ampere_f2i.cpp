@@ -76,3 +76,40 @@ TEST_CASE("Ampere F2I applies abs and neg to constant-buffer sources", "[video_c
         }
     }
 }
+
+TEST_CASE("Ampere F2I lowers half-float truncating unsigned 16-bit conversion",
+          "[video_core][ampere]") {
+    using Shader::Ampere::Instruction;
+    using Shader::Ampere::LowerToMaxwell;
+    const Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    // Metroid Prime 4 NS2: F2I.U16.F16.TRUNC.NTZ R31, R23.H0
+    for (const bool high : {false, true}) {
+        const Instruction convert{{0x001f7305, 0x00000017U | (u32{high} << 28), 0x0010e800,
+                                   0x000fe200}};
+        const auto lowered = LowerToMaxwell(std::array{convert, exit});
+        INFO(lowered.error);
+        REQUIRE(static_cast<bool>(lowered));
+        const auto extract = std::ranges::find_if(lowered.instructions, [](u64 word) {
+            return (word >> 48) == 0x5ca8;
+        });
+        REQUIRE(extract != lowered.instructions.end());
+        CHECK((*extract & 0xff) == 252);
+        CHECK(((*extract >> 20) & 0xff) == 23);
+        CHECK(((*extract >> 41) & 1) == static_cast<u64>(high));
+        const auto conversion = std::ranges::find_if(lowered.instructions, [](u64 word) {
+            return (word >> 48) == 0x5cb0;
+        });
+        REQUIRE(conversion != lowered.instructions.end());
+        CHECK((*conversion & 0xff) == 31);
+        CHECK(((*conversion >> 8) & 3) == 1);   // U16
+        CHECK(((*conversion >> 10) & 3) == 2);  // F32 (widened from F16)
+        CHECK(((*conversion >> 12) & 1) == 0);  // unsigned
+        CHECK(((*conversion >> 20) & 0xff) == 250);
+        CHECK(((*conversion >> 39) & 3) == 3);  // Trunc
+    }
+    // Nearby unsupported bits stay rejected.
+    const Instruction unsupported_ftz{{0x001f7305, 0x00000017, 0x0011e800, 0x000fe200}};
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{unsupported_ftz, exit})));
+    const Instruction unsupported_signed{{0x001f7305, 0x00000017, 0x0010e900, 0x000fe200}};
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{unsupported_signed, exit})));
+}

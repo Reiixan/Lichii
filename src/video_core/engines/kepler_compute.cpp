@@ -25,7 +25,10 @@
 #include "video_core/gpu_split.h"
 #include "video_core/dlss_contract.h"
 #include "video_core/fire_emblem_upscale.h"
+#include "video_core/legends_za_upscale.h"
+#include "video_core/scarlet_upscale.h"
 #include "video_core/front_qmd.h"
+#include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_drain_check.h"
@@ -573,17 +576,26 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
 }
 
 void KeplerCompute::CallMultiMethod(Core::System& system, u32 method, const u32* base_start, u32 amount, u32 methods_pending) {
-    if (native_mode) {
-        for (u32 i = 0; i < amount; ++i) CallMethod(system, method, base_start[i], methods_pending - i <= 1);
+    if (amount == 0) {
         return;
     }
-    switch (method) {
-    case KEPLER_COMPUTE_REG_INDEX(data_upload):
+    if (method == KEPLER_COMPUTE_REG_INDEX(data_upload) &&
+        (!native_mode || upload_state.CanFastLinearBatch())) {
+        if (native_mode) {
+            native_registers[method] = base_start[amount - 1];
+        }
+        regs.reg_array[method] = base_start[amount - 1];
         upload_address = current_dma_segment;
         upload_dirty = current_dirty;
         current_dirty = false;
         upload_state.ProcessData(base_start, amount);
         return;
+    }
+    if (native_mode) {
+        for (u32 i = 0; i < amount; ++i) CallMethod(system, method, base_start[i], methods_pending - i <= 1);
+        return;
+    }
+    switch (method) {
     default:
         for (u32 i = 0; i < amount; i++) {
             CallMethod(system, method, base_start[i], methods_pending - i <= 1);
@@ -694,7 +706,7 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
             return from_width >= 64 && to_width > from_width && to_width <= from_width * 4 &&
                    (cross_a > cross_b ? cross_a - cross_b : cross_b - cross_a) * 32 <= cross_a;
         };
-        const auto [reads, stores] = NativeImageHandles(regs.code_loc.Address());
+        const auto& [reads, stores] = NativeImageHandles(regs.code_loc.Address());
         std::optional<Texture::TICEntry> replacement_input;
         std::optional<Texture::TICEntry> replacement_output;
         if (native_upscale_input && network_skip_remaining > 0 && !stores.empty()) {
@@ -760,6 +772,10 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
                 // Does the program decode sRGB itself? (Ocarina's movie network does.)
                 const bool decodes_srgb = [&] {
                     const GPUVAddr program = regs.code_loc.Address();
+                    if (const auto it = native_srgb_cache.find(program);
+                        it != native_srgb_cache.end()) {
+                        return it->second;
+                    }
                     std::array<u32, 0x400> block{};
                     bool threshold = false, exponent = false;
                     for (u64 offset = 0; offset < 0x20000 && !(threshold && exponent);
@@ -773,7 +789,9 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
                             exponent |= opcode == 0x832 && block[word + 1] == 0x40cc40cc;
                         }
                     }
-                    return threshold && exponent;
+                    const bool result = threshold && exponent;
+                    native_srgb_cache.emplace(program, result);
+                    return result;
                 }();
                 const Fermi2D::Config config{
                     .operation = decodes_srgb ? Fermi2D::Operation::SrcCopySrgbToLinear
@@ -846,6 +864,15 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
         }
     }
     if (dlss_chain.output_pass) {
+        if (Settings::GetCurrentProgramID() == VideoCommon::LegendsZA::ProgramId) {
+            if (dispatched) {
+                TryLegendsZAUpscale();
+            }
+            return dispatched;
+        }
+        if (Settings::GetCurrentProgramID() == VideoCommon::ScarletUpscale::ProgramId) {
+            return TryScarletUpscale() || dispatched;
+        }
         return FinishDlssEvaluation() || dispatched;
     }
     return dispatched;
@@ -869,6 +896,21 @@ constexpr u32 DLSS_CHECK_MISMATCH_PERCENT = 3;
 /// Track captured network passes and return whether native dispatch should be skipped.
 /// Spatial-only chains still dispatch natively and replace the display output afterward.
 bool KeplerCompute::ProcessGameDlss(u64 program_id, u64 native_key) {
+    namespace ZA = VideoCommon::LegendsZA;
+    if (ZA::Matches(program_id, native_key)) {
+        if (native_key == ZA::PrepassKey) {
+            CaptureLegendsZAInputs();
+        } else {
+            dlss_chain.output_pass = true;
+        }
+        return false;
+    }
+    if (VideoCommon::ScarletUpscale::Matches(program_id, native_key)) {
+        dlss_chain.output_pass = VideoCommon::ScarletUpscale::Enabled(
+            Settings::values.game_dlss_network.GetValue(),
+            std::getenv("EDEN_NX2_DLSS_REPLACEMENT"));
+        return false;
+    }
     using namespace VideoCommon::FireEmblemUpscale;
     const auto passes = CapturedPasses(program_id);
     if (!passes) {
@@ -1401,9 +1443,15 @@ std::atomic<u32> g_nx2_trace_draws_after_upscale{};
 
 // The cbuf0 byte offsets of the texture handles a native program reads (TEX, TLD, TLD4, TXD) and
 // the surface handles it stores to (SUST.P), from its code up to the first unconditional EXIT.
-std::pair<std::vector<u32>, std::vector<u32>> KeplerCompute::NativeImageHandles(GPUVAddr program) {
-    static std::unordered_map<GPUVAddr, std::pair<std::vector<u32>, std::vector<u32>>> cache;
-    if (const auto it = cache.find(program); it != cache.end()) {
+const std::pair<std::vector<u32>, std::vector<u32>>& KeplerCompute::NativeImageHandles(
+    GPUVAddr program) {
+    if (last_native_handles && program == last_native_handles_program) {
+        return *last_native_handles;
+    }
+    if (const auto it = native_image_handles_cache.find(program);
+        it != native_image_handles_cache.end()) {
+        last_native_handles_program = program;
+        last_native_handles = &it->second;
         return it->second;
     }
     std::pair<std::vector<u32>, std::vector<u32>> handles;
@@ -1434,12 +1482,16 @@ std::pair<std::vector<u32>, std::vector<u32>> KeplerCompute::NativeImageHandles(
             }
         }
     }
-    return cache.emplace(program, std::move(handles)).first->second;
+    const auto& stored =
+        native_image_handles_cache.emplace(program, std::move(handles)).first->second;
+    last_native_handles_program = program;
+    last_native_handles = &stored;
+    return stored;
 }
 
 void KeplerCompute::RememberNativeUpscaleInput() {
     native_upscale_input.reset();
-    const auto [reads, stores] = NativeImageHandles(regs.code_loc.Address());
+    const auto& [reads, stores] = NativeImageHandles(regs.code_loc.Address());
     // An image-fed matrix pass writes its intermediate results to buffers. Retain its colour
     // input: the final pass's sampled image is another intermediate that a skipped network never
     // produced (Ocarina's movie network reads its colour at +0x58).
@@ -1697,6 +1749,141 @@ bool KeplerCompute::ScaleDlssRenderRegion(GPUVAddr constants,
     return done;
 }
 
+static Fermi2D::Surface UpscaleSurface(const Texture::TICEntry& tic, RenderTargetFormat format) {
+    Fermi2D::Surface result{};
+    result.format = format;
+    result.linear = Fermi2D::MemoryLayout::BlockLinear;
+    result.block_width.Assign(tic.block_width);
+    result.block_height.Assign(tic.block_height);
+    result.block_depth.Assign(tic.block_depth);
+    result.depth = 1;
+    result.width = tic.Width();
+    result.height = tic.Height();
+    result.addr_upper = static_cast<u32>(tic.Address() >> 32);
+    result.addr_lower = static_cast<u32>(tic.Address());
+    return result;
+}
+
+void KeplerCompute::CaptureLegendsZAInputs() {
+    namespace ZA = VideoCommon::LegendsZA;
+    using namespace VideoCommon::FireEmblemUpscale;
+    (void)fe_upscale_jitter.Take();
+    dlss_motion_vectors.reset();
+    const auto& cb = launch_description.const_buffer_config[0];
+    if (!ZA::UseTemporal(Settings::values.game_dlss_network.GetValue(),
+                         std::getenv("EDEN_NX2_DLSS_REPLACEMENT")) ||
+        !(launch_description.const_buffer_enable_mask & 1) || cb.size.Value() < 0x288 ||
+        !memory_manager.IsFullyMappedRange(cb.Address(), 0x288)) {
+        return;
+    }
+    const auto word = [&](u32 offset) { return memory_manager.Read<u32>(cb.Address() + offset); };
+    const u32 width = word(0x188) + 1;
+    const u32 height = word(0x18c) + 1;
+    if (word(0x160) != ZA::OutputSize[0] || word(0x164) != ZA::OutputSize[1] ||
+        !ZA::ValidRegion(width, height)) {
+        return;
+    }
+    const auto color = ConstBuffer0Image(PrepassColorOffset);
+    if (!color) {
+        return;
+    }
+    fe_upscale_jitter.Capture(color->Address(), width, height,
+                              {std::bit_cast<f32>(word(JitterOffset)),
+                               std::bit_cast<f32>(word(JitterOffset + 4))});
+    dlss_motion_vectors = ConstBuffer0Image(0x284);
+}
+
+void KeplerCompute::TryLegendsZAUpscale() {
+    namespace ZA = VideoCommon::LegendsZA;
+    using namespace VideoCommon::FireEmblemUpscale;
+    using VideoCore::Surface::PixelFormat;
+    const auto jitter = fe_upscale_jitter.Take();
+    const auto motion = std::exchange(dlss_motion_vectors, std::nullopt);
+    const auto& cb = launch_description.const_buffer_config[0];
+    constexpr u32 needed = RenderLastColumnOffset + 4;
+    if (!jitter || !motion || !(launch_description.const_buffer_enable_mask & 1) ||
+        cb.size.Value() < needed || !memory_manager.IsFullyMappedRange(cb.Address(), needed)) {
+        return;
+    }
+    const auto word = [&](u32 offset) { return memory_manager.Read<u32>(cb.Address() + offset); };
+    const std::array region{jitter->width, jitter->height};
+    if (!ZA::MatchesOutput(region, jitter->offset,
+                           {word(RenderLastColumnOffset), word(RenderLastRowOffset)},
+                           {word(0x35c), word(0x358)},
+                           {std::bit_cast<f32>(word(0x388)), std::bit_cast<f32>(word(0x38c))})) {
+        return;
+    }
+    const auto input = ConstBuffer0Image(OutputColorInputOffset);
+    const auto output = ConstBuffer0Image(OutputColorOffset);
+    const auto valid = [](const std::optional<Texture::TICEntry>& image, PixelFormat format) {
+        return image && PlainImage(*image) && image->Width() == ZA::OutputSize[0] &&
+               image->Height() == ZA::OutputSize[1] &&
+               VideoCommon::TryPixelFormatFromTextureInfo(
+                   image->format, image->r_type, image->g_type, image->b_type, image->a_type,
+                   image->srgb_conversion != 0) == format;
+    };
+    if (!valid(input, PixelFormat::B10G11R11_FLOAT) ||
+        !valid(output, PixelFormat::B10G11R11_FLOAT) || !valid(motion, PixelFormat::R16G16_FLOAT) ||
+        input->Address() != jitter->color || input->Address() == output->Address() ||
+        motion->Address() == output->Address() || motion->Address() == input->Address()) {
+        return;
+    }
+    (void)rasterizer->AccelerateTemporalUpscale(
+        UpscaleSurface(*input, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(*output, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(*motion, RenderTargetFormat::R16G16_FLOAT), nullptr, jitter->offset,
+        ZA::MotionScale(jitter->width, jitter->height), true, region);
+}
+
+bool KeplerCompute::TryScarletUpscale() {
+    namespace Scarlet = VideoCommon::ScarletUpscale;
+    using VideoCore::Surface::PixelFormat;
+    const auto& cb = launch_description.const_buffer_config[0];
+    if (!(launch_description.const_buffer_enable_mask & 1) ||
+        cb.size.Value() < Scarlet::OutputOffset + 4 ||
+        !memory_manager.IsFullyMappedRange(cb.Address(), Scarlet::OutputOffset + 4)) {
+        return false;
+    }
+    const auto word = [&](u32 offset) { return memory_manager.Read<u32>(cb.Address() + offset); };
+    const auto jitter = Scarlet::DecodeJitter(
+        word(Scarlet::LastColumnOffset), word(Scarlet::LastRowOffset),
+        word(Scarlet::OutputWidthOffset), word(Scarlet::OutputHeightOffset),
+        std::bit_cast<f32>(word(Scarlet::JitterOffset)),
+        std::bit_cast<f32>(word(Scarlet::JitterOffset + 4)));
+    if (!jitter) {
+        return false;
+    }
+    const auto input = ConstBuffer0Image(Scarlet::ColorOffset);
+    const auto output = ConstBuffer0Image(Scarlet::OutputOffset);
+    const auto motion = ConstBuffer0Image(Scarlet::MotionOffset);
+    const auto depth = ConstBuffer0Image(Scarlet::DepthOffset);
+    const auto valid = [](const std::optional<Texture::TICEntry>& image, PixelFormat format) {
+        return image && VideoCommon::FireEmblemUpscale::PlainImage(*image) &&
+               image->Width() == Scarlet::OutputSize[0] && image->Height() == Scarlet::OutputSize[1] &&
+               VideoCommon::TryPixelFormatFromTextureInfo(
+                   image->format, image->r_type, image->g_type, image->b_type, image->a_type,
+                   image->srgb_conversion != 0) == format;
+    };
+    if (!valid(input, PixelFormat::B10G11R11_FLOAT) ||
+        !valid(output, PixelFormat::B10G11R11_FLOAT) || !valid(motion, PixelFormat::R16G16_FLOAT) ||
+        !valid(depth, PixelFormat::D24_UNORM_S8_UINT) || input->Address() == output->Address() ||
+        motion->Address() == output->Address() || depth->Address() == output->Address()) {
+        return false;
+    }
+    const bool done = rasterizer->AccelerateTemporalUpscale(
+        UpscaleSurface(*input, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(*output, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(*motion, RenderTargetFormat::R16G16_FLOAT), &*depth, *jitter,
+        Scarlet::MotionScale, true, Scarlet::RenderSize);
+    static bool logged{};
+    if (!logged) {
+        LOG_INFO(HW_GPU, "Scarlet temporal upscale: {} 1920x1080 to 2560x1440",
+                 done ? "applied" : "retaining native output");
+        logged = true;
+    }
+    return done;
+}
+
 bool KeplerCompute::TryFireEmblemUpscale(bool allow_history) {
     using namespace VideoCommon::FireEmblemUpscale;
     // Temporal by default: a spatial upscale of the jittered input crawls from frame to frame.
@@ -1753,20 +1940,6 @@ bool KeplerCompute::TryFireEmblemUpscale(bool allow_history) {
     // temporal upscale turns down; never left to the native pass.
     bool use_history = allow_history && !spatial_requested && motion && depth &&
                        dlss_motion_color == input->Address();
-    const auto surface = [](const Texture::TICEntry& tic, Tegra::RenderTargetFormat format) {
-        Fermi2D::Surface result{};
-        result.format = format;
-        result.linear = Fermi2D::MemoryLayout::BlockLinear;
-        result.block_width.Assign(tic.block_width);
-        result.block_height.Assign(tic.block_height);
-        result.block_depth.Assign(tic.block_depth);
-        result.depth = 1;
-        result.width = tic.Width();
-        result.height = tic.Height();
-        result.addr_upper = static_cast<u32>(tic.Address() >> 32);
-        result.addr_lower = static_cast<u32>(tic.Address());
-        return result;
-    };
     const auto input_format =
         !dlss_chain.spatial_only || input->format == Texture::TextureFormat::B10G11R11
             ? Tegra::RenderTargetFormat::B10G11R11_FLOAT
@@ -1775,8 +1948,8 @@ bool KeplerCompute::TryFireEmblemUpscale(bool allow_history) {
                                                       : Tegra::RenderTargetFormat::B10G11R11_FLOAT;
     const auto upscale = [&](bool history) {
         return rasterizer->AccelerateTemporalUpscale(
-            surface(*input, input_format), surface(*output, output_format),
-            history ? surface(*motion, Tegra::RenderTargetFormat::R16G16_FLOAT) : Fermi2D::Surface{},
+            UpscaleSurface(*input, input_format), UpscaleSurface(*output, output_format),
+            history ? UpscaleSurface(*motion, Tegra::RenderTargetFormat::R16G16_FLOAT) : Fermi2D::Surface{},
             history && depth ? &*depth : nullptr, jitter->offset,
             history ? std::array{1.0f, 1.0f} : std::array{0.0f, 0.0f}, history);
     };
@@ -1867,8 +2040,9 @@ struct FrontQmdMemory {
                                         GPUVAddr address) const {
         return split.OtherWritesTarget(memory, address);
     }
-    void NoteSemaphoreRelease(VideoCommon::GpuSplit& split, GPUVAddr address) const {
-        split.NoteSemaphoreRelease(memory, address);
+    void NoteSemaphoreRelease(VideoCommon::GpuSplit& split, GPUVAddr address,
+                              u64 size = sizeof(u32)) const {
+        split.NoteSemaphoreRelease(memory, address, size);
     }
     [[nodiscard]] const void* Id() const {
         return &memory;
@@ -2110,6 +2284,7 @@ void KeplerCompute::FrontCallMethod(Core::System& system, VideoCommon::GpuSplit&
     auto& fs = Front(split);
     if (method >= fs.registers.size()) {
         split.Method(this, method, argument, is_last_call, segment, FrontWrites(method));
+        split.NoteWriter();
         return;
     }
     if (method >= 0xe00) {
@@ -2153,6 +2328,110 @@ void KeplerCompute::FrontQmdCheck(VideoCommon::GpuSplit& split) {
         VideoCommon::GpuSplit::Writes::Noted);
 }
 
+// Places a native QMD's writable storage buffer ranges in GpuSplit::placed_writers so unrelated
+// CPU command lists do not stall on it in WaitForSyncedListWrites. Returns false if the shader is
+// cold/unplaceable or any SSBO descriptor cannot be read cleanly, in which case the caller falls
+// back to GpuSplit::NoteWriter().
+static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
+                                 const VideoCommon::FrontQmdView& qmd_view,
+                                 const MemoryManager& memory_manager,
+                                 const NativeQmdScheduler::Descriptor& qmd) {
+    const GPUVAddr code_addr = (GPUVAddr{qmd[49] & 0x1ffff} << 32) | qmd[48];
+    VideoCommon::Nx2ComputeWrites::Schema schema;
+    if (!VideoCommon::Nx2ComputeWrites::Lookup(memory_manager.GetID(), code_addr, schema) ||
+        !schema.placeable) {
+        return false;
+    }
+    const u32 cbuf_mask = qmd[20] & 0xff;
+    const FrontQmdMemory qmd_mem{memory_manager};
+    for (u8 i = 0; i < schema.null_count; ++i) {
+        const auto& ns = schema.null_slots[i];
+        if (((cbuf_mask >> ns.cbuf_index) & 1U) == 0) {
+            continue;
+        }
+        const u32 high = qmd[33 + ns.cbuf_index * 2];
+        if ((high & 0x1ff00) != 0) {
+            return false;
+        }
+        const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + ns.cbuf_index * 2];
+        u64 ptr_val{};
+        if (!qmd_view.ReadPatchedBytes(split, qmd_mem, cbuf_addr + ns.cbuf_offset, &ptr_val,
+                                       sizeof(ptr_val)) ||
+            ptr_val != 0) {
+            return false;
+        }
+    }
+    if (schema.count == 0) {
+        return true;
+    }
+    const bool listed = Nx2ListIndirect::IsPlaceholder(qmd[12]) ||
+                        Nx2ListIndirect::IsPlaceholder(qmd[13]) ||
+                        Nx2ListIndirect::IsPlaceholder(qmd[14]);
+    const std::array<u32, 3> block{qmd[18] >> 16, qmd[19] & 0xffff, qmd[19] >> 16};
+    const std::array<u32, 3> grid{qmd[12], qmd[13] & 0xffff, qmd[14] & 0xffff};
+    const bool use_auto_mark = Settings::values.native_compute_write_mark.GetValue() ==
+                               Settings::NativeComputeWriteMark::Auto;
+    for (u8 i = 0; i < schema.count; ++i) {
+        const auto& slot = schema.slots[i];
+        if (((cbuf_mask >> slot.cbuf_index) & 1U) == 0) {
+            continue;
+        }
+        const u32 high = qmd[33 + slot.cbuf_index * 2];
+        if ((high & 0x1ff00) != 0) {
+            return false;
+        }
+        const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + slot.cbuf_index * 2];
+        GPUVAddr ptr_addr = cbuf_addr + slot.cbuf_offset;
+        if (slot.indirect_offset != ~0U) {
+            u64 holder{};
+            if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, &holder, sizeof(holder))) {
+                return false;
+            }
+            if (holder == 0) {
+                continue;
+            }
+            ptr_addr = holder + slot.indirect_offset;
+        }
+        std::array<u64, 2> desc_words{};
+        if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, desc_words.data(),
+                                       sizeof(desc_words))) {
+            return false;
+        }
+        const GPUVAddr ssbo_addr = desc_words[0];
+        if (ssbo_addr == 0) {
+            continue;
+        }
+        const GPUVAddr aligned_gpu = ssbo_addr & ~GPUVAddr{0xff};
+        const auto device_addr = memory_manager.GpuToCpuAddress(aligned_gpu);
+        if (!device_addr) {
+            continue;
+        }
+        const u32 layout_size = static_cast<u32>((std::min<u64>)(
+            memory_manager.GetMemoryLayoutSize(aligned_gpu), (std::numeric_limits<u32>::max)()));
+        const u64 next_qword = desc_words[1];
+        const u32 packed_size = static_cast<u32>(next_qword);
+        const bool next_is_size =
+            static_cast<u32>(next_qword >> 32) == 0 && packed_size != 0 && packed_size <= layout_size;
+        const u32 bare = (std::min<u32>)(layout_size, static_cast<u32>(8U << 20));
+        u64 bind_size = bare;
+        if (next_is_size && packed_size > bare) {
+            bind_size = (std::min<u64>)(packed_size, (u64{1} << 30) - (u64{64} << 10));
+        }
+        bind_size = memory_manager.MaxContinuousRange(aligned_gpu, bind_size);
+        u64 mark = bind_size;
+        if (use_auto_mark && !listed && bind_size != 0) {
+            if (const auto extent = Shader::ResolveStorageWriteExtent(slot.write_extent, block, grid)) {
+                const u64 pad = ssbo_addr - aligned_gpu;
+                mark = (std::min<u64>)(bind_size, pad + *extent);
+            }
+        }
+        if (mark != 0) {
+            split.NotePlacedWriter(*device_addr, mark);
+        }
+    }
+    return true;
+}
+
 // What the back writes to guest memory running `method` with `argument`, just sent as
 // FrontWrites tells: where reports, inline QMDs and inline uploads write, and what QMD launches
 // release.
@@ -2163,7 +2442,7 @@ void KeplerCompute::FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& fs
         // ProcessNativeReportSemaphore: a payload with its timestamp at most.
         const GPUVAddr address =
             (GPUVAddr{fs.registers[0x6c0] & 0x1ffffff} << 32) | fs.registers[0x6c1];
-        split.NoteWrite(memory_manager, address, 16);
+        split.NoteSemaphoreRelease(memory_manager, address, 16);
         FrontNoteReport(split, fs, argument);
         break;
     }
@@ -2178,8 +2457,15 @@ void KeplerCompute::FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& fs
     case 0xaf:
     case 0xb0:
         if (SignalsQmd(method, argument)) {
-            GetFrontQmd().Signal(split, FrontQmdMemory{memory_manager},
-                                 GPUVAddr{fs.registers[0xad]} << 8, argument, nullptr);
+            auto& view = GetFrontQmd();
+            const bool placed = view.Signal(
+                split, FrontQmdMemory{memory_manager}, GPUVAddr{fs.registers[0xad]} << 8, argument,
+                nullptr, [&](const NativeQmdScheduler::Descriptor& qmd) {
+                    return PlaceNativeQmdWrites(split, view, memory_manager, qmd);
+                });
+            if (!placed) {
+                split.NoteWriter();
+            }
         }
         break;
     default:
@@ -2216,12 +2502,49 @@ void KeplerCompute::FrontNoteUpload(VideoCommon::GpuSplit& split, FrontState& fs
         fs.upload_kept = false; // Moved, or another write over it came between its methods
     }
     split.NoteWrite(memory_manager, range.address, range.size);
+    split.NotePlacedWriter(memory_manager, range.address, range.size);
     if (!fs.upload_kept) {
         return;
     }
     fs.upload_last = split.MemoryWritesTarget(memory_manager, range.address, range.size);
     if (fs.upload_words.size() * sizeof(u32) < range.size) {
         fs.upload_words.push_back(argument); // Words past the size: ProcessData drops them
+    }
+    if (!last_call || fs.upload_words.size() * sizeof(u32) < range.size) {
+        return;
+    }
+    GetFrontQmd().NoteUpload(
+        &memory_manager, range.address,
+        std::span<const u8>{reinterpret_cast<const u8*>(fs.upload_words.data()),
+                            static_cast<size_t>(range.size)},
+        split.Position(), fs.upload_prior);
+    fs.upload_kept = false;
+}
+
+void KeplerCompute::FrontNoteUploadBatch(VideoCommon::GpuSplit& split, FrontState& fs,
+                                         std::span<const u32> words, bool last_call) {
+    if (words.empty()) {
+        return;
+    }
+    Upload::Registers upload;
+    std::memcpy(&upload, fs.registers.data() + KEPLER_COMPUTE_REG_INDEX(upload), sizeof(upload));
+    const bool linear = (fs.registers[KEPLER_COMPUTE_REG_INDEX(exec_upload)] & 1) != 0;
+    const auto range = Upload::UploadedRange(upload, linear);
+    if (fs.upload_kept &&
+        (range.address != fs.upload_range.address || range.size != fs.upload_range.size ||
+         split.MemoryWritesTarget(memory_manager, range.address, range.size) != fs.upload_last)) {
+        fs.upload_kept = false;
+    }
+    split.NoteWrite(memory_manager, range.address, range.size);
+    split.NotePlacedWriter(memory_manager, range.address, range.size);
+    if (!fs.upload_kept) {
+        return;
+    }
+    fs.upload_last = split.MemoryWritesTarget(memory_manager, range.address, range.size);
+    const size_t max_words = (static_cast<size_t>(range.size) + sizeof(u32) - 1) / sizeof(u32);
+    if (fs.upload_words.size() < max_words) {
+        const size_t take = (std::min)(words.size(), max_words - fs.upload_words.size());
+        fs.upload_words.insert(fs.upload_words.end(), words.data(), words.data() + take);
     }
     if (!last_call || fs.upload_words.size() * sizeof(u32) < range.size) {
         return;
@@ -2279,10 +2602,12 @@ void KeplerCompute::FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontStat
         if (!split.Ran(split.LastMappingChange())) {
             GetFrontQmd().Lose();
             split.NoteUnplacedWrite();
+            split.NoteWriter();
         }
         return;
     }
     split.NoteWrite(memory_manager, address, 256);
+    split.NotePlacedWriter(memory_manager, address, 256);
     // The words the back writes (registers 0xc8 to 0x107).
     NativeQmdScheduler::Descriptor qmd;
     std::memcpy(qmd.data(), fs.registers.data() + 0xc8, sizeof(qmd));
@@ -2291,7 +2616,15 @@ void KeplerCompute::FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontStat
         GetFrontQmd().NoteInlineWrite(split, *device, qmd);
     }
     if ((fs.registers[0xa7] & (1U << 24)) != 0 || (fs.registers[0xcc] & (1U << 12)) == 0) {
-        GetFrontQmd().Signal(split, FrontQmdMemory{memory_manager}, address, 3, &qmd);
+        auto& view = GetFrontQmd();
+        const bool placed = view.Signal(
+            split, FrontQmdMemory{memory_manager}, address, 3, &qmd,
+            [&](const NativeQmdScheduler::Descriptor& launched) {
+                return PlaceNativeQmdWrites(split, view, memory_manager, launched);
+            });
+        if (!placed) {
+            split.NoteWriter();
+        }
     }
 }
 
@@ -2300,14 +2633,23 @@ void KeplerCompute::FrontCallMultiMethod(Core::System& system, VideoCommon::GpuS
                                          u32 methods_pending, const GPUVAddr* segment) {
     auto& fs = Front(split);
     if (method >= 0xe00 && method < fs.registers.size()) {
-        for (u32 i = 0; i < amount; ++i) {
-            FrontCallMethod(system, split, method, base_start[i], methods_pending - i <= 1, segment);
+        if (!fs.executing_macro) {
+            if (method & 1) {
+                LOG_ERROR(HW_GPU, "Native compute macro starts on argument method");
+                return;
+            }
+            fs.executing_macro = method;
+        }
+        fs.parameters.insert(fs.parameters.end(), base_start, base_start + amount);
+        if (amount == methods_pending) {
+            FrontRunMacro(system, split, fs);
         }
         return;
     }
     if (method >= fs.registers.size()) {
         split.MultiMethod(this, method, base_start, amount, methods_pending, segment,
                           FrontWrites(method));
+        split.NoteWriter();
         return;
     }
     for (u32 i = 0; i < amount; ++i) {
@@ -2319,9 +2661,14 @@ void KeplerCompute::FrontCallMultiMethod(Core::System& system, VideoCommon::GpuS
     const VideoCommon::GpuSplit::PublishHold hold{split, IsQmdMethod(method)};
     split.MultiMethod(this, method, base_start, amount, methods_pending, segment,
                       FrontWrites(method));
-    // The back runs them one by one; what they write is the back's once it ran them all.
-    for (u32 i = 0; i < amount; ++i) {
-        FrontNoteWrites(split, fs, method, base_start[i], methods_pending - i <= 1);
+    if (method == KEPLER_COMPUTE_REG_INDEX(data_upload)) {
+        FrontNoteUploadBatch(split, fs, std::span<const u32>{base_start, amount},
+                             methods_pending <= amount);
+    } else {
+        // The back runs them one by one; what they write is the back's once it ran them all.
+        for (u32 i = 0; i < amount; ++i) {
+            FrontNoteWrites(split, fs, method, base_start[i], methods_pending - i <= 1);
+        }
     }
     FrontQmdCheck(split);
 }
@@ -2436,6 +2783,29 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
         }
     }
     u32 last_pc = ~0U;
+    boost::container::small_vector<u32, 64> upload_batch;
+    const auto flush_upload_batch = [&] {
+        if (upload_batch.empty()) {
+            return;
+        }
+        constexpr u32 data_method = KEPLER_COMPUTE_REG_INDEX(data_upload);
+        const u32 count = static_cast<u32>(upload_batch.size());
+        split.MultiMethod(this, data_method, upload_batch.data(), count, count, nullptr,
+                          FrontWrites(data_method));
+        FrontNoteUploadBatch(split, fs, upload_batch, true);
+        upload_batch.clear();
+    };
+    const auto batched_emit = [&](u32 address, u32 value) {
+        if (address == KEPLER_COMPUTE_REG_INDEX(data_upload)) {
+            ListTrace::NoteWrite(trace, address, value);
+            ++fs.upload.words;
+            fs.registers[address] = value;
+            upload_batch.push_back(value);
+            return true;
+        }
+        flush_upload_batch();
+        return emit(address, value);
+    };
 #ifdef ARCHITECTURE_x86_64
     if (!macro.native_jit) {
         macro.native_jit = std::make_shared<TuringMacroJit>();
@@ -2444,14 +2814,16 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
     macro.native_jit->Prepare(macro.native_code, macro.native_code_generation, capture_pc);
     const auto result =
         trace != nullptr && trace->data_ram
-            ? macro.native_interpreter.Execute(macro.native_code, start, fs.parameters, read, emit)
+            ? macro.native_interpreter.Execute(macro.native_code, start, fs.parameters, read,
+                                               batched_emit)
             : macro.native_jit->Execute(start, fs.parameters,
-                                        std::span<u32>{*macro.native_interpreter.active_dram},
-                                        read, emit, capture_pc ? &last_pc : nullptr);
+                                        std::span<u32>{*macro.native_interpreter.active_dram}, read,
+                                        batched_emit, capture_pc ? &last_pc : nullptr);
 #else
-    const auto result =
-        macro.native_interpreter.Execute(macro.native_code, start, fs.parameters, read, emit);
+    const auto result = macro.native_interpreter.Execute(macro.native_code, start, fs.parameters,
+                                                         read, batched_emit);
 #endif
+    flush_upload_batch();
     if (!result.success) {
         macro.native_execution_failed = true;
         LOG_ERROR(HW_GPU, "Native MME (split front) failed: compute start={:#x}, consumed={}, error={}",

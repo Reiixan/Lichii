@@ -112,7 +112,7 @@ object FileUtil {
      * @param uri Directory uri.
      * @return CheapDocument lists.
      */
-    fun listFiles(uri: Uri): Array<MinimalDocumentFile> {
+    fun listFiles(uri: Uri, onFailure: () -> Unit = {}): Array<MinimalDocumentFile> {
         val resolver = context.contentResolver
         val columns = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -129,7 +129,8 @@ object FileUtil {
             }
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, docId)
             c = resolver.query(childrenUri, columns, null, null, null)
-            while (c!!.moveToNext()) {
+                ?: throw IOException("Directory provider returned no cursor")
+            while (c.moveToNext()) {
                 val documentId = c.getString(0)
                 val documentName = c.getString(1)
                 val documentMimeType = c.getString(2)
@@ -139,6 +140,7 @@ object FileUtil {
             }
         } catch (e: Exception) {
             Log.error("[FileUtil]: Cannot list file error: " + e.message)
+            onFailure()
         } finally {
             closeQuietly(c)
         }
@@ -482,11 +484,9 @@ object FileUtil {
         }
     }
 
-    fun getExtension(uri: Uri): String {
-        val fileName = getFilename(uri)
-        return fileName.substring(fileName.lastIndexOf(".") + 1)
-            .lowercase()
-    }
+    fun getExtension(uri: Uri): String = getExtension(getFilename(uri))
+
+    internal fun getExtension(filename: String): String = filename.substringAfterLast('.', "").lowercase()
 
     fun isTreeUriValid(uri: Uri): Boolean {
         val resolver = context.contentResolver
@@ -502,7 +502,7 @@ object FileUtil {
                 DocumentsContract.getDocumentId(uri)
             }
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, docId)
-            resolver.query(childrenUri, columns, null, null, null)
+            resolver.query(childrenUri, columns, null, null, null)?.close()
             true
         } catch (_: Exception) {
             false

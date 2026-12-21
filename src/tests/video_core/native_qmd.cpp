@@ -118,7 +118,7 @@ struct AliasedMemory {
     [[nodiscard]] std::uint64_t OtherWritesTarget(const VideoCommon::GpuSplit&, Address) const {
         return 0;
     }
-    void NoteSemaphoreRelease(VideoCommon::GpuSplit&, Address) const {}
+    void NoteSemaphoreRelease(VideoCommon::GpuSplit&, Address, u64 = sizeof(u32)) const {}
     [[nodiscard]] const void* Id() const {
         return this;
     }

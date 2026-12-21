@@ -6,6 +6,8 @@
 #include <cmath>
 #include <limits>
 
+#include "common/atomic_ref.h"
+#include "common/joycon2link_optical.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -35,7 +37,7 @@ public:
         if (!word) {
             return false;
         }
-        std::atomic_ref{*word}.store(value, std::memory_order_release);
+        Common::AtomicRef<u64>{*word}.store(value, std::memory_order_release);
         return true;
     }
 
@@ -201,6 +203,7 @@ Result Jcms::SetStarted(u64 aruid, u32 handle, bool started) {
                  started ? "started" : "stopped", aruid, handle);
     }
     if (!started && (handle & 0xff) == 0) {
+        session.optical_cursor[handle >> 8] = 0;
         session.placed &= static_cast<u8>(~(1u << (handle >> 8)));
         PublishHostState();
     }
@@ -224,6 +227,12 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
     const auto both_hands_button = GetJcmsBothHandsButton();
     const bool both_hands = active && IsJcmsBothHandsHeld(buttons, both_hands_button);
     const bool other_contact = active && buttons.middle != 0;
+    // Every started hand reads its optical stream below, so each one needs its own request.
+    for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
+        if (active && p1_started[hand]) {
+            Common::JoyCon2LinkOptical::Request(hand);
+        }
+    }
     const bool relative = active && (width <= 0 || height <= 0);
     const bool relative_changed = relative != session.relative;
     const auto motion_total = hid_core.GetJoycon2MotionTotal();
@@ -260,9 +269,39 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
         auto inputs = session.desktop.Sample(devices->GetMousePosition(), pair_active, active,
                                              other_contact, session.hand, width > 0 ? width : 1920,
                                              height > 0 ? height : 1080, both_hands, motion);
+        std::array<bool, JcmsHandCount> physical_optical{};
         for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
-            if (lifted[hand]) {
-                inputs[0][hand].on_surface = false;
+            auto& input = inputs[0][hand];
+            auto& cursor = session.optical_cursor[hand];
+            const auto optical = active && p1_started[hand]
+                                     ? Common::JoyCon2LinkOptical::Read(hand, cursor)
+                                     : std::nullopt;
+            if (optical) {
+                physical_optical[hand] = true;
+                if (optical->on_surface && !session.logged_optical[hand]) {
+                    LOG_INFO(Service_HID, "JCMS physical optical input active for hand={}", hand);
+                    session.logged_optical[hand] = true;
+                }
+                input = {.connected = pair_active, .on_surface = optical->on_surface,
+                         .dx = optical->dx, .dy = optical->dy};
+                if (optical->transition || input.dx || input.dy) {
+                    const double rate = optical->interval_us > 0
+                                            ? 1'000'000.0 / optical->interval_us
+                                            : 0.0;
+                    LOG_DEBUG(Service_HID,
+                              "JCMS hand={} surface={} seq={} delta=({},{}) interval_us={} "
+                              "age_us={} counts_per_s=({:.1f},{:.1f}) gyro={:.3f} accel={:.3f}",
+                              hand, input.on_surface, optical->sequence, input.dx, input.dy,
+                              optical->interval_us, optical->age_us, input.dx * rate,
+                              input.dy * rate, controller_motion[hand].gyro.Length(),
+                              controller_motion[hand].accel.Length());
+                }
+                cursor = optical->sequence;
+            } else {
+                cursor = 0;
+                if (lifted[hand]) {
+                    input.on_surface = false;
+                }
             }
         }
         if (lift_changed && (lifted[0] || lifted[1]) && !session.logged_lift) {
@@ -280,7 +319,8 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
         }
         session.placed = 0;
         for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
-            if (p1_started[hand] && inputs[0][hand].on_surface) {
+            // Only the desktop fallback needs a synthetic placed pose.
+            if (p1_started[hand] && inputs[0][hand].on_surface && !physical_optical[hand]) {
                 session.placed |= static_cast<u8>(1u << hand);
             }
         }

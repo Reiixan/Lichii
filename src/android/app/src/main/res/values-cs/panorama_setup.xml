@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Krok %1$d z %2$d</string>
+    <string name="panorama_setup_welcome">Vítejte v Lichii</string>
+    <string name="panorama_setup_welcome_body">Přidejte hry hned, nebo si knihovnu nastavte později v nastavení.</string>
+    <string name="panorama_setup_notifications">Volitelné. Klepnutím na oznámení se vrátíte do hry.</string>
+    <string name="panorama_setup_notifications_on">Zapnuto</string>
+    <string name="panorama_setup_files">Herní soubory</string>
+    <string name="panorama_setup_files_body">Vyberte složku s hrami a importujte potřebné soubory.</string>
+    <string name="panorama_setup_firmware">Některé hry vyžadují firmware v souboru ZIP.</string>
+    <string name="panorama_setup_games">Vyberte, kde hledat hry.</string>
+    <string name="panorama_setup_scaling">Volitelné. Pro generování snímků přidejte Lossless.dll.</string>
+    <string name="panorama_setup_ready">Vše je připraveno</string>
+    <string name="panorama_setup_ready_body">Složky můžete kdykoli přidat a soubory spravovat v nastavení.</string>
+    <string name="panorama_setup_open">Otevřít knihovnu</string>
+</resources>

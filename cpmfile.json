@@ -45,7 +45,7 @@
     },
     "cubeb": {
         "find_args": "CONFIG",
-        "hash": "8a4bcb2f83ba590f52c66626e895304a73eb61928dbc57777e1822e55378e3568366f17f9da4b80036cc2ef4ea9723c32abf6e7d9bbe00fb03654f0991596ab0",
+        "hash": "df3958b82d6fc93527638ca7e0569e8e8bf96f121f736e98eb69aa265de4247b0f9d235ef4612556708db51de4f8536ab2a607cfc0f5ae8674b198f1da615688",
         "options": [
             "USE_SANITIZERS OFF",
             "BUILD_TESTS OFF",
@@ -53,7 +53,7 @@
             "BUNDLE_SPEEX ON"
         ],
         "repo": "mozilla/cubeb",
-        "version": "fa02160712"
+        "version": "dcd7cddafa"
     },
     "discord-rpc": {
         "find_args": "MODULE",
@@ -98,9 +98,9 @@
     "flyhigh-windows": {
         "artifact": "flyhigh-%VERSION%-windows-x86_64.zip",
         "bundled": true,
-        "hash": "26168d32809a9ae49ca1b579ab40034afc14c5b04cab225b0f19b9e47ab56089ed8970c61f94352d1eaeb837270f5a251527b603384f20bb22bc57c2824c63ad",
+        "hash": "28832ef1f207d0b53e7f0fa798cfa599df1f1002f2904c4351b6ef78de0241b9cda9bcc69a60700536ddd8d3eefc20e6489518d582a08d9e90ac9b9cef2a50ff",
         "repo": "getflyhigh/flyhigh-engine",
-        "version": "v0.4.0"
+        "version": "v0.15.3"
     },
     "fmt": {
         "hash": "f0da82c545b01692e9fd30fdfb613dbb8dd9716983dcd0ff19ac2a8d36f74beb5540ef38072fdecc1e34191b3682a8542ecbf3a61ef287dbba0a2679d4e023f2",
@@ -146,6 +146,49 @@
         ],
         "repo": "eden-emulator/libadrenotools",
         "version": "8ba23b42d7"
+    },
+    "libarchive": {
+        "bundled": true,
+        "hash": "6dba1d8899865304dc848b1ed43cfd2ee0d546084e6bb9ab1d6f693b048e54886e7323e92f19e164ef183afc785f7696c4010b81e63fe951ea9f07a267079d2f",
+        "options": [
+            "BUILD_SHARED_LIBS OFF",
+            "ENABLE_MBEDTLS OFF",
+            "ENABLE_NETTLE OFF",
+            "ENABLE_OPENSSL OFF",
+            "ENABLE_MD OFF",
+            "ENABLE_LIBB2 OFF",
+            "ENABLE_LZ4 OFF",
+            "ENABLE_LZO OFF",
+            "ENABLE_LZMA ON",
+            "ENABLE_ZSTD OFF",
+            "ENABLE_ZLIB OFF",
+            "ENABLE_BZip2 OFF",
+            "ENABLE_LIBXML2 OFF",
+            "ENABLE_BSDXML OFF",
+            "ENABLE_EXPAT OFF",
+            "ENABLE_WIN32_XMLLITE OFF",
+            "ENABLE_PCREPOSIX OFF",
+            "ENABLE_PCRE2POSIX OFF",
+            "ENABLE_LIBGCC OFF",
+            "POSIX_REGEX_LIB NONE",
+            "ENABLE_CNG OFF",
+            "ENABLE_TAR OFF",
+            "ENABLE_CPIO OFF",
+            "ENABLE_CAT OFF",
+            "ENABLE_UNZIP OFF",
+            "ENABLE_XATTR OFF",
+            "ENABLE_ACL OFF",
+            "ENABLE_ICONV OFF",
+            "ENABLE_TEST OFF",
+            "ENABLE_INSTALL OFF",
+            "ENABLE_WERROR OFF"
+        ],
+        "package": "LibArchive",
+        "patches": [
+            "0001-7zip-dictionary-limit.patch"
+        ],
+        "repo": "libarchive/libarchive",
+        "version": "v3.8.11"
     },
     "libusb": {
         "find_args": "MODULE",
@@ -257,6 +300,12 @@
         "repo": "stachenov/quazip",
         "version": "2e95c9001b"
     },
+    "renhdrum": {
+        "bundled": true,
+        "hash": "1c1fc46870a9b28380bcaa00974eb83081112ed1a04ec4aa67b151d054d279948ea64f7cf5e4ac3bd9f31cd7aa34c4fa40c3ba7443fff61eef1170f970d8db58",
+        "repo": "trzz1214/RenHDrum",
+        "version": "493dfddc7967bd184423d16b84287882e0e363ec"
+    },
     "reshade": {
         "hash": "6fc9b39821ca6e2d91160f05846b3a42159fec759f5d6fba91d1a57801a1bdaf6047740578c136f0b1a60a9c29ad160d87dbfe0dbfbcdf6ea879a8a078377b8c",
         "patches": [
@@ -273,7 +322,10 @@
             "0001-use-parent-libusb.patch",
             "0002-switch2-sensor-counter-wrap.patch",
             "0003-switch2-sensor-enabled.patch",
-            "0004-no-static-export-without-install.patch"
+            "0004-no-static-export-without-install.patch",
+            "0005-switch2-raw-hd-rumble.patch",
+            "0006-hidapi-libusb-ignore-devices-early.patch",
+            "0007-hidapi-libusb-open-path-ignore-devices-early.patch"
         ],
         "repo": "libsdl-org/SDL",
         "version": "release-3.4.20"
@@ -373,6 +425,27 @@
         "hash": "8b5c8b9aad4e869f28310b12cc314037feda81d92f26c23eaecdb35dc65042ca2e65f2e9606033e62a31bcc737a9a950500ffcbdb8677d6ab20e820ea14f2b79",
         "repo": "Cyan4973/xxHash",
         "version": "v0.8.3"
+    },
+    "xz": {
+        "bundled": true,
+        "hash": "7b1f6439cf69fac45cc5a70e038a6794eb0cbcbe00717e33da93ba20d01d01339d237dd3a8a6d683ffe111566a4d3d977ba2099ca4c76e7e861651b860252481",
+        "options": [
+            "BUILD_SHARED_LIBS OFF",
+            "XZ_NLS OFF",
+            "XZ_DOC OFF",
+            "XZ_TOOL_XZDEC OFF",
+            "XZ_TOOL_LZMADEC OFF",
+            "XZ_TOOL_LZMAINFO OFF",
+            "XZ_TOOL_XZ OFF",
+            "XZ_THREADS no",
+            "XZ_MICROLZMA_ENCODER OFF",
+            "XZ_MICROLZMA_DECODER OFF",
+            "XZ_LZIP_DECODER OFF",
+            "XZ_SANDBOX no"
+        ],
+        "package": "xz",
+        "repo": "tukaani-project/xz",
+        "version": "v5.8.5"
     },
     "zbic": {
         "hash": "fbe2f37986377d7f0d96ae3224c80b5971df6e8b6961f68061f1975ebb2e8cb78f07b90f014b007be4023dbf5513581504e7f7d61a5237cb2a8a7a61ae11e482",

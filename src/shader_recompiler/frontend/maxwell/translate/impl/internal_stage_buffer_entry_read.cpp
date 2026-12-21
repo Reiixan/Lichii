@@ -29,12 +29,15 @@ enum class Shift : u64 {
     B32,
 };
 
+// The size and shift fields are wider than the values they have names for (4 bits for 4 sizes, 2 bits
+// for 3 shifts). The other values come from the guest's code: the program is refused, as the other
+// translators refuse what they cannot handle, instead of stopping the emulator.
 IR::U32 scaleIndex(IR::IREmitter& ir, IR::U32 index, Shift shift) {
     switch (shift) {
         case Shift::Default: return index;
         case Shift::U16: return ir.ShiftLeftLogical(index, ir.Imm32(1));
         case Shift::B32: return ir.ShiftLeftLogical(index, ir.Imm32(2));
-        default: UNREACHABLE();
+        default: throw NotImplementedException("ISBERD index shift {}", static_cast<u64>(shift));
     }
 }
 
@@ -45,7 +48,7 @@ IR::U32 skewBytes(IR::IREmitter& ir, SZ sizeRead) {
         case SZ::U16: return ir.ShiftLeftLogical(lane, ir.Imm32(1));
         case SZ::U32:
         case SZ::F32: return ir.ShiftLeftLogical(lane, ir.Imm32(2));
-        default: UNREACHABLE();
+        default: throw NotImplementedException("ISBERD size {}", static_cast<u64>(sizeRead));
     }
 }
 
@@ -87,7 +90,7 @@ void TranslatorVisitor::ISBERD(u64 insn) {
         case SZ::U16: globalLoaded = ir.LoadGlobalU16(index64); break;
         case SZ::U32:
         case SZ::F32: globalLoaded = ir.LoadGlobal32(index64);  break;
-        default: UNREACHABLE();
+        default: throw NotImplementedException("ISBERD size {}", static_cast<u64>(isberd.sz.Value()));
         }
         X(isberd.dest_reg.Value(), globalLoaded);
 
@@ -99,11 +102,19 @@ void TranslatorVisitor::ISBERD(u64 insn) {
             index = ir.IAdd(index, skewBytes(ir, SZ::U32));
         }
 
+        // The patch and primitive modes name a patch or an attribute by the immediate index; an
+        // index from a register (or skewed by the lane) has no such name, and nothing says what the
+        // read means then: it is refused, as ALD refuses an indirect patch read.
+        const Mode mode{isberd.mode.Value()};
+        if ((mode == Mode::Patch || mode == Mode::Prim) && !index.IsImmediate()) {
+            throw NotImplementedException("ISBERD {} read with a register or skewed index",
+                                          mode == Mode::Patch ? "patch" : "primitive");
+        }
         IR::F32 float_index{};
         switch (isberd.mode.Value()) {
-        case Mode::Patch: float_index = ir.GetPatch(index.Patch());
+        case Mode::Patch: float_index = ir.GetPatch(IR::Patch{index.U32()});
             break;
-        case Mode::Prim:  float_index = ir.GetAttribute(index.Attribute());
+        case Mode::Prim:  float_index = ir.GetAttribute(IR::Attribute{index.U32()});
             break;
         case Mode::Attr:  float_index = ir.GetAttributeIndexed(index);
             break;

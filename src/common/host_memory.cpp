@@ -1231,9 +1231,9 @@ u64 HostMemory::MappedBytes() noexcept {
     return g_mapped_bytes.load(std::memory_order_relaxed);
 }
 
-std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
+std::pair<size_t, size_t> HostMemory::TrimZeroPages(std::stop_token stop) const {
 #ifdef _WIN32
-    if (backing_base == nullptr) {
+    if (backing_base == nullptr || stop.stop_requested()) {
         return {0, 0};
     }
     std::vector<ULONG_PTR> entries(size_t{1} << 22);
@@ -1268,6 +1268,9 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     std::vector<uintptr_t> trim;
     size_t zero_bytes = 0;
     for (const uintptr_t page : backing_pages) {
+        if (stop.stop_requested()) {
+            return {0, zero_bytes};
+        }
         if (IsZeroPage(reinterpret_cast<const u8*>(page))) {
             trim.push_back(page);
             zero_bytes += PageAlignment;
@@ -1281,6 +1284,9 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     std::sort(view_pages.begin(), view_pages.end());
     std::vector<Impl::BackingRun> runs;
     for (size_t i = 0; i < view_pages.size();) {
+        if (stop.stop_requested()) {
+            return {0, zero_bytes};
+        }
         size_t j = i + 1;
         while (j < view_pages.size() && j - i < MaxRunPages &&
                view_pages[j] == view_pages[j - 1] + PageAlignment) {
@@ -1323,6 +1329,9 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     };
     constexpr size_t MaxUnlockPages = (size_t{1} << 20) / PageAlignment;
     for (size_t i = 0; i < trim.size();) {
+        if (stop.stop_requested()) {
+            break;
+        }
         size_t j = i + 1;
         while (j < trim.size() && j - i < MaxUnlockPages &&
                trim[j] == trim[j - 1] + PageAlignment) {

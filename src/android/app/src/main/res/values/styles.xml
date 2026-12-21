@@ -163,33 +163,26 @@
     </style>
 
     <!-- Eden theme styles -->
-    <style name="EdenSlider" parent="Widget.Material3.Slider">
-        <item name="tickVisible">false</item>
-        <item name="labelBehavior">gone</item>
-        <item name="trackColorActive">?attr/colorPrimary</item>
-        <item name="trackColorInactive">?attr/colorOutline</item>
-        <item name="thumbColor">?attr/colorSecondary</item>
-        <item name="haloColor">?attr/colorSecondary</item>
+    <style name="PanoramaDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorPrimary">@color/panorama_accent</item>
+        <item name="colorSurface">@color/panorama_settings_panel</item>
+        <item name="colorSurfaceContainerHigh">@color/panorama_settings_panel</item>
+        <item name="colorOnSurface">@color/panorama_text</item>
+        <item name="colorOnSurfaceVariant">@color/panorama_settings_secondary</item>
+        <item name="android:textColorPrimary">@color/panorama_text</item>
+        <item name="android:textColorSecondary">@color/panorama_settings_secondary</item>
+        <item name="android:textColorLink">@color/panorama_accent</item>
+        <item name="android:colorBackground">@color/panorama_settings_panel</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="buttonBarPositiveButtonStyle">@style/PanoramaDialogAction</item>
+        <item name="buttonBarNegativeButtonStyle">@style/PanoramaDialogAction</item>
+        <item name="buttonBarNeutralButtonStyle">@style/PanoramaDialogAction</item>
     </style>
 
-    <style name="EdenMaterialDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
-        <item name="colorPrimary">@color/eden_primary</item>
-        <item name="colorSurface">@color/eden_card_background</item>
-        <item name="colorSurfaceContainerHigh">@color/eden_card_background</item>
-        <item name="colorOnSurface">@color/eden_on_surface</item>
-        <item name="colorOnSurfaceVariant">@color/eden_on_surface</item>
-        <item name="colorSecondary">@color/eden_secondary</item>
-        <item name="android:textColorPrimary">@color/eden_on_surface</item>
-        <item name="android:textColorSecondary">@color/eden_on_surface</item>
-        <item name="android:colorBackground">@color/eden_card_background</item>
-        <item name="buttonBarPositiveButtonStyle">@style/EdenButton.Dialog</item>
-        <item name="buttonBarNegativeButtonStyle">@style/EdenButton.Dialog</item>
-        <item name="buttonBarNeutralButtonStyle">@style/EdenButton.Dialog</item>
-    </style>
-
-    <style name="EdenButton.Dialog" parent="Widget.Material3.Button.TextButton.Dialog">
-        <item name="android:textColor">@color/eden_primary</item>
-        <item name="rippleColor">@color/eden_glow_pink</item>
+    <style name="PanoramaDialogAction" parent="Widget.Material3.Button.TextButton.Dialog">
+        <item name="android:textColor">@color/panorama_accent</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:minHeight">48dp</item>
     </style>
 
     <style name="Widget.Eden.TransparentTopAppBarLayout" parent="">
@@ -207,9 +200,6 @@
         <item name="backgroundTint">@android:color/transparent</item>
     </style>
 
-    <style name="EdenPopupMenu" parent="Widget.Material3.PopupMenu">
-        <item name="android:popupBackground">@drawable/popup_menu_background</item>
-    </style>
     <style name="LichiiPopupMenu" parent="Widget.Material3.PopupMenu">
         <item name="android:popupBackground">@drawable/popup_menu_background</item>
     </style>
@@ -223,11 +213,11 @@
     </style>
 
     <style name="EdenButton.Secondary" parent="Widget.Material3.Button.OutlinedButton">
-        <item name="strokeColor">@color/eden_secondary</item>
-        <item name="strokeWidth">2dp</item>
-        <item name="android:textColor">@color/eden_secondary</item>
+        <item name="strokeColor">?attr/colorOutlineVariant</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="android:textColor">?attr/colorPrimary</item>
         <item name="android:textAllCaps">false</item>
-        <item name="cornerRadius">12dp</item>
+        <item name="cornerRadius">22dp</item>
         <item name="android:textStyle">bold</item>
         <item name="android:letterSpacing">0.05</item>
     </style>

@@ -54,7 +54,9 @@ signals:
 
 protected:
     void paintEvent(QPaintEvent*) override;
+    void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void changeEvent(QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 #ifdef Q_OS_WIN
     bool event(QEvent* event) override;
@@ -81,6 +83,7 @@ private:
 
     void SetStep(int step);
     void ShowStep();
+    void SyncFrameEdges();
     QWidget* Options(const QList<Option>& options);
     bool StepDone(int step) const;
 

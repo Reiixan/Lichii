@@ -31,7 +31,7 @@ constexpr size_t page_table_const_mask = (1 << page_table_const_bits) - 1;
 
 /// Where cold deferred code goes: the far region when there is one.
 template<typename Ctx>
-std::vector<std::function<void()>>& ColdEmits(BlockOfCode& code, Ctx& ctx) {
+std::vector<DeferredEmit>& ColdEmits(BlockOfCode& code, Ctx& ctx) {
     return code.HasFarCode() ? ctx.far_deferred_emits : ctx.deferred_emits;
 }
 
@@ -204,15 +204,28 @@ template<>
 }
 
 template<typename EmitContext>
-Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
+bool NeedsFastmemAbortLabel(const EmitContext& ctx);
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label&, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>) {
+[[maybe_unused]] inline bool NeedsFastmemAbortLabel<A32EmitContext>(const A32EmitContext&) {
+    return false;
+}
+
+template<>
+[[maybe_unused]] inline bool NeedsFastmemAbortLabel<A64EmitContext>(const A64EmitContext& ctx) {
+    return ctx.conf.fastmem_address_space_bits < 64 && !ctx.conf.silently_mirror_fastmem;
+}
+
+template<typename EmitContext>
+Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
+
+template<>
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label*, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>) {
     return r13 + vaddr;
 }
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
     auto const unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
     if (unused_top_bits == 0) {
         return r13 + vaddr;
@@ -232,9 +245,10 @@ template<>
         }
         return r13 + *tmp;
     } else {
+        ASSERT(abort != nullptr);
         if (ctx.conf.fastmem_address_space_bits < 32) {
             code.test(vaddr, u32(-(1 << ctx.conf.fastmem_address_space_bits)));
-            code.jnz(abort, code.T_NEAR);
+            code.jnz(*abort, code.T_NEAR);
             require_abort_handling = true;
         } else {
             // TODO: Consider having TEST as above but coalesce 64-bit constant in register allocator
@@ -243,11 +257,16 @@ template<>
             }
             code.mov(*tmp, vaddr);
             code.shr(*tmp, int(ctx.conf.fastmem_address_space_bits));
-            code.jnz(abort, code.T_NEAR);
+            code.jnz(*abort, code.T_NEAR);
             require_abort_handling = true;
         }
         return r13 + vaddr;
     }
+}
+
+template<typename EmitContext>
+inline Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt) {
+    return EmitFastmemVAddr(code, ctx, &abort, vaddr, require_abort_handling, tmp);
 }
 
 template<std::size_t bitsize>
@@ -394,10 +413,9 @@ void EmitExclusiveTestAndClear(BlockOfCode& code, const UserConfig& conf, Xbyak:
 
     code.mov(tmp, 0xDEAD'DEAD'DEAD'DEAD);
     const size_t processor_count = GetExclusiveMonitorProcessorCount(conf.global_monitor);
+    // The own reservation matches too and is cleared with the others, as CheckAndClear does:
+    // the code then does not depend on the processor.
     for (size_t processor_index = 0; processor_index < processor_count; processor_index++) {
-        if (processor_index == conf.processor_id) {
-            continue;
-        }
         Xbyak::Label ok;
         code.mov(pointer, std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, processor_index)));
         code.cmp(qword[pointer], vaddr);

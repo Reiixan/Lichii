@@ -2116,6 +2116,8 @@ Result KPageTableBase::SetProcessMemoryPermission(KProcessAddress addr, size_t s
         for (const auto& block : pg) {
             StoreDataCache(GetHeapVirtualPointer(m_system.Kernel(), block.GetAddress()), block.GetSize());
         }
+    }
+    if (was_x || is_x) {
         InvalidateInstructionCache(m_system.Kernel(), this, addr, size);
     }
 

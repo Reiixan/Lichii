@@ -166,6 +166,10 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             }
             // Perform call.
             Svc::Call(system, interface->GetSvcNumber());
+            if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
+                &kernel.CurrentPhysicalCore() == this) {
+                continue;
+            }
             return;
         }
 
@@ -185,9 +189,19 @@ void PhysicalCore::LoadContext(const KThread* thread) {
 
     auto* interface = process->GetArmInterface(m_core_index);
     if (interface) {
+        const u64 thread_id = thread->GetThreadId();
+        const u64 context_gen = thread->GetContextGen();
+        if (m_loaded_thread == thread && m_loaded_process == process &&
+            m_loaded_thread_id == thread_id && m_loaded_context_gen == context_gen) {
+            return;
+        }
         interface->SetContext(thread->GetContext());
         interface->SetTpidrroEl0(GetInteger(thread->GetTlsAddress()));
         interface->SetWatchpointArray(&process->GetWatchpoints());
+        m_loaded_thread = thread;
+        m_loaded_process = process;
+        m_loaded_thread_id = thread_id;
+        m_loaded_context_gen = context_gen;
     }
 }
 
@@ -205,6 +219,10 @@ void PhysicalCore::SaveContext(KThread* thread) const {
     auto* interface = process->GetArmInterface(m_core_index);
     if (interface) {
         interface->GetContext(thread->GetContext());
+        m_loaded_thread = thread;
+        m_loaded_process = process;
+        m_loaded_thread_id = thread->GetThreadId();
+        m_loaded_context_gen = thread->GetContextGen();
     }
 }
 
@@ -267,7 +285,9 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     }
     if (!polled) {
         std::unique_lock lk{m_guard};
+        m_is_sleeping_on_cv = true;
         m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
+        m_is_sleeping_on_cv = false;
         // Under m_guard, as Interrupt writes it: no later interrupt can replace it yet.
         interrupt_time = m_interrupt_time.load(std::memory_order_relaxed);
     }
@@ -328,31 +348,33 @@ bool PhysicalCore::IsInterrupted() const {
 }
 
 void PhysicalCore::Interrupt() {
-    // Lock core context.
-    std::scoped_lock lk{m_guard};
+    bool notify_cv = false;
+    {
+        // Lock core context.
+        std::scoped_lock lk{m_guard};
 
-    // Load members.
-    auto* arm_interface = m_arm_interface;
-    auto* thread = m_current_thread;
+        // Load members.
+        auto* arm_interface = m_arm_interface;
+        auto* thread = m_current_thread;
 
-    if (m_idle_stats) {
-        m_interrupt_time.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                               std::memory_order_relaxed);
+        if (m_idle_stats) {
+            m_interrupt_time.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                   std::memory_order_relaxed);
+        }
+
+        // Add interrupt flag.
+        m_is_interrupted = true;
+        notify_cv = m_is_sleeping_on_cv;
+
+        // If a thread is running, interrupt the CPU while holding m_guard.
+        if (arm_interface != nullptr) {
+            arm_interface->SignalInterrupt(thread);
+        }
     }
 
-    // Add interrupt flag.
-    m_is_interrupted = true;
-
-    // Interrupt ourselves.
-    m_on_interrupt.notify_one();
-
-    // If there is no thread running, we are done.
-    if (arm_interface == nullptr) {
-        return;
+    if (notify_cv) {
+        m_on_interrupt.notify_one();
     }
-
-    // Interrupt the CPU.
-    arm_interface->SignalInterrupt(thread);
 }
 
 void PhysicalCore::ClearInterrupt() {

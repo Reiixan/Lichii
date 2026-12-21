@@ -65,6 +65,7 @@ public:
     ~ConfigureProfileManager() override;
 
     void ApplyConfiguration();
+    QWidget* CreateSwitcher(std::function<void()> manage);
 
     QStandardItemModel* Model() const {
         return item_model;

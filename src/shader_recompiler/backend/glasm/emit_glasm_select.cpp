@@ -57,9 +57,10 @@ void EmitSelectF32(EmitContext& ctx, IR::Inst& inst, ScalarS32 cond, ScalarS32 t
     ctx.Add("CMP.S {},{},{},{};", inst, cond, true_value, false_value);
 }
 
-void EmitSelectF64([[maybe_unused]] EmitContext& ctx, [[maybe_unused]] ScalarS32 cond,
-                   [[maybe_unused]] Register true_value, [[maybe_unused]] Register false_value) {
-    throw NotImplementedException("GLASM instruction");
+void EmitSelectF64(EmitContext& ctx, IR::Inst& inst, ScalarS32 cond, Register true_value,
+                   Register false_value) {
+    // A double lives in a 64-bit register like a 64-bit integer: move its bits unchanged.
+    EmitSelectU64(ctx, inst, cond, true_value, false_value);
 }
 
 } // namespace Shader::Backend::GLASM

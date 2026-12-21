@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <utility>
 #include <vector>
 #include "common/common_types.h"
 #include "core/memory/dmnt_cheat_types.h"
@@ -40,9 +41,12 @@ public:
     void ResumeProcess() override;
     void DebugLog(u8 id, u64 value) override;
     void CommandLog(std::string_view data) override;
+    bool IsCommandLogEnabled() const override;
+    void FlushInvalidations() override;
 
 private:
     bool IsAddressInRange(VAddr address) const;
+    bool MayContainCode(VAddr address, u64 size) const;
 
     Kernel::KProcess* GetProcess() const;
 
@@ -50,6 +54,8 @@ private:
     Core::System& system;
     mutable Kernel::KProcess* cached_process{};
     mutable u64 cached_process_id{};
+    mutable MemoryRegionExtents cached_code_extents{};
+    std::vector<std::pair<VAddr, VAddr>> pending_icache_invalidations;
 };
 
 // Intermediary class that parses a text file or other disk format for storing cheats into a

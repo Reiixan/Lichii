@@ -141,6 +141,16 @@ public:
         return cycle_count;
     }
 
+    static constexpr u8 FlagHasPolyfill = 1U << 0;
+    static constexpr u8 FlagHasDcOp = 1U << 1;
+
+    inline bool HasPolyfill() const noexcept {
+        return (ir_flags & FlagHasPolyfill) != 0;
+    }
+    inline bool HasDcOp() const noexcept {
+        return (ir_flags & FlagHasDcOp) != 0;
+    }
+
     /// "Hot cache" for small blocks so we don't call global allocator
     boost::container::static_vector<Inst, 30> inlined_inst;
     /// List of instructions in this block.
@@ -155,6 +165,10 @@ public:
     LocationDescriptor end_location;
     /// Conditional to pass in order to execute this block
     Cond cond = Cond::AL;
+    /// Active slab index in `pooled_inst` (slabs are kept across Reset to avoid heap churn).
+    u16 pooled_slab_idx = 0;
+    /// Bitmask of rare opcodes emitted into this block (FlagHasPolyfill / FlagHasDcOp).
+    u8 ir_flags = 0;
     /// Terminal instruction of this block.
     Term::Terminal terminal = std::monostate{};
     /// Number of cycles this block takes to execute if the conditional fails.

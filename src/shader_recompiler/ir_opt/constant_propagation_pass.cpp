@@ -1037,6 +1037,16 @@ void FoldSMax32(IR::Block& block, IR::Inst& inst) {
         }
     }
 }
+// A bank computed from a register (LDC's segmented mode adds the register's high half to the
+// encoded bank) becomes an immediate here. Every later pass and backend indexes arrays of 18
+// constant buffers with it, so a bank past the last is refused while it is folded.
+void CheckConstBufferBinding(const IR::Inst& inst) {
+    const IR::Value binding{inst.Arg(0)};
+    if (binding.IsImmediate() && binding.U32() >= 18) {
+        throw NotImplementedException("Out of bounds constant buffer binding {}", binding.U32());
+    }
+}
+
 void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::GetRegister:
@@ -1213,8 +1223,16 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
                                     IR::Opcode::CompositeInsertF16x4);
     case IR::Opcode::FSwizzleAdd:
         return FoldFSwizzleAdd(block, inst);
+    case IR::Opcode::GetCbufU8:
+    case IR::Opcode::GetCbufS8:
+    case IR::Opcode::GetCbufU16:
+    case IR::Opcode::GetCbufS16:
+    case IR::Opcode::GetCbufU32x2:
+        CheckConstBufferBinding(inst);
+        break;
     case IR::Opcode::GetCbufF32:
     case IR::Opcode::GetCbufU32:
+        CheckConstBufferBinding(inst);
         if (env.HasHLEMacroState()) {
             FoldConstBuffer(env, block, inst);
         }

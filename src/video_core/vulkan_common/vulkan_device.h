@@ -237,6 +237,30 @@ enum class FormatType { Linear, Optimal, Buffer };
 /// Subgroup size of the guest emulated hardware (Nvidia has 32 threads per subgroup).
 const u32 GuestWarpSize = 32;
 
+/// The most push descriptors Lichii puts in one set on MoltenVK.
+///
+/// MoltenVK reports maxPushDescriptors as maxPerStageResources (287 on Apple GPUs: 31 buffers and
+/// 256 textures), but it binds a push descriptor set one Metal slot per descriptor, and a stage has
+/// 31 buffer slots. MoltenVK takes slot 0 for push constants, and slots from the top for itself: 4
+/// implicit buffers in compute (27 to 30); in graphics, vertex buffers from slot 30 down and up to 8
+/// implicit buffers below them. A set within the reported limit can then need slots that do not
+/// exist, and its pipeline fails ("goes above the limit 31", KhronosGroup/MoltenVK#2908).
+///
+/// The limit counts every descriptor and only buffers take buffer slots, so 16 holds a push set to
+/// 16 buffer slots: a compute stage keeps 10 slots spare, and a graphics stage fits 6 vertex buffers
+/// with all 8 implicit buffers in use (1 + 16 + 6 + 8 = 31). One limit covers both kinds of pipeline,
+/// and a larger one would fit compute but take the slots graphics needs for vertex buffers.
+/// Ryujinx's MoltenVK fork reported the same 16 (a MoltenVK patch, lost in later versions).
+constexpr u32 MoltenVKMaxPushDescriptors = 16;
+
+/// The maxPushDescriptors Lichii uses for a driver that reports `reported`.
+[[nodiscard]] constexpr u32 UsableMaxPushDescriptors(VkDriverId driver_id, u32 reported) noexcept {
+    if (driver_id == VK_DRIVER_ID_MOLTENVK && reported > MoltenVKMaxPushDescriptors) {
+        return MoltenVKMaxPushDescriptors;
+    }
+    return reported;
+}
+
 enum class NvidiaArchitecture {
     Arch_KeplerOrOlder,
     Arch_Maxwell,
@@ -797,6 +821,13 @@ FN_MAX_LIMIT_LIST
         return cooperative_hmma_8x8x8;
     }
 
+    /// Returns true if the guest's HMMA can run through shared memory as one transposed 8x16x16
+    /// cooperative matrix product of 16-bit floats, with compute subgroups forced to the guest's
+    /// 32 lanes.
+    bool IsCooperativeHmma8x16x16Supported() const {
+        return cooperative_hmma_8x16x16;
+    }
+
     /// Returns true if the device supports VK_KHR_shader_maximal_reconvergence.
     bool IsKhrShaderMaximalReconvergenceSupported() const {
         return extensions.shader_maximal_reconvergence &&
@@ -1233,6 +1264,12 @@ FN_MAX_LIMIT_LIST
     /// GetDeviceMemoryBudget() before the cap an integrated GPU gets: the heap's own budget.
     u64 GetDeviceHeapMemoryBudget() const;
 
+    /// Whether GetDeviceMemoryBudget() caps the heap's budget to the share an integrated GPU
+    /// gets. Elsewhere the two are the same figure, though two reads of it may differ.
+    bool CapsDeviceMemoryBudget() const {
+        return is_integrated && !IsMoltenVK();
+    }
+
     /// Memory the allocator holds from the driver in the main device-local heap but has no
     /// allocation in (the unused part of its blocks). GetDeviceMemoryUsage() does not count it,
     /// yet the driver does: with the heap at its budget it is not available to new images.
@@ -1387,6 +1424,17 @@ FN_MAX_LIMIT_LIST
     /// one too through Mesa's shader cache, unless it is disabled. On MoltenVK, Metal's own shader
     /// cache keeps what its compiler built, and a VkPipelineCache costs far more than it saves.
     bool DriverCachesPipelines() const noexcept;
+
+    /// Apple's PCI vendor ID, which its own GPUs report (not Intel or AMD GPUs in a Mac).
+    static constexpr u32 VendorApple = 0x106B;
+
+    /// Whether the GPU pays for a render pass's area even where nothing is drawn: Apple's GPUs
+    /// through MoltenVK. Narrower than IsTiler on purpose: only measured there (a 1x1 draw in a
+    /// 32768x32768 pass, 2.7 ms on an M6), and the other tilers' drivers may bound the area
+    /// themselves.
+    bool HasRenderAreaCost() const noexcept {
+        return IsMoltenVK() && GetVendorID() == VendorApple;
+    }
 
     bool IsMoltenVK() const noexcept {
         return properties.driver.driverID == VK_DRIVER_ID_MOLTENVK;
@@ -1548,6 +1596,7 @@ private:
     bool cooperative_hmma_16x8x16{};           ///< HMMA runs on the guest's matrix shape.
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.
     bool cooperative_hmma_8x8x8{};             ///< HMMA runs on 8x8x8 matrices.
+    bool cooperative_hmma_8x16x16{};           ///< HMMA runs on transposed 8x16x16 products.
     bool fp8_matrix_shapes{}; ///< 16x16x16 FP16 and FP8 matrices with FP32 results (fsr4-vk).
     bool is_integrated{};                      ///< Is GPU an iGPU.
     bool is_virtual{};                         ///< Is GPU a virtual GPU.

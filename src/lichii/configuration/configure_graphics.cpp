@@ -261,6 +261,12 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             continue;
         }
 #endif
+#ifndef _WIN32
+        // GPU priority is a Windows scheduling control; elsewhere the engine leaves it alone.
+        if (setting->Id() == Settings::values.frame_gen_flyhigh_gpu_priority.Id()) {
+            continue;
+        }
+#endif
 
         ConfigurationShared::Widget* widget = [&]() {
             if (setting->Id() == Settings::values.hdr_reference_white.Id() ||
@@ -459,7 +465,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         const auto update_visible = [=] {
             const bool on = frame_gen_checkbox->isChecked();
             const bool flyhigh = chosen(Settings::FrameGenType::FlyHigh);
-            const std::array<std::pair<u32, bool>, 7> shown{{
+            const std::array<std::pair<u32, bool>, 9> shown{{
                 {Settings::values.frame_gen_type.Id(), on},
                 {Settings::values.frame_gen_multiplier.Id(), on},
                 {Settings::values.frame_gen_target_rate.Id(), on},
@@ -467,6 +473,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                 {Settings::values.frame_gen_flow_scale.Id(), on && !flyhigh},
                 {Settings::values.frame_gen_queue_target.Id(), on},
                 {Settings::values.frame_gen_flyhigh_protect_hud.Id(), on && flyhigh},
+                {Settings::values.frame_gen_flyhigh_precise_motion.Id(), on && flyhigh},
+                {Settings::values.frame_gen_flyhigh_gpu_priority.Id(), on && flyhigh},
             }};
             for (const auto& [id, visible] : shown) {
                 if (const auto it = hold_graphics.find(id); it != hold_graphics.end()) {

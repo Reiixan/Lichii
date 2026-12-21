@@ -7,7 +7,9 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 
 #include "common/assert.h"
@@ -40,8 +42,6 @@
 
 namespace FileSys {
 namespace {
-
-constexpr u32 SINGLE_BYTE_MODULUS = 0x100;
 
 constexpr std::array<const char*, 14> EXEFS_FILE_NAMES{
     "main",    "main.npdm", "rtld",    "sdk",     "subsdk0", "subsdk1", "subsdk2",
@@ -207,10 +207,12 @@ constexpr std::array<u8, 148> WATER_STEPS_ROUTINE{
 // restart (#716, #1092). So above 60 fps FPS Unlock runs the sound manager job (main+0x415300,
 // phase in w2; phase 0 reads the step and updates the engine, phase 1 follows) at 60 Hz: its entry
 // goes to SOUND_GATE, which in phase 0 adds the step to an accumulator (timer state + 0xA0) and
-// runs the job only once a whole step has built up, else returns; the other phases follow that
+// runs the job only once a whole step has built up. The other phases follow that
 // frame's decision (flag at state + 0xA4). At 60 fps and below it runs every frame as before. The
 // job's step load (main+0x415334) goes to SOUND_FEED, max(step, 1.0), so the engine always gets
 // whole steps and sound still follows real time.
+// Skipping BGM updates with the full job breaks music transitions (#2036, #2049). The two wait
+// branches (main+0x3C46854 and main+0x3C46878) enter SOUND_BGM_ENTRY to run just Bgm/BgmSub.
 constexpr std::array<u8, 4> SOUND_ENTRY_ORIGINAL{0x7F, 0x23, 0x03, 0xD5}; // pacibsp
 constexpr std::array<u8, 4> SOUND_ENTRY_BRANCH{0x40, 0xC5, 0xE0, 0x14};   // b main+0x3C46800
 constexpr std::array<u8, 4> SOUND_STEP_ORIGINAL{0x00, 0x11, 0x40, 0xBD};  // ldr s0, [x8, #0x10]
@@ -219,10 +221,10 @@ constexpr std::array<u8, 4> SOUND_STEP_CALL{0xD3, 0xC3, 0xE0, 0x94};      // bl 
 // ldr x9, [x9] ; ldr s16, [x9, #0x10] ; fmov s17, #1.0 ; fcmp s16, s17 ; b.ge every_frame ;
 // ldr s18, [x16] ; fadd s18, s18, s16 ; fcmp s18, s17 ; b.lt wait ; fsub s18, s18, s17 ;
 // str s18, [x16] ; mov w9, #1 ; str w9, [x16, #4] ; b run ;
-// wait: str s18, [x16] ; str wzr, [x16, #4] ; ret ;
+// wait: str s18, [x16] ; str wzr, [x16, #4] ; b SOUND_BGM_ENTRY ;
 // every_frame: nop (a remainder built up below a whole step carries over) ; mov w9, #1 ;
 // str w9, [x16, #4] ; b run ;
-// other: ldr w9, [x16, #4] ; cbz w9, skip ; run: pacibsp ; b main+0x415304 ; skip: ret
+// other: ldr w9, [x16, #4] ; cbz w9, skip ; run: pacibsp ; b main+0x415304 ; skip: b SOUND_BGM_ENTRY
 // x9, x16 and s16-s18 are free at the job's entry.
 constexpr std::array<u8, 124> SOUND_GATE{
     0xD0, 0x92, 0x00, 0xB0, 0x10, 0x82, 0x3A, 0x91, 0x02, 0x03, 0x00, 0x35, 0xC9, 0x81, 0x00, 0x90,
@@ -230,14 +232,63 @@ constexpr std::array<u8, 124> SOUND_GATE{
     0x00, 0x22, 0x31, 0x1E, 0xAA, 0x01, 0x00, 0x54, 0x12, 0x02, 0x40, 0xBD, 0x52, 0x2A, 0x30, 0x1E,
     0x40, 0x22, 0x31, 0x1E, 0xCB, 0x00, 0x00, 0x54, 0x52, 0x3A, 0x31, 0x1E, 0x12, 0x02, 0x00, 0xBD,
     0x29, 0x00, 0x80, 0x52, 0x09, 0x06, 0x00, 0xB9, 0x0A, 0x00, 0x00, 0x14, 0x12, 0x02, 0x00, 0xBD,
-    0x1F, 0x06, 0x00, 0xB9, 0xC0, 0x03, 0x5F, 0xD6, 0x1F, 0x20, 0x03, 0xD5, 0x29, 0x00, 0x80, 0x52,
+    0x1F, 0x06, 0x00, 0xB9, 0xD4, 0xE6, 0x6C, 0x17, 0x1F, 0x20, 0x03, 0xD5, 0x29, 0x00, 0x80, 0x52,
     0x09, 0x06, 0x00, 0xB9, 0x03, 0x00, 0x00, 0x14, 0x09, 0x06, 0x40, 0xB9, 0x69, 0x00, 0x00, 0x34,
-    0x7F, 0x23, 0x03, 0xD5, 0xA4, 0x3A, 0x1F, 0x17, 0xC0, 0x03, 0x5F, 0xD6,
+    0x7F, 0x23, 0x03, 0xD5, 0xA4, 0x3A, 0x1F, 0x17, 0xCB, 0xE6, 0x6C, 0x17,
 };
 // ldr s0, [x8, #0x10] ; fmov s16, #1.0 ; fmaxnm s0, s0, s16 ; ret
 constexpr std::array<u8, 16> SOUND_FEED{
     0x00, 0x11, 0x40, 0xBD, 0x10, 0x10, 0x2E, 0x1E, 0x00, 0x68, 0x30, 0x1E, 0xC0, 0x03, 0x5F, 0xD6,
 };
+
+// Port of Fritchii's ac52b42c80 to zero-filled slots between game functions. Use the raw step
+// through the original callbacks. Scan S+0xE0/+0xE8 for Bgm in phase 0 or S+0xF0/+0xF8 for BgmSub
+// in phase 1, where S = *[main+0x4E84E08]. As in the game's loops (main+0x415878 and main+0x4154B0),
+// call vf+0x28 with flags & 1, reload the list, then call vf+0x30 only with bit 0 clear.
+constexpr size_t SOUND_BGM_ENTRY_OFFSET = 0x17803A4;
+constexpr std::array<u8, 28> SOUND_BGM_ENTRY{
+    0x5F, 0x04, 0x00, 0x71, 0xA8, 0x00, 0x00, 0x54, // cmp w2, #1; b.hi ret
+    0x28, 0xB8, 0x01, 0x90, 0x08, 0x05, 0x47, 0xF9, // adrp x8, #0x4e84000; ldr x8, [x8, #0xe08]
+    0x48, 0x00, 0x00, 0xB4, 0x2B, 0x01, 0x00, 0x14, // cbz x8, ret; b select
+    0xC0, 0x03, 0x5F, 0xD6,                         // ret (LR is still unsigned)
+};
+constexpr std::array<u8, 24> SOUND_BGM_SELECT{
+    0x08, 0x51, 0x22, 0x8B, 0xA9, 0xA2, 0x01, 0xF0, // add x8, x8, w2, uxtw #4; adrp x9, #0x4bd7000
+    0x2A, 0xE1, 0x20, 0xD1, 0x29, 0x01, 0x21, 0x91, // sub x10, x9, #0x838; add x9, x9, #0x840
+    0x49, 0x31, 0x89, 0x9A, 0x13, 0x00, 0x00, 0x14, // csel x9, x10, x9, lo (Bgm); b frame
+};
+constexpr std::array<u8, 28> SOUND_BGM_FRAME{
+    0x7F, 0x23, 0x03, 0xD5, 0xFD, 0x7B, 0xBC, 0xA9, // pacibsp; stp x29, x30, [sp, #-0x40]!
+    0xF3, 0x53, 0x01, 0xA9, 0xF5, 0x5B, 0x02, 0xA9, // stp x19, x20, [sp, #0x10]; stp x21, x22, [sp, #0x20]
+    0xF7, 0x1B, 0x00, 0xF9, 0xFD, 0x03, 0x00, 0x91, // str x23, [sp, #0x30]; mov x29, sp
+    0x82, 0x00, 0x00, 0x14,                         // b list
+};
+constexpr std::array<u8, 28> SOUND_BGM_LIST{
+    0xF3, 0x03, 0x08, 0xAA, 0xF4, 0x03, 0x09, 0xAA, // mov x19, x8; mov x20, x9
+    0x17, 0x05, 0x80, 0x52, 0x76, 0xE2, 0x40, 0xB9, // mov w23, #0x28; reload: ldr w22, [x19, #0xe0]
+    0xD6, 0x2A, 0x00, 0x34, 0x75, 0x76, 0x40, 0xF9, // cbz w22, restore; ldr x21, [x19, #0xe8]
+    0x9A, 0x00, 0x00, 0x14,                         // b scan
+};
+constexpr std::array<u8, 28> SOUND_BGM_SCAN{
+    0xA0, 0x86, 0x40, 0xF8, 0x08, 0x00, 0x40, 0xF9, // ldr x0, [x21], #8; ldr x8, [x0]
+    0x1F, 0x01, 0x14, 0xEB, 0x21, 0x0A, 0x00, 0x54, // cmp x8, x20; b.ne advance
+    0x01, 0x60, 0x40, 0x39, 0x21, 0x00, 0x00, 0x12, // ldrb w1, [x0, #0x18]; and w1, w1, #1
+    0x4A, 0x00, 0x00, 0x14,                         // b call
+};
+constexpr std::array<u8, 28> SOUND_BGM_CALL{
+    0x3F, 0x10, 0x57, 0x6A, 0x61, 0x00, 0x00, 0x54, // tst w1, w23, lsr #4; b.ne advance (only +0x30 can skip)
+    0x08, 0x69, 0x77, 0xF8, 0x00, 0x01, 0x3F, 0xD6, // ldr x8, [x8, x23]; blr x8
+    0xD6, 0x06, 0x00, 0x71, 0x61, 0xF5, 0xFF, 0x54, // advance: subs w22, w22, #1; b.ne scan
+    0x62, 0x00, 0x00, 0x14,                         // b next
+};
+constexpr std::array<u8, 28> SOUND_BGM_NEXT{
+    0xF7, 0x22, 0x00, 0x11, 0x57, 0xD5, 0x1F, 0x36, // add w23, w23, #8; tbz w23, #3, reload (0x30)
+    0xF7, 0x1B, 0x40, 0xF9, 0xF5, 0x5B, 0x42, 0xA9, // restore: ldr x23, [sp, #0x30]; ldp x21, x22, [sp, #0x20]
+    0xF3, 0x53, 0x41, 0xA9, 0xFD, 0x7B, 0xC4, 0xA8, // ldp x19, x20, [sp, #0x10]; ldp x29, x30, [sp], #0x40
+    0xFF, 0x0F, 0x5F, 0xD6,                         // retab
+};
+constexpr std::array<u8, 28> SOUND_BGM_PADDING{};
+
 constexpr std::array DYNAMIC_FPS_RECORDS{
     BuiltinPatchRecord{0x6E6CC4, DYNAMIC_FPS_CALL, DYNAMIC_FPS_ORIGINAL},
     BuiltinPatchRecord{0x3C46200, DYNAMIC_FPS_ROUTINE, {}, true},
@@ -501,7 +552,16 @@ constexpr std::array FPS_UNLOCK_RECORDS{
     BuiltinPatchRecord{0x2C2208C, CLOTH_DT_CALL_D, CLOTH_DT_ORIGINAL_D},
     BuiltinPatchRecord{0x3C46B00, CLOTH_DT_ROUTINE_S0, {}, true},
     BuiltinPatchRecord{0x3C46B30, CLOTH_DT_ROUTINE_S2, {}, true},
+    BuiltinPatchRecord{SOUND_BGM_ENTRY_OFFSET, SOUND_BGM_ENTRY, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780864, SOUND_BGM_SELECT,
+                       std::span{SOUND_BGM_PADDING}.first(SOUND_BGM_SELECT.size())},
+    BuiltinPatchRecord{0x17808C4, SOUND_BGM_FRAME, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780AE4, SOUND_BGM_LIST, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780D64, SOUND_BGM_SCAN, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780EA4, SOUND_BGM_CALL, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1781044, SOUND_BGM_NEXT, SOUND_BGM_PADDING},
 };
+constexpr auto SOUND_BGM_RECORDS = std::span{FPS_UNLOCK_RECORDS}.last<7>();
 
 // Convert 2 * step to game seconds. Short steps keep a per-clock fraction (x19+0x3c);
 // all other amounts retain the retail conversion, including the ordinary 60 FPS case.
@@ -629,6 +689,58 @@ constexpr std::array WONDER_60FPS_RECORDS{
     BuiltinPatchRecord{0x1BBFB0, WONDER_RATE_60, WONDER_RATE_DIVIDE},
     BuiltinPatchRecord{0x1BBFCC, WONDER_INTERVAL_1, WONDER_INTERVAL_LOAD},
     BuiltinPatchRecord{0x1BC04C, WONDER_RATE_60, WONDER_FALLBACK_LOAD},
+};
+
+// TotK Switch 2 Edition steps its world by whole vsyncs: s8 = 60 / rate * coefficient at
+// main+0x358468 and the global ratio 60 / rate * 0.5 at main+0x2C1DCFC, so above 60 fps it runs
+// fast. The step cave measures each frame with CNTPCT (clamped to 1/240-1/15 s, a gap over 0.25 s
+// keeping the last step, a quarter of each new sample added to the step) and gives both sites
+// the frame's real time in vsyncs; the first frame keeps the game's step. Both caves keep every
+// register and the flags. The sites are the TotK NS2E Recomp's totk.frameStep and
+// totk.globalRatio (TotK Recomp's set "realtime"). Source: the caves' assembly, linked at
+// main+0x2C9B3A0 (the zero padding after .text) with the step state at main+0x3C2AF00 (the last
+// BSS page, past the game's own BSS end at main+0x3C2A0A8).
+constexpr std::array<u8, 204> TOTK_FPS_STEP_CAVE{
+    0xE9, 0x2B, 0xBC, 0xA9, 0xEB, 0x33, 0x01, 0xA9, 0xE2, 0x0F, 0x02, 0x6D, 0xE4, 0x1B, 0x00,
+    0xFD, 0x0C, 0x42, 0x3B, 0xD5, 0x29, 0xE0, 0x3B, 0xD5, 0x6A, 0x7C, 0x00, 0xF0, 0x4A, 0x01,
+    0x3C, 0x91, 0x4B, 0x01, 0x40, 0xF9, 0x49, 0x01, 0x00, 0xF9, 0x8B, 0x03, 0x00, 0xB4, 0x2B,
+    0x01, 0x0B, 0xCB, 0x62, 0x01, 0x63, 0x9E, 0x0B, 0xE0, 0x3B, 0xD5, 0x63, 0x01, 0x63, 0x9E,
+    0x42, 0x18, 0x63, 0x1E, 0x42, 0x40, 0x62, 0x1E, 0x83, 0x03, 0x00, 0x1C, 0x40, 0x20, 0x23,
+    0x1E, 0xCC, 0x01, 0x00, 0x54, 0x43, 0x03, 0x00, 0x1C, 0x42, 0x68, 0x23, 0x1E, 0x23, 0x03,
+    0x00, 0x1C, 0x42, 0x78, 0x23, 0x1E, 0x03, 0x03, 0x00, 0x1C, 0x42, 0x08, 0x23, 0x1E, 0x43,
+    0x09, 0x40, 0xBD, 0x68, 0x20, 0x20, 0x1E, 0x80, 0x00, 0x00, 0x54, 0x42, 0x38, 0x23, 0x1E,
+    0x64, 0x02, 0x00, 0x1C, 0x42, 0x0C, 0x04, 0x1F, 0x42, 0x09, 0x00, 0xBD, 0x42, 0x09, 0x40,
+    0xBD, 0x48, 0x20, 0x20, 0x1E, 0x60, 0x00, 0x00, 0x54, 0x28, 0x08, 0x22, 0x1E, 0x02, 0x00,
+    0x00, 0x14, 0x08, 0x08, 0x21, 0x1E, 0x0C, 0x42, 0x1B, 0xD5, 0xE4, 0x1B, 0x40, 0xFD, 0xE2,
+    0x0F, 0x42, 0x6D, 0xEB, 0x33, 0x41, 0xA9, 0xE9, 0x2B, 0xC4, 0xA8, 0x06, 0x00, 0x00, 0x14,
+    0x00, 0x00, 0x80, 0x3E, 0x89, 0x88, 0x88, 0x3B, 0x89, 0x88, 0x88, 0x3D, 0x00, 0x00, 0x70,
+    0x42, 0x00, 0x00, 0x80, 0x3E, 0x1F, 0x20, 0x03, 0xD5
+};
+constexpr std::array<u8, 60> TOTK_FPS_RATIO_CAVE{
+    0xEA, 0x2F, 0xBE, 0xA9, 0xE2, 0x0B, 0x00, 0xFD, 0x0B, 0x42, 0x3B, 0xD5, 0x6A, 0x7C, 0x00,
+    0xF0, 0x4A, 0x01, 0x3C, 0x91, 0x42, 0x09, 0x40, 0xBD, 0x48, 0x20, 0x20, 0x1E, 0x60, 0x00,
+    0x00, 0x54, 0x20, 0x08, 0x22, 0x1E, 0x02, 0x00, 0x00, 0x14, 0x00, 0x08, 0x21, 0x1E, 0x0B,
+    0x42, 0x1B, 0xD5, 0xE2, 0x0B, 0x40, 0xFD, 0xEA, 0x2F, 0xC2, 0xA8, 0x1F, 0x20, 0x03, 0xD5
+};
+// fmul s8, s0, s1 ; tbz w9, #1 (main+0x358468), and fmul s0, s0, s1 ; str s0, [x8] (main+0x2C1DCFC).
+constexpr std::array<u8, 8> TOTK_FPS_STEP_SITE{0x08, 0x08, 0x21, 0x1E, 0xE9, 0x28, 0x08, 0x36};
+constexpr std::array<u8, 8> TOTK_FPS_RATIO_SITE{0x00, 0x08, 0x21, 0x1E, 0x00, 0x01, 0x00, 0xBD};
+constexpr std::array TOTK_FPS_HOOKS{
+    BuiltinPatchHook{"frame step", 0x3583C0, 0x200, TOTK_FPS_STEP_SITE, 0x2C9B3A0,
+                     TOTK_FPS_STEP_CAVE},
+    BuiltinPatchHook{"global ratio", 0x2C1DC98, 0x100, TOTK_FPS_RATIO_SITE, 0x2C9B470,
+                     TOTK_FPS_RATIO_CAVE},
+};
+// Above 60 fps a frame's step can be below FLT_EPSILON's worth of the equipment switch cooldown,
+// which the player update steps only while it is above FLT_EPSILON (TotK Recomp issue #18): its
+// floor becomes 0 (movi v1.2s, #0x34, lsl #24 -> movi d1, #0 at main+0x573158).
+constexpr std::array<u8, 4> TOTK_COOLDOWN_EPSILON{0x81, 0x66, 0x01, 0x0F};
+constexpr std::array<u8, 4> TOTK_COOLDOWN_ZERO{0x01, 0xE4, 0x00, 0x2F};
+constexpr std::array TOTK_FPS_RECORDS{
+    BuiltinPatchRecord{0x573158, TOTK_COOLDOWN_ZERO, TOTK_COOLDOWN_EPSILON},
+};
+constexpr std::array TOTK_FPS_STATES{
+    BuiltinPatchState{0x3C2AF00, 0x10},
 };
 
 // Convert elapsed time to 60 Hz steps. Short steps keep a per-web fraction (x19+0x8f8).
@@ -906,7 +1018,48 @@ constexpr std::array BUILTIN_PATCHES{
                        "plays slow frames in slow motion; turn this off for the game's own 30 FPS "
                        "mode. Restart the game to apply.",
     },
+    BuiltinPatch{
+        .name = FPS_UNLOCK_NAME,
+        .title_id = 0x0400F2C0115B6001,
+        .module = "main",
+        .build_id = "6FC84352F8FF29908D3E708F11BE183A9593C8E6",
+        .records = TOTK_FPS_RECORDS,
+        .states = TOTK_FPS_STATES,
+        .hooks = TOTK_FPS_HOOKS,
+        .unlocks_frame_rate = true,
+        .description = "Steps the game by each frame's real time, so it keeps its speed at any "
+                       "frame rate. Set the frame rate limit (Switch 2) to the frame rate you "
+                       "want; 60 Hz keeps the game's own pacing. Restart the game to apply.",
+    },
 };
+
+static_assert([] {
+    for (const auto& cave : SOUND_BGM_RECORDS) {
+        if (cave.original.size() != cave.bytes.size() ||
+            cave.module_offset < SOUND_BGM_ENTRY_OFFSET ||
+            cave.module_offset + cave.bytes.size() > 0x1781060) {
+            return false;
+        }
+        const auto overlaps = [&](size_t offset, size_t size) {
+            return offset < cave.module_offset + cave.bytes.size() &&
+                   cave.module_offset < offset + size;
+        };
+        for (const auto& patch : BUILTIN_PATCHES) {
+            for (const auto& record : patch.records) {
+                if (&record != &cave && overlaps(record.module_offset, record.bytes.size())) {
+                    return false;
+                }
+            }
+            for (const auto& hook : patch.hooks) {
+                if (overlaps(hook.cave_offset, hook.cave.size()) ||
+                    overlaps(hook.function_offset, hook.function_size)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}());
 
 bool IsBuiltinEnabled(const BuiltinPatch& patch, std::span<const std::string> disabled) {
     if (patch.off_by_default) {
@@ -938,24 +1091,8 @@ std::vector<std::string> StoredDisabledAddons(u64 title_id, std::vector<std::str
 
 namespace {
 
-enum class TitleVersionFormat : u8 {
-    ThreeElements, ///< vX.Y.Z
-    FourElements,  ///< vX.Y.Z.W
-};
-
-std::string FormatTitleVersion(u32 version,
-                               TitleVersionFormat format = TitleVersionFormat::ThreeElements) {
-    std::array<u8, sizeof(u32)> bytes{};
-    bytes[0] = static_cast<u8>(version % SINGLE_BYTE_MODULUS);
-    for (std::size_t i = 1; i < bytes.size(); ++i) {
-        version /= SINGLE_BYTE_MODULUS;
-        bytes[i] = static_cast<u8>(version % SINGLE_BYTE_MODULUS);
-    }
-
-    if (format == TitleVersionFormat::FourElements) {
-        return fmt::format("v{}.{}.{}.{}", bytes[3], bytes[2], bytes[1], bytes[0]);
-    }
-    return fmt::format("v{}.{}.{}", bytes[3], bytes[2], bytes[1]);
+std::string FormatTitleVersion(u32 version) {
+    return version != 0 ? fmt::format("v{}", version) : std::string{};
 }
 
 // Returns a directory with name matching name case-insensitive. Returns nullptr if directory
@@ -1163,133 +1300,71 @@ std::vector<std::string> PatchManager::GetDisabledAddons() const {
     return disabled;
 }
 
-std::unique_ptr<NCA> PatchManager::GetEnabledUpdate(
+struct PatchManager::SelectedUpdate {
+    const ContentProvider* provider{};
+    u64 title_id{};
+    std::optional<ExternalUpdateEntry> entry;
+
+    VirtualFile Read(ContentRecordType type) const {
+        return entry ? entry->files[static_cast<size_t>(type)]
+                     : provider->GetEntryRaw(title_id, type);
+    }
+
+    std::optional<u32> NumericVersion() const {
+        return entry ? std::optional{entry->version} : provider->GetEntryVersion(title_id);
+    }
+};
+
+std::optional<PatchManager::SelectedUpdate> PatchManager::SelectUpdate(
     const std::vector<std::string>& disabled) const {
-    bool update_disabled = true;
-    std::optional<u32> enabled_version;
-    bool checked_external = false;
-    bool checked_manual = false;
-
-    const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
+    if (std::ranges::find(disabled, "Update") != disabled.end()) {
+        return std::nullopt;
+    }
     const auto update_tid = GetUpdateTitleID(title_id);
-
-    if (content_union) {
-        // First, check ExternalContentProvider
-        const auto* external_provider = content_union->GetExternalProvider();
-        if (external_provider) {
-            const auto update_versions = external_provider->ListUpdateVersions(update_tid);
-
-            if (!update_versions.empty()) {
-                checked_external = true;
-                for (const auto& update_entry : update_versions) {
-                    if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                        update_disabled = false;
-                        enabled_version = update_entry.version;
-                        break;
-                    }
-                }
-            }
+    const auto* content_union = content_provider.AsUnion();
+    if (!content_union) {
+        if (content_provider.HasEntry(update_tid, ContentRecordType::Program)) {
+            return SelectedUpdate{&content_provider, update_tid, std::nullopt};
         }
+        return std::nullopt;
+    }
 
-        // Also check ManualContentProvider (for Android)
-        if (!checked_external) {
-            const auto* manual_provider = static_cast<const ManualContentProvider*>(
-                content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
-            if (manual_provider) {
-                const auto manual_update_versions = manual_provider->ListUpdateVersions(update_tid);
-
-                if (!manual_update_versions.empty()) {
-                    checked_manual = true;
-                    for (const auto& update_entry : manual_update_versions) {
-                        if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                            update_disabled = false;
-                            enabled_version = update_entry.version;
-                            break;
-                        }
-                    }
-                }
-            }
+    std::vector<ExternalUpdateEntry> versions;
+    if (const auto* external = content_union->GetExternalProvider()) {
+        versions = external->ListUpdateVersions(update_tid);
+    }
+    const auto* manual = static_cast<const ManualContentProvider*>(
+        content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
+    if (versions.empty() && manual) {
+        versions = manual->ListUpdateVersions(update_tid);
+    }
+    for (auto& version : versions) {
+        if (version.files[static_cast<size_t>(ContentRecordType::Program)] &&
+            !IsVersionedExternalUpdateDisabled(disabled, version.version)) {
+            return SelectedUpdate{nullptr, update_tid, std::move(version)};
         }
     }
 
-    // check for original NAND style
-    // Check NAND if: no external updates exist, OR all external updates are disabled
-    if (!checked_external && !checked_manual) {
-        // Only enable NAND update if it exists AND is not disabled
-        // We need to check if an update actually exists in the content provider
-        const bool has_nand_update = content_provider.HasEntry(update_tid, ContentRecordType::Program);
-
-        if (has_nand_update) {
-            const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-            const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-            const bool generic_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update") != disabled.cend();
-
-            if (!nand_disabled && !sdmc_disabled && !generic_disabled) {
-                update_disabled = false;
-            }
-        }
-    } else if (update_disabled && content_union) {
-        const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-        const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-
-        if (!nand_disabled || !sdmc_disabled) {
-            const auto nand_sdmc_entries = content_union->ListEntriesFilterOrigin(
-                std::nullopt, TitleType::Update, ContentRecordType::Program, update_tid);
-
-            for (const auto& [slot, entry] : nand_sdmc_entries) {
-                if (slot == ContentProviderUnionSlot::UserNAND ||
-                    slot == ContentProviderUnionSlot::SysNAND) {
-                    if (!nand_disabled) {
-                        update_disabled = false;
-                        break;
-                    }
-                } else if (slot == ContentProviderUnionSlot::SDMC) {
-                    if (!sdmc_disabled) {
-                        update_disabled = false;
-                        break;
-                    }
-                }
-            }
+    for (auto slot : {ContentProviderUnionSlot::SysNAND, ContentProviderUnionSlot::UserNAND,
+                      ContentProviderUnionSlot::SDMC}) {
+        const auto* provider = content_union->GetSlotProvider(slot);
+        const auto name = slot == ContentProviderUnionSlot::SDMC ? "Update (SDMC)" : "Update (NAND)";
+        if (provider && std::ranges::find(disabled, name) == disabled.end() &&
+            provider->HasEntry(update_tid, ContentRecordType::Program)) {
+            return SelectedUpdate{provider, update_tid, std::nullopt};
         }
     }
-
-    // Game Updates
-    std::unique_ptr<NCA> update = nullptr;
-
-    // If we have a specific enabled version from external provider, use it
-    if (enabled_version.has_value() && content_union) {
-        const auto* external_provider = content_union->GetExternalProvider();
-        if (external_provider) {
-            auto file = external_provider->GetEntryForVersion(update_tid, ContentRecordType::Program, *enabled_version);
-            if (file != nullptr) {
-                update = std::make_unique<NCA>(file);
-            }
-        }
-
-        // Also try ManualContentProvider
-        if (update == nullptr) {
-            const auto* manual_provider = static_cast<const ManualContentProvider*>(
-                content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
-            if (manual_provider) {
-                auto file = manual_provider->GetEntryForVersion(update_tid, ContentRecordType::Program, *enabled_version);
-                if (file != nullptr) {
-                    update = std::make_unique<NCA>(file);
-                }
-            }
-        }
+    // Old frontend scans may have registered an update without a CNMT version.
+    if (versions.empty() && manual && manual->HasEntry(update_tid, ContentRecordType::Program)) {
+        return SelectedUpdate{manual, update_tid, std::nullopt};
     }
-
-    // Fallback to regular content provider if no external update was loaded
-    if (update == nullptr && !update_disabled) {
-        update = content_provider.GetEntry(update_tid, ContentRecordType::Program);
-    }
-
-    return update_disabled ? nullptr : std::move(update);
+    return std::nullopt;
 }
 
 std::optional<u64> PatchManager::GetSwitch2ProgramId(std::optional<u64> base) const {
-    const auto update = GetEnabledUpdate(GetDisabledAddons());
-    const auto exefs = update != nullptr ? update->GetExeFS() : nullptr;
+    const auto update = SelectUpdate(GetDisabledAddons());
+    const auto raw = update ? update->Read(ContentRecordType::Program) : nullptr;
+    const auto exefs = raw ? NCA{raw}.GetExeFS() : nullptr;
     const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
     ProgramMetadata metadata;
     if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success) {
@@ -1305,19 +1380,19 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
         return exefs;
 
     const auto disabled = GetDisabledAddons();
-    const auto update_tid = GetUpdateTitleID(title_id);
-    const auto update = GetEnabledUpdate(disabled);
-    if (update != nullptr && update->GetExeFS() != nullptr) {
-        const auto version =
-            FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0));
-        if (apply_update) {
-            LOG_INFO(Loader, "    ExeFS: Update ({}) applied successfully", version);
-            exefs = update->GetExeFS();
-        } else {
-            LOG_WARNING(Loader,
-                        "    ExeFS: Ignoring installed update ({}) for {:016X}: the container "
-                        "carries its own program and RomFS",
-                        version, title_id);
+    const auto update = SelectUpdate(disabled);
+    if (const auto raw = update ? update->Read(ContentRecordType::Program) : nullptr) {
+        if (const auto update_exefs = NCA{raw}.GetExeFS()) {
+            const auto version = FormatTitleVersion(update->NumericVersion().value_or(0));
+            if (apply_update) {
+                LOG_INFO(Loader, "    ExeFS: Update ({}) applied successfully", version);
+                exefs = update_exefs;
+            } else {
+                LOG_WARNING(Loader,
+                            "    ExeFS: Ignoring installed update ({}) for {:016X}: the container "
+                            "carries its own program and RomFS",
+                            version, title_id);
+            }
         }
     }
 
@@ -1612,6 +1687,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             std::memcpy(out.data() + sizeof(Loader::NSOHeader) + record.module_offset,
                         record.bytes.data(), record.bytes.size());
         }
+        size_t hooks_left_out = 0;
         for (const auto& hook : patch.hooks) {
             const auto& text = header.segments[0];
             const u64 text_end = u64{text.location} + text.size;
@@ -1654,6 +1730,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             if (problem != nullptr) {
                 LOG_WARNING(Loader, "    - \"{}\" leaves out its {} hook in {}+{:#x}: {}",
                             patch.name, hook.name, name, hook.function_offset, problem);
+                ++hooks_left_out;
                 continue;
             }
             const auto branch = [](u64 from, u64 to) {
@@ -1676,8 +1753,13 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         if (!patch.replaces.empty()) {
             replaced.push_back(patch.replaces);
         }
-        if (patch.unlocks_frame_rate && frame_rate_unlocked != nullptr) {
+        // A frame-rate unlock whose hooks are not all in keeps the game's own step, and its
+        // console frame rate with it.
+        if (patch.unlocks_frame_rate && hooks_left_out == 0 && frame_rate_unlocked != nullptr) {
             *frame_rate_unlocked = true;
+        } else if (patch.unlocks_frame_rate && hooks_left_out != 0) {
+            LOG_WARNING(Loader, "    - \"{}\" leaves the frame rate locked: {} of its hooks left out",
+                        patch.name, hooks_left_out);
         }
         if (patch.dlss_quality) {
             Settings::SetAppliedOcarinaRenderScale(patch.dlss_quality);
@@ -1868,110 +1950,21 @@ VirtualFile PatchManager::PatchRomFS(const NCA* base_nca, VirtualFile base_romfs
 
     auto romfs = base_romfs;
 
-    // Game Updates
-    const auto update_tid = GetUpdateTitleID(title_id);
     const auto disabled = GetDisabledAddons();
-
-    bool update_disabled = true;
-    std::optional<u32> enabled_version;
-    VirtualFile update_raw = nullptr;
-    bool checked_external = false;
-    bool checked_manual = false;
-
-    const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
-    if (content_union) {
-        // First, check ExternalContentProvider
-        const auto* external_provider = content_union->GetExternalProvider();
-        if (external_provider) {
-            const auto update_versions = external_provider->ListUpdateVersions(update_tid);
-
-            if (!update_versions.empty()) {
-                checked_external = true;
-                for (const auto& update_entry : update_versions) {
-                    if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                        update_disabled = false;
-                        enabled_version = update_entry.version;
-                        update_raw = external_provider->GetEntryForVersion(update_tid, type, update_entry.version);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (!checked_external) {
-            const auto* manual_provider = static_cast<const ManualContentProvider*>(
-                content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
-            if (manual_provider) {
-                const auto manual_update_versions = manual_provider->ListUpdateVersions(update_tid);
-
-                if (!manual_update_versions.empty()) {
-                    checked_manual = true;
-                    for (const auto& update_entry : manual_update_versions) {
-                        if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                            update_disabled = false;
-                            enabled_version = update_entry.version;
-                            update_raw = manual_provider->GetEntryForVersion(update_tid, type, update_entry.version);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (!checked_external && !checked_manual) {
-        const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-        const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-        const bool generic_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update") != disabled.cend();
-
-        if (!nand_disabled && !sdmc_disabled && !generic_disabled) {
-            update_disabled = false;
-        }
-        if (!update_disabled) {
-            update_raw = content_provider.GetEntryRaw(update_tid, type);
-        }
-    } else if (update_disabled && content_union) {
-        const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-        const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-
-        if (!nand_disabled || !sdmc_disabled) {
-            const auto nand_sdmc_entries = content_union->ListEntriesFilterOrigin(
-                std::nullopt, TitleType::Update, type, update_tid);
-
-            for (const auto& [slot, entry] : nand_sdmc_entries) {
-                if (slot == ContentProviderUnionSlot::UserNAND ||
-                    slot == ContentProviderUnionSlot::SysNAND) {
-                    if (!nand_disabled) {
-                        update_disabled = false;
-                        update_raw = content_provider.GetEntryRaw(update_tid, type);
-                        break;
-                    }
-                } else if (slot == ContentProviderUnionSlot::SDMC) {
-                    if (!sdmc_disabled) {
-                        update_disabled = false;
-                        update_raw = content_provider.GetEntryRaw(update_tid, type);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (!update_disabled && update_raw != nullptr && base_nca != nullptr) {
-        const auto new_nca = std::make_shared<NCA>(update_raw, base_nca);
-        if (new_nca->GetStatus() == Loader::ResultStatus::Success &&
-            new_nca->GetRomFS() != nullptr) {
+    const auto update = SelectUpdate(disabled);
+    if (const auto raw = update ? update->Read(type) : nullptr; raw && base_nca) {
+        const NCA patched{raw, base_nca};
+        if (patched.GetStatus() == Loader::ResultStatus::Success && patched.GetRomFS()) {
             LOG_INFO(Loader, "    RomFS: Update ({}) applied successfully",
-                     enabled_version.has_value() ? FormatTitleVersion(*enabled_version) :
-                     FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0)));
-            romfs = new_nca->GetRomFS();
+                     FormatTitleVersion(update->NumericVersion().value_or(0)));
+            romfs = patched.GetRomFS();
         }
-    } else if (!update_disabled && packed_update_raw != nullptr && base_nca != nullptr) {
-        const auto new_nca = std::make_shared<NCA>(packed_update_raw, base_nca);
-        if (new_nca->GetStatus() == Loader::ResultStatus::Success &&
-            new_nca->GetRomFS() != nullptr) {
+    } else if (!update && packed_update_raw && base_nca &&
+               std::ranges::find(disabled, "Update") == disabled.end()) {
+        const NCA packed{packed_update_raw, base_nca};
+        if (packed.GetStatus() == Loader::ResultStatus::Success && packed.GetRomFS()) {
             LOG_INFO(Loader, "    RomFS: Update (PACKED) applied successfully");
-            romfs = new_nca->GetRomFS();
+            romfs = packed.GetRomFS();
         }
     }
 
@@ -1996,7 +1989,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
 
     std::vector<Patch> external_update_patches;
 
-    const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
+    const auto* content_union = content_provider.AsUnion();
 
     if (content_union) {
         // First, check ExternalContentProvider for updates
@@ -2115,8 +2108,8 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
 
             std::string patch_name = "Update" + source_suffix;
 
-            bool update_disabled =
-                std::find(disabled.cbegin(), disabled.cend(), patch_name) != disabled.cend();
+            const bool update_disabled = std::ranges::find(disabled, patch_name) != disabled.end() ||
+                                         std::ranges::find(disabled, "Update") != disabled.end();
 
             Patch update_patch = {.enabled = !update_disabled,
                                   .name = patch_name,
@@ -2393,6 +2386,52 @@ std::optional<u32> PatchManager::GetGameVersion() const {
     return version || !parent_title_id ? version : content_provider.GetEntryVersion(*parent_title_id);
 }
 
+std::optional<std::string> PatchManager::GetEnabledUpdateDisplayVersion(
+    bool include_revision) const {
+    const auto update = SelectUpdate(GetDisabledAddons());
+    const auto program = update ? update->Read(ContentRecordType::Program) : nullptr;
+    if (!program) {
+        return std::nullopt;
+    }
+    const NCA nca{program};
+    if (!nca.GetExeFS() && !nca.GetRomFS()) {
+        if (nca.GetStatus() != Loader::ResultStatus::ErrorMissingBKTRBaseRomFS) {
+            return std::nullopt;
+        }
+        const auto base = content_provider.GetEntry(title_id, ContentRecordType::Program);
+        if (!base || !NCA{program, base.get()}.GetRomFS()) {
+            return std::nullopt;
+        }
+    }
+    if (update->entry && !update->entry->version_string.empty()) {
+        return update->entry->version_string;
+    }
+    if (const auto raw = update->Read(ContentRecordType::Control)) {
+        const auto base = content_provider.GetEntry(title_id, ContentRecordType::Control);
+        const NCA control{raw, base.get()};
+        if (const auto metadata = ParseControlRomFS(control.GetRomFS()); metadata.first) {
+            if (auto version = metadata.first->GetVersionString(); !version.empty()) {
+                return version;
+            }
+        }
+    }
+    return include_revision ? FormatTitleVersion(update->NumericVersion().value_or(0))
+                            : std::string{};
+}
+
+std::string PatchManager::GetBaseDisplayVersion() const {
+    const auto read = [this](u64 id) -> std::string {
+        if (const auto control = content_provider.GetEntry(id, ContentRecordType::Control)) {
+            if (const auto metadata = ParseControlRomFS(control->GetRomFS()); metadata.first) {
+                return metadata.first->GetVersionString();
+            }
+        }
+        return {};
+    };
+    auto version = read(title_id);
+    return version.empty() && parent_title_id ? read(*parent_title_id) : version;
+}
+
 PatchManager::Metadata PatchManager::GetControlMetadata() const {
     const auto base_control_nca = content_provider.GetEntry(title_id, ContentRecordType::Control);
     if (base_control_nca == nullptr) {
@@ -2413,7 +2452,19 @@ PatchManager::Metadata PatchManager::ParseControlNCA(const NCA& nca) const {
         return {};
     }
 
-    return ParseControlRomFS(PatchRomFS(&nca, base_romfs, ContentRecordType::Control));
+    auto metadata = ParseControlRomFS(PatchRomFS(&nca, base_romfs, ContentRecordType::Control));
+    if (metadata.first != nullptr && metadata.second == nullptr) {
+        // Once per title: the game list reads a title's control data more than once.
+        static std::mutex logged_mutex;
+        static std::set<u64> logged;
+        std::scoped_lock lock{logged_mutex};
+        if (logged.insert(title_id).second) {
+            LOG_WARNING(Loader,
+                        "Control data for title_id={:016X} has a NACP but no icon_<language>.dat",
+                        title_id);
+        }
+    }
+    return metadata;
 }
 
 PatchManager::Metadata PatchManager::ParseControlRomFS(const VirtualFile& romfs) {

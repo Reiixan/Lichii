@@ -1,0 +1,242 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:theme="@style/panorama_play_theme"
+    android:clickable="true"
+    android:visibility="gone">
+
+    <TextView
+        android:id="@+id/panorama_play_badge"
+        style="@style/panorama_play_hint"
+        android:layout_margin="36dp"
+        android:background="@drawable/panorama_play_control"
+        android:drawableStart="@drawable/ic_pause"
+        android:drawablePadding="8dp"
+        android:drawableTint="@color/panorama_text"
+        android:paddingHorizontal="20dp"
+        android:paddingVertical="12dp"
+        android:gravity="center"
+        android:text="@string/panorama_play_paused"
+        android:visibility="gone"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <LinearLayout
+        android:id="@+id/panorama_play_hints"
+        style="@style/panorama_play_pair"
+        android:layout_width="wrap_content"
+        android:layout_margin="36dp"
+        android:background="@drawable/panorama_play_control"
+        android:paddingHorizontal="22dp"
+        android:paddingVertical="14dp"
+        android:visibility="gone"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent">
+
+        <TextView
+            android:id="@+id/panorama_play_back_key"
+            style="@style/panorama_play_key" />
+
+        <TextView
+            android:id="@+id/panorama_play_back_hint"
+            style="@style/panorama_play_hint"
+            android:layout_marginEnd="26dp" />
+
+        <TextView
+            android:id="@+id/panorama_play_select_key"
+            style="@style/panorama_play_key" />
+
+        <TextView
+            style="@style/panorama_play_hint"
+            android:text="@string/panorama_play_select" />
+    </LinearLayout>
+
+    <ScrollView
+        android:id="@+id/panorama_play_panel"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginVertical="@dimen/panorama_play_sheet_margin"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="@dimen/panorama_play_sheet_end"
+        android:background="@drawable/panorama_play_sheet"
+        android:clipToOutline="true"
+        app:layout_constrainedHeight="true"
+        app:layout_constraintWidth_max="450dp"
+        app:layout_constraintHorizontal_bias="1"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingHorizontal="22dp"
+            android:paddingVertical="14dp">
+
+            <LinearLayout style="@style/panorama_play_pair">
+                <com.google.android.material.imageview.ShapeableImageView
+                    android:id="@+id/panorama_play_icon"
+                    style="@style/panorama_play_icon" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginHorizontal="14dp"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/panorama_play_title"
+                        style="@style/panorama_play_title"
+                        android:layout_width="match_parent"
+                        android:layout_marginHorizontal="0dp"
+                        android:layout_weight="0"
+                        android:maxLines="1"
+                        android:textSize="22sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/panorama_play_paused"
+                        android:textSize="15sp"
+                        android:textColor="@color/panorama_muted" />
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/panorama_play_close"
+                    style="@style/panorama_play_round"
+                    android:src="@drawable/ic_clear"
+                    android:contentDescription="@string/panorama_play_resume" />
+            </LinearLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/panorama_play_resume"
+                style="@style/panorama_play_action"
+                android:layout_marginTop="12dp"
+                android:layout_marginBottom="10dp"
+                android:text="@string/panorama_play_resume"
+                app:icon="@drawable/ic_play" />
+
+            <LinearLayout style="@style/panorama_play_pair">
+                <TextView
+                    android:id="@+id/panorama_play_settings"
+                    style="@style/panorama_play_row"
+                    android:layout_marginEnd="22dp"
+                    android:drawableStart="@drawable/panorama_play_sliders"
+                    android:text="@string/quick_settings" />
+
+                <TextView
+                    android:id="@+id/panorama_play_per_game"
+                    style="@style/panorama_play_row"
+                    android:drawableStart="@drawable/ic_settings_outline"
+                    android:text="@string/per_game_settings" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/panorama_play_pair">
+                <TextView
+                    android:id="@+id/panorama_play_controls"
+                    style="@style/panorama_play_row"
+                    android:layout_marginEnd="22dp"
+                    android:drawableStart="@drawable/ic_controller"
+                    android:text="@string/preferences_controls" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/panorama_play_touch"
+                    style="@style/panorama_play_row"
+                    android:drawableStart="@drawable/panorama_play_touch"
+                    android:drawableEnd="@null"
+                    android:text="@string/panorama_play_touch"
+                    app:switchPadding="4dp" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/panorama_play_pair">
+                <TextView
+                    android:id="@+id/panorama_play_app"
+                    style="@style/panorama_play_row"
+                    android:layout_marginEnd="22dp"
+                    android:drawableStart="@drawable/ic_palette"
+                    android:text="@string/app_settings" />
+
+                <TextView
+                    android:id="@+id/panorama_play_more"
+                    style="@style/panorama_play_row"
+                    android:drawableStart="@drawable/panorama_play_more"
+                    android:text="@string/panorama_play_more" />
+            </LinearLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/panorama_play_exit"
+                style="@style/panorama_play_exit"
+                android:layout_marginTop="12dp"
+                app:icon="@drawable/ic_exit" />
+        </LinearLayout>
+    </ScrollView>
+
+    <ScrollView
+        android:id="@+id/panorama_play_confirmation"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_margin="16dp"
+        android:background="@drawable/panorama_play_dialog"
+        android:visibility="gone"
+        app:layout_constrainedHeight="true"
+        app:layout_constraintWidth_max="514dp"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="26dp">
+
+            <LinearLayout style="@style/panorama_play_pair">
+                <com.google.android.material.imageview.ShapeableImageView
+                    android:id="@+id/panorama_play_exit_icon"
+                    style="@style/panorama_play_icon"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp" />
+
+                <TextView
+                    android:id="@+id/panorama_play_exit_title"
+                    style="@style/panorama_play_title"
+                    android:textSize="28sp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="32dp"
+                android:layout_marginBottom="50dp"
+                android:text="@string/panorama_play_warning"
+                android:textSize="18sp"
+                android:textColor="#D1D2D9" />
+
+            <LinearLayout style="@style/panorama_play_pair">
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/panorama_play_cancel"
+                    style="@style/panorama_play_action"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_marginEnd="14dp"
+                    android:minHeight="54dp"
+                    android:text="@string/cancel" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/panorama_play_confirm"
+                    style="@style/panorama_play_exit"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:minHeight="54dp" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</androidx.constraintlayout.widget.ConstraintLayout>

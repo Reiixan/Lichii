@@ -41,6 +41,12 @@ public:
         Base::erase(id);
     }
 
+    void BumpGeneration(ImageViewId id) noexcept {
+        if (id.Value() < generations.size()) {
+            ++generations[id.Value()];
+        }
+    }
+
     [[nodiscard]] u32 Generation(ImageViewId id) const noexcept {
         return id.Value() < generations.size() ? generations[id.Value()] : 0;
     }

@@ -186,8 +186,10 @@ void FullscreenHint::paintEvent(QPaintEvent*) {
 }
 
 void FullscreenHint::mousePressEvent(QMouseEvent* event) {
-    if (DismissRect().contains(event->position().toPoint())) {
+    if (kind == Kind::Controls && event->button() == Qt::LeftButton &&
+        DismissRect().contains(event->position().toPoint())) {
         hide();
+        emit Dismissed();
     }
 }
 

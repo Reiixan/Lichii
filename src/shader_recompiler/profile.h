@@ -132,6 +132,9 @@ struct Profile {
     /// Without either, HMMA runs on 8x8x8 cooperative matrices through shared memory (Apple GPUs
     /// through MoltenVK)
     bool support_cooperative_hmma_8x8x8{};
+    /// Without 16x16x16, HMMA runs through shared memory as one transposed 8x16x16 cooperative
+    /// matrix product (Intel Xe2)
+    bool support_cooperative_hmma_8x16x16{};
     /// The software HMMA reads its operands from shared memory instead of subgroup shuffles,
     /// where shuffles cost more (Apple GPUs through MoltenVK)
     bool software_hmma_through_shared_memory{};

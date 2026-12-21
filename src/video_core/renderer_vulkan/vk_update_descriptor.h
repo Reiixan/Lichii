@@ -144,6 +144,22 @@ public:
         payload_start = payload_cursor = upload_start = payload.get();
     }
 
+    /// Collects directly into a caller-provided entry array (e.g. BackHalf::entries inline storage)
+    /// when its capacity is known to fit all buffer entries, avoiding an extra copy.
+    void BeginCaptureInto(DescriptorUpdateEntry* out, bool use_descriptor_buffer_) {
+        use_descriptor_buffer = supports_descriptor_buffer && use_descriptor_buffer_;
+        rejected_texel_buffer = false;
+        texel_stamps.Clear();
+        payload_start = payload_cursor = upload_start = out;
+    }
+
+    /// Reserves a slot in the captured entry array to be populated later on GPURender.
+    [[nodiscard]] u16 ReserveDeferredEntry() noexcept {
+        const u16 index = static_cast<u16>(payload_cursor - payload_start);
+        ++payload_cursor;
+        return index;
+    }
+
     /// Entries an earlier draw added (delta draws).
     void AddEntries(std::span<const DescriptorUpdateEntry> entries) {
         std::memcpy(payload_cursor, entries.data(), entries.size_bytes());

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
@@ -17,10 +18,12 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include <boost/crc.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #ifndef _WIN32
 #include <csignal>
@@ -333,9 +336,22 @@ TEST_CASE("Carried native records rebuild ambiguous header-offset classification
                 REQUIRE(env.ReadTexturePixelFormat(3) == Shader::TexturePixelFormat::R16_FLOAT);
                 REQUIRE_FALSE(env.LacksRecordedValue(ReadProperties));
                 if (!current && native && program_id != 0x04008E001F098000ULL) {
-                    REQUIRE_THROWS_AS(env.ReadTextureType(5), Shader::LogicError);
+                    // Whether each missing read leaves the record incomplete on another host
+                    const auto conclusive_elsewhere = [](const auto& read) -> std::optional<bool> {
+                        try {
+                            static_cast<void>(read());
+                        } catch (const VideoCommon::MissingRecordedValue& missing) {
+                            return missing.ConclusiveFor(ReadProperties ^ 1);
+                        }
+                        return std::nullopt;
+                    };
+                    REQUIRE(conclusive_elsewhere([&] { return env.ReadTextureType(5); }) == false);
                     REQUIRE_FALSE(env.LacksRecordedValue(ReadProperties ^ 1));
-                    REQUIRE_THROWS_AS(env.ReadTextureType(0xbe000), Shader::LogicError);
+                    // A dropped value counts wherever the record was made.
+                    REQUIRE(conclusive_elsewhere([&] { return env.ReadTextureType(0xbe000); }) ==
+                            true);
+                    REQUIRE(conclusive_elsewhere(
+                                [&] { return env.ReadTexturePixelFormat(0xbe000); }) == true);
                     REQUIRE_THROWS_AS(env.ReadTexturePixelFormat(0xbe000), Shader::LogicError);
                     REQUIRE(env.LacksRecordedValue(ReadProperties));
                     REQUIRE(env.LacksRecordedValue(ReadProperties ^ 1));
@@ -348,6 +364,33 @@ TEST_CASE("Carried native records rebuild ambiguous header-offset classification
             }
         }
     }
+}
+
+TEST_CASE("A record's missing value is named by what translation asked for",
+          "[shader_cache_v2][texture_header_records]") {
+    const std::array<u64, 2> code{0x123456789abcdef0, 0xfedcba9876543210};
+    NativeTestEnvironment source{Shader::Stage::Fragment, std::span<const u64>{code}, 2};
+    source.SetTextureInfo(3, Shader::TextureType::Color2D, Shader::TexturePixelFormat::R16_FLOAT);
+    std::ostringstream serialized(std::ios::binary);
+    source.Serialize(serialized, ReadProperties);
+    const std::string bytes = serialized.str();
+    std::istringstream file(bytes, std::ios::binary);
+    VideoCommon::FileEnvironment env;
+    env.Deserialize(file, std::streampos{static_cast<std::streamoff>(bytes.size())});
+
+    using Catch::Matchers::ContainsSubstring;
+    // A constant buffer value used to be reported as a texture type.
+    REQUIRE_THROWS_WITH(static_cast<void>(env.ReadCbufValue(2, 0x1c0)),
+                        ContainsSubstring("cbuf 2 offset 0x1c0") &&
+                            !ContainsSubstring("texture"));
+    REQUIRE_THROWS_WITH(static_cast<void>(env.ReadTextureType(0x4380)),
+                        ContainsSubstring("texture type") && ContainsSubstring("0x4380"));
+    REQUIRE_THROWS_WITH(static_cast<void>(env.ReadTexturePixelFormat(0x4380)),
+                        ContainsSubstring("texture pixel format") && ContainsSubstring("0x4380"));
+    REQUIRE_THROWS_WITH(static_cast<void>(env.IsCbufStorageBufferPointer(3, 0x40)),
+                        ContainsSubstring("cbuf 3 offset 0x40"));
+    REQUIRE_THROWS_WITH(static_cast<void>(env.IsCbufIndirectStorageBufferPointer(3, 0x40, 0x8)),
+                        ContainsSubstring("cbuf 3 offset 0x40 entry 0x8"));
 }
 
 TEST_CASE("Shader cache v2: every kind of record reads back as written", "[video_core][shader_cache_v2]") {
@@ -625,6 +668,39 @@ TEST_CASE("Shader cache v2: a record reads again at its offset until a compactio
 
     REQUIRE(V2::CompactLog(file) == V2::WriteResult::Written);
     REQUIRE_FALSE(V2::ReadRecordPayload(file, last.kind, last.key, last.offset, size));
+}
+
+TEST_CASE("Shader cache v2: an incomplete prebuild record goes while its draw's record stays",
+          "[video_core][shader_cache_v2]") {
+    TempDir temp;
+    const auto file = temp.path / "cache.bin";
+    std::unordered_set<u64> incomplete_prebuilds;
+    {
+        V2::CacheWriter writer{file};
+        for (u64 i = 0; i < 4; ++i) {
+            writer.Append(RecordKind::Graphics, i, TestPayload(i));
+        }
+        REQUIRE(writer.Drain(5s));
+        // The prebuild finds records 1 and 2 incomplete; the game then draws the first of them,
+        // which records its pipeline again (CreateGraphicsPipeline).
+        Vulkan::RemoveIncompletePrebuild(writer, 1, 0x100, incomplete_prebuilds);
+        Vulkan::RemoveIncompletePrebuild(writer, 2, 0x200, incomplete_prebuilds);
+        REQUIRE(incomplete_prebuilds.erase(0x100) == 1);
+        writer.Append(RecordKind::Graphics, 1, TestPayload(10));
+        REQUIRE(writer.Drain(5s));
+    }
+    REQUIRE(incomplete_prebuilds == std::unordered_set<u64>{0x200});
+    const V2::LogFile log = V2::ReadLogFile(file);
+    std::map<u64, std::vector<u8>> live;
+    for (const V2::LogRecord& record : log.parsed.live) {
+        REQUIRE(record.kind == RecordKind::Graphics);
+        live.emplace(record.key, std::vector<u8>(record.payload.begin(), record.payload.end()));
+    }
+    REQUIRE(live.size() == 3);
+    REQUIRE(live.at(0) == TestPayload(0));
+    REQUIRE(live.at(1) == TestPayload(10));
+    REQUIRE_FALSE(live.contains(2));
+    REQUIRE(live.at(3) == TestPayload(3));
 }
 
 TEST_CASE("Shader cache v2: two writers on one file lose no record",
@@ -1221,7 +1297,8 @@ TEST_CASE("Shader cache v2: an older Vulkan cache and its used list are migrated
     REQUIRE_FALSE(Vulkan::MigrateLegacyPipelineCache(temp.path, log_file, 16).version.has_value());
     REQUIRE(ReadAll(log_file) == log_bytes);
 
-    // The newest version first
+    // A newer cache no longer hides the older one: both are migrated, and a record of a key in
+    // the newer file replaces the one in the older
     const auto newer = VideoCommon::VersionedPipelineCachePath(
         temp.path, "vulkan", VideoCommon::VulkanPipelineCacheVersion);
     VideoCommon::SerializePipeline(second, fragment_envs, newer,
@@ -1229,8 +1306,119 @@ TEST_CASE("Shader cache v2: an older Vulkan cache and its used list are migrated
     const auto newer_log = temp.path / "newer.bin";
     const auto from_newer = Vulkan::MigrateLegacyPipelineCache(temp.path, newer_log, 16);
     REQUIRE(from_newer.version == VideoCommon::VulkanPipelineCacheVersion);
-    REQUIRE(from_newer.graphics == 1);
-    REQUIRE(from_newer.used == 0);
+    REQUIRE(from_newer.sources == 2);
+    REQUIRE(from_newer.graphics == 2);
+    REQUIRE(from_newer.compute == 1);
+    REQUIRE(from_newer.collapsed == 3);
+    REQUIRE(from_newer.used == 2);
+}
+
+TEST_CASE("Shader cache v2: a small newer cache beside a large older one keeps both",
+          "[video_core][shader_cache_v2]") {
+    TempDir temp;
+    const auto log_file = temp.path / std::string{V2::FileName};
+    const auto older = VideoCommon::VersionedPipelineCachePath(temp.path, "vulkan", 53);
+    const auto newer = VideoCommon::VersionedPipelineCachePath(
+        temp.path, "vulkan", VideoCommon::VulkanPipelineCacheVersion);
+    TestEnvironment fragment{Shader::Stage::Fragment};
+    TestEnvironment other_fragment{Shader::Stage::Fragment, 1};
+    TestEnvironment compute{Shader::Stage::Compute};
+    const std::array<const VideoCommon::GenericEnvironment*, 1> fragment_envs{&fragment};
+    const std::array<const VideoCommon::GenericEnvironment*, 1> other_envs{&other_fragment};
+    const std::array<const VideoCommon::GenericEnvironment*, 1> compute_envs{&compute};
+    // The cache the game filled, and the one pipeline a build that ran once left behind
+    const auto shared = TestGraphicsKey(0x4444, 100);
+    const auto older_only = TestGraphicsKey(0x5555, 101);
+    const auto newer_only = TestGraphicsKey(0x6666, 101);
+    VideoCommon::SerializePipeline(shared, fragment_envs, older, 53, ReadProperties);
+    VideoCommon::SerializePipeline(older_only, fragment_envs, older, 53, ReadProperties);
+    VideoCommon::SerializePipeline(TestComputeKey(0x7777), compute_envs, older, 53, ReadProperties);
+    VideoCommon::SerializePipeline(shared, other_envs, newer,
+                                   VideoCommon::VulkanPipelineCacheVersion, ReadProperties);
+    VideoCommon::SerializePipeline(newer_only, fragment_envs, newer,
+                                   VideoCommon::VulkanPipelineCacheVersion, ReadProperties);
+    const auto write_used = [&](u32 version, std::span<const std::pair<u64, u8>> entries) {
+        std::ofstream used(
+            VideoCommon::VersionedPipelineCachePath(temp.path, "vulkan_used", version),
+            std::ios::binary);
+        const u32 magic = Vulkan::UsedPipelinesMagic;
+        const u32 count = static_cast<u32>(entries.size());
+        used.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+        used.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        for (const auto& [hash, age] : entries) {
+            used.write(reinterpret_cast<const char*>(&hash), sizeof(hash));
+            used.write(reinterpret_cast<const char*>(&age), sizeof(age));
+        }
+    };
+    // The shared pipeline was used last session in the newer cache, three sessions ago in the
+    // older one; one entry is in neither cache
+    const std::array<std::pair<u64, u8>, 2> older_used{
+        {{shared.Hash(), 3}, {older_only.Hash(), 0}}};
+    const std::array<std::pair<u64, u8>, 2> newer_used{{{shared.Hash(), 1}, {0xbeef, 0}}};
+    write_used(53, older_used);
+    write_used(VideoCommon::VulkanPipelineCacheVersion, newer_used);
+
+    const auto migration = Vulkan::MigrateLegacyPipelineCache(temp.path, log_file, 16);
+    REQUIRE(migration.version == VideoCommon::VulkanPipelineCacheVersion);
+    REQUIRE(migration.sources == 2);
+    REQUIRE(migration.graphics == 3);
+    REQUIRE(migration.compute == 1);
+    REQUIRE(migration.collapsed == 1); // The shared pipeline, in both caches
+    REQUIRE(migration.used == 2);
+
+    const V2::LogFile log = V2::ReadLogFile(log_file);
+    REQUIRE(log.parsed.stats.dead_bytes == 0);
+    std::map<RecordKind, std::vector<const V2::LogRecord*>> kinds;
+    for (const V2::LogRecord& record : log.parsed.live) {
+        kinds[record.kind].push_back(&record);
+    }
+    REQUIRE(kinds[RecordKind::Graphics].size() == 3);
+    REQUIRE(kinds[RecordKind::Compute].size() == 1);
+    // One Migrated record per source, both named
+    REQUIRE(kinds[RecordKind::Migrated].size() == 2);
+    std::vector<std::string> sources;
+    for (const V2::LogRecord* record : kinds[RecordKind::Migrated]) {
+        const auto migrated = V2::DecodeMigrated(record->payload);
+        REQUIRE(migrated.has_value());
+        sources.push_back(migrated->source);
+    }
+    std::ranges::sort(sources);
+    REQUIRE(sources == std::vector<std::string>{"vulkan.fork-v53.bin", "vulkan.fork-v54.bin"});
+
+    // The shared pipeline carries the newer cache's payload
+    const auto shared_key = Vulkan::GraphicsRecordKey(shared);
+    const auto kept = std::ranges::find_if(kinds[RecordKind::Graphics],
+                                           [&](const V2::LogRecord* record) {
+                                               return record->key == shared_key;
+                                           });
+    REQUIRE(kept != kinds[RecordKind::Graphics].end());
+    const auto expected =
+        VideoCommon::SerializePipelinePayload(KeyBytes(shared), other_envs, ReadProperties);
+    const size_t without_key = expected.size() - sizeof(Vulkan::GraphicsPipelineCacheKey);
+    REQUIRE(std::ranges::equal(std::span{(*kept)->payload}.first(without_key),
+                               std::span{expected}.first(without_key)));
+
+    // The used lists merge on the most recent use: the shared pipeline is carried at the age the
+    // newer cache gave it (1), not the older one's (3). The log times a migrated session as
+    // 0x100 - age, so the older sessions come first.
+    std::vector<std::pair<u64, std::vector<u64>>> sessions;
+    for (const V2::LogRecord* record : kinds[RecordKind::Used]) {
+        const auto session = V2::DecodeUsed(record->payload);
+        REQUIRE(session.has_value());
+        sessions.emplace_back(session->session_time, session->pipelines);
+    }
+    std::ranges::sort(sessions);
+    REQUIRE(sessions.size() == 2);
+    REQUIRE(sessions[0].second == std::vector<u64>{shared_key});
+    REQUIRE(sessions[0].first == 0x100 - 1);
+    REQUIRE(sessions[1].second == std::vector<u64>{Vulkan::GraphicsRecordKey(older_only)});
+    REQUIRE(sessions[1].first == 0x100);
+
+    std::vector<u64> expired;
+    const auto used = Vulkan::UsedPipelinesFromLog(log.parsed.live, 16, expired);
+    REQUIRE(expired.empty());
+    REQUIRE(used == std::unordered_map<u64, u8>{
+                       {shared_key, 1}, {Vulkan::GraphicsRecordKey(older_only), 0}});
 }
 
 TEST_CASE("Shader cache v2: used pipelines age by the sessions that used them",
@@ -1289,4 +1477,34 @@ TEST_CASE("Shader cache v2: used pipelines follow the graphics records a relink 
             {RecordKind::Used, 102, V2::EncodeUsed({.session_time = 30, .pipelines = {2, 5, 9}})},
             {RecordKind::Used, 101, V2::EncodeUsed({.session_time = 20, .pipelines = {9}})}});
     REQUIRE(Vulkan::RelinkUsedPipelines(parsed.live, {}, 2, used).empty());
+}
+
+TEST_CASE("Shader cache v2: used records round-trip compute pipelines with legacy compatibility",
+          "[video_core][shader_cache_v2]") {
+    const V2::UsedRecord legacy{.session_time = 100, .pipelines = {11, 22}};
+    const auto legacy_bytes = V2::EncodeUsed(legacy);
+    const auto decoded_legacy = V2::DecodeUsed(legacy_bytes);
+    REQUIRE(decoded_legacy.has_value());
+    CHECK(*decoded_legacy == legacy);
+    CHECK(decoded_legacy->compute_pipelines.empty());
+
+    const V2::UsedRecord with_compute{
+        .session_time = 200, .pipelines = {11, 22}, .compute_pipelines = {101, 202, 303}};
+    const auto compute_bytes = V2::EncodeUsed(with_compute);
+    CHECK(compute_bytes.size() > legacy_bytes.size());
+    const auto decoded_compute = V2::DecodeUsed(compute_bytes);
+    REQUIRE(decoded_compute.has_value());
+    CHECK(*decoded_compute == with_compute);
+
+    const auto header = V2::EncodeFileHeader(1);
+    std::vector<u8> bytes(header.begin(), header.end());
+    V2::EncodeRecord(bytes, RecordKind::Used, 10,
+                     V2::EncodeUsed({.session_time = 10, .pipelines = {1}, .compute_pipelines = {50, 60}}));
+    V2::EncodeRecord(bytes, RecordKind::Used, 11,
+                     V2::EncodeUsed({.session_time = 20, .pipelines = {2}, .compute_pipelines = {60, 70}}));
+    V2::EncodeRecord(bytes, RecordKind::Used, 12,
+                     V2::EncodeUsed({.session_time = 30, .pipelines = {3}, .compute_pipelines = {80}}));
+    const V2::ParsedLog parsed = V2::ParseLog(bytes);
+    const auto used_compute = Vulkan::UsedComputePipelinesFromLog(parsed.live, 2);
+    CHECK(used_compute == std::unordered_map<u64, u8>{{80, 0}, {60, 1}, {70, 1}});
 }

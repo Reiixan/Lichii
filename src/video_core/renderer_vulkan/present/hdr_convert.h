@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <array>
+#include <optional>
+
 #include <vector>
 
 #include "common/common_types.h"
@@ -64,10 +67,20 @@ public:
         return *m_renderpass;
     }
 
-    /// Draws input converted into framebuffer, an output-format attachment of output_image.
+    /// Where Record samples and draws: the source region in normalized texture coordinates
+    /// (left, top, right, bottom; swapped edges flip it), and the destination rectangle. The rest
+    /// of the attachment is cleared to black.
+    struct Region {
+        std::array<f32, 4> source{0.0f, 0.0f, 1.0f, 1.0f};
+        VkRect2D destination{};
+    };
+
+    /// Draws input converted into framebuffer, an output-format attachment of output_image: the
+    /// whole input over the whole attachment, or region.
     void Record(const Device& device, Scheduler& scheduler, size_t image_index,
                 const HdrConvertParams& params, VkImage input_image, VkImageView input_view,
-                VkImage output_image, VkFramebuffer framebuffer, VkExtent2D extent);
+                VkImage output_image, VkFramebuffer framebuffer, VkExtent2D extent,
+                const std::optional<Region>& region = std::nullopt);
 
 private:
     vk::ShaderModule m_vertex_shader{};

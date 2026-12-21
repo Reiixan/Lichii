@@ -23,6 +23,7 @@ import io.github.zortos293.lichii.features.settings.model.UShortSetting
 import io.github.zortos293.lichii.network.NetDataValidators
 import io.github.zortos293.lichii.utils.LosslessScalingHelper
 import io.github.zortos293.lichii.utils.NativeConfig
+import io.github.zortos293.lichii.utils.GpuDriverHelper
 
 /**
  * ViewModel abstraction for an Item in the RecyclerView powering SettingsFragments.
@@ -39,6 +40,14 @@ abstract class SettingsItem(
     val descriptionString: String
 ) {
     abstract val type: Int
+
+    val available: Boolean
+        get() = when (setting) {
+            IntSetting.CPU_BACKEND -> NativeLibrary.isNceSupported()
+            BooleanSetting.RENDERER_PATCH_OLD_QCOM_DRIVERS -> GpuDriverHelper.isAdrenoGpu()
+            BooleanSetting.ENABLE_UPDATE_CHECKS -> NativeLibrary.isUpdateCheckerEnabled()
+            else -> true
+        }
 
     val title: String by lazy {
         if (titleId != 0) {
@@ -484,7 +493,7 @@ abstract class SettingsItem(
                     titleId = R.string.overlay_position,
                     descriptionId = R.string.overlay_position_description,
                     choicesId = R.array.statsPosition,
-                    valuesId = R.array.staticThemeValues
+                    valuesId = R.array.statsPositionValues
                 )
             )
 
@@ -566,7 +575,7 @@ abstract class SettingsItem(
                     titleId = R.string.overlay_position,
                     descriptionId = 0,
                     choicesId = R.array.statsPosition,
-                    valuesId = R.array.staticThemeValues
+                    valuesId = R.array.statsPositionValues
                 )
             )
             put(
@@ -862,6 +871,13 @@ abstract class SettingsItem(
             )
             put(
                 SwitchSetting(
+                    BooleanSetting.YIELD_BACKOFF,
+                    titleId = R.string.yield_backoff,
+                    descriptionId = R.string.yield_backoff_description
+                )
+            )
+            put(
+                SwitchSetting(
                     BooleanSetting.SKIP_CPU_INNER_INVALIDATION,
                     titleId = R.string.skip_cpu_inner_invalidation,
                     descriptionId = R.string.skip_cpu_inner_invalidation_description
@@ -872,13 +888,6 @@ abstract class SettingsItem(
                     BooleanSetting.FIX_BLOOM_EFFECTS,
                     titleId = R.string.fix_bloom_effects,
                     descriptionId = R.string.fix_bloom_effects_description
-                )
-            )
-            put(
-                SwitchSetting(
-                    BooleanSetting.RESCALE_HACK,
-                    titleId = R.string.rescale_hack,
-                    descriptionId = R.string.rescale_hack_description
                 )
             )
             put(

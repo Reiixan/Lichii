@@ -13,6 +13,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <mutex>
 #include <numeric>
 #include <thread>
 
@@ -30,8 +31,11 @@
 #include "core/debugger/nx2_debug_tools.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/service/hid/hid_server.h"
+#include "core/hle/service/sm/sm.h"
 #include "core/memory.h"
 #include "hid_core/hid_core.h"
+#include "hid_core/resource_manager.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_trace/recorder.h"
@@ -422,9 +426,11 @@ json CaptureFrame(ToolState& state, const json& params) {
     std::filesystem::create_directories(directory);
     const bool sampled = params.value("sampled", false);
     const bool buffers = params.value("buffers", false);
+    const bool shaders = params.value("shaders", false);
     const int timeout = Param<int>(params, "timeout_s", 120, 1, 600);
     VideoCore::Nx2Debug::RequestCapture(
-        {.id = id, .directory = directory, .sampled = sampled, .buffers = buffers});
+        {.id = id, .directory = directory, .sampled = sampled, .buffers = buffers,
+         .shaders = shaders});
     const auto finished = VideoCore::Nx2Debug::WaitCapture(id, std::chrono::seconds{timeout});
     if (!finished) {
         VideoCore::Nx2Debug::CancelCapture(id);
@@ -464,6 +470,7 @@ json CaptureFrame(ToolState& state, const json& params) {
         {"directory", directory.generic_string()},
         {"sampled", sampled},
         {"buffers", buffers},
+        {"shaders", shaders},
         {"frame", std::move(frame)},
         {"summary", std::move(summary)},
         {"kinds", std::move(kinds)},
@@ -677,6 +684,40 @@ json ReadGpuMemory(ToolState& state, const json& params) {
     return result;
 }
 
+/// The HID resource manager that SyncNpad updates while frame-step input runs. synced is the last
+/// present SyncNpad finished, so RunInput can wait for the release update of its last present.
+struct NpadSync {
+    std::mutex mutex;
+    std::shared_ptr<::Service::HID::ResourceManager> manager;
+    std::atomic<u64> synced{};
+};
+
+NpadSync& GetNpadSync() {
+    static NpadSync sync;
+    return sync;
+}
+
+/// g_nx2_present_hook while frame-step input runs: one npad update right after each present's
+/// count. The game reads the newest npad entry, and the 1 ms npad timer writes it, so without
+/// this update the game can read the previous step for one more frame.
+void SyncNpad(u64 present) {
+    NpadSync& sync = GetNpadSync();
+    std::shared_ptr<::Service::HID::ResourceManager> manager;
+    {
+        std::scoped_lock lock{sync.mutex};
+        manager = sync.manager;
+    }
+    // Outside the mutex, so RunInput's cleanup never waits for an npad update on a guest fiber.
+    if (manager) {
+        manager->PublishNpad();
+    }
+    std::scoped_lock lock{sync.mutex};
+    // Presents from two vi2 sessions can finish out of order.
+    if (present > sync.synced.load(std::memory_order_relaxed)) {
+        sync.synced.store(present, std::memory_order_release);
+    }
+}
+
 /// Holds the steps on player 1 (or the handheld controller when player 1 is not connected) from
 /// the next present on, and returns once they are done. The injector stops by itself after the
 /// last step; leaving this function by any path removes it.
@@ -701,11 +742,33 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
         throw std::runtime_error{"neither player 1 nor the handheld controller is connected"};
     }
     const int timeout = Param<int>(params, "timeout_s", static_cast<int>(total / 20 + 10), 1, 900);
-    const u64 start = g_nx2_present_count.load(std::memory_order_relaxed) + 1;
+    // The hook goes in before the first present is picked, so every present of the call gets
+    // its npad update, and comes out after the injector.
+    NpadSync& sync = GetNpadSync();
+    const auto hid_server =
+        state.system.ServiceManager().GetService<::Service::HID::IHidServer>("hid");
+    {
+        std::scoped_lock lock{sync.mutex};
+        sync.manager = hid_server ? hid_server->GetResourceManager() : nullptr;
+        sync.synced.store(0, std::memory_order_relaxed);
+    }
+    g_nx2_present_hook.store(SyncNpad, std::memory_order_release);
+    SCOPE_EXIT {
+        g_nx2_present_hook.store(nullptr, std::memory_order_release);
+        std::scoped_lock lock{sync.mutex};
+        sync.manager = nullptr;
+    };
+    // Under the mutex, a present counted between picking start and installing the injector
+    // gets its npad update only once the injector is in.
     const auto script = std::make_shared<const std::vector<InputStep>>(steps);
-    controller->SetInputInjector([script, start] {
-        return InputAt(*script, start, g_nx2_present_count.load(std::memory_order_relaxed));
-    });
+    u64 start{};
+    {
+        std::scoped_lock lock{sync.mutex};
+        start = g_nx2_present_count.load(std::memory_order_relaxed) + 1;
+        controller->SetInputInjector([script, start] {
+            return InputAt(*script, start, g_nx2_present_count.load(std::memory_order_relaxed));
+        });
+    }
     SCOPE_EXIT {
         controller->SetInputInjector({});
     };
@@ -713,7 +776,9 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
     const auto deadline = begin + std::chrono::seconds{timeout};
     for (;;) {
         const u64 now = g_nx2_present_count.load(std::memory_order_relaxed);
-        if (now >= start + total) {
+        // Done once the present after the last step has its release update too.
+        if (now >= start + total &&
+            (!hid_server || sync.synced.load(std::memory_order_acquire) >= start + total)) {
             break;
         }
         if (state.stopping.load(std::memory_order_relaxed)) {

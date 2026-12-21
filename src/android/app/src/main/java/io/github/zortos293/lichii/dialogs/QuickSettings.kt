@@ -17,9 +17,9 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import io.github.zortos293.lichii.NativeLibrary
 import io.github.zortos293.lichii.R
-import io.github.zortos293.lichii.LichiiApplication
 import io.github.zortos293.lichii.features.settings.model.BooleanSetting
 import io.github.zortos293.lichii.features.settings.model.IntSetting
+import io.github.zortos293.lichii.features.settings.model.ShortSetting
 import io.github.zortos293.lichii.fragments.EmulationFragment
 import io.github.zortos293.lichii.utils.NativeConfig
 import io.github.zortos293.lichii.utils.NativePostProcessing
@@ -53,7 +53,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
     }
 
     fun addPerGameConfigStatusIndicator(container: ViewGroup) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val statusView = inflater.inflate(R.layout.item_quick_settings_status, container, false)
 
         val statusIcon = statusView.findViewById<android.widget.ImageView>(R.id.status_icon)
@@ -81,7 +81,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         valuesArrayId: Int,
         onValueChanged: ((Int) -> Unit)? = null
     ) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_menu, container, false)
         val headerView = itemView.findViewById<ViewGroup>(R.id.setting_header)
         val titleView = itemView.findViewById<TextView>(R.id.setting_title)
@@ -89,7 +89,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         val expandIcon = itemView.findViewById<android.widget.ImageView>(R.id.expand_icon)
         val radioGroup = itemView.findViewById<RadioGroup>(R.id.radio_group)
 
-        titleView.text = LichiiApplication.appContext.getString(name)
+        titleView.setText(name)
 
         val names = emulationFragment.resources.getStringArray(namesArrayId)
         val values = emulationFragment.resources.getIntArray(valuesArrayId)
@@ -100,7 +100,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
 
         var isExpanded = false
         names.forEachIndexed { index, name ->
-            val radioButton = com.google.android.material.radiobutton.MaterialRadioButton(emulationFragment.requireContext())
+            val radioButton = com.google.android.material.radiobutton.MaterialRadioButton(container.context)
             radioButton.text = name
             radioButton.id = View.generateViewId()
             radioButton.isChecked = index == currentIndex
@@ -137,14 +137,14 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         container: ViewGroup,
         setting: BooleanSetting
     ) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_menu, container, false)
 
         val switchContainer = itemView.findViewById<ViewGroup>(R.id.switch_container)
         val titleView = itemView.findViewById<TextView>(R.id.switch_title)
         val switchView = itemView.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.setting_switch)
 
-        titleView.text = LichiiApplication.appContext.getString(name)
+        titleView.setText(name)
         switchContainer.visibility = View.VISIBLE
         switchView.isChecked = setting.getBoolean()
 
@@ -170,18 +170,19 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
 
         container: ViewGroup,
         callback: (Boolean) -> Unit
-    ): MaterialSwitch? {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+    ): MaterialSwitch {
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_menu, container, false)
 
         val switchContainer = itemView.findViewById<ViewGroup>(R.id.switch_container)
         val titleView = itemView.findViewById<TextView>(R.id.switch_title)
         val switchView = itemView.findViewById<MaterialSwitch>(R.id.setting_switch)
 
-        titleView.text = LichiiApplication.appContext.getString(name)
+        titleView.setText(name)
         switchContainer.visibility = View.VISIBLE
 
         switchView.isChecked = isChecked
+        switchView.isEnabled = isEnabled
 
         switchView.setOnCheckedChangeListener { _, checked ->
             callback(checked)
@@ -189,7 +190,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         }
 
         switchContainer.setOnClickListener {
-            switchView.toggle()
+            if (switchView.isEnabled) switchView.toggle()
         }
         container.addView(itemView)
 
@@ -204,7 +205,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         maxValue: Int = 100,
         units: String = ""
     ) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_menu, container, false)
 
         val sliderContainer = itemView.findViewById<ViewGroup>(R.id.slider_container)
@@ -213,8 +214,12 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         val slider = itemView.findViewById<com.google.android.material.slider.Slider>(R.id.setting_slider)
 
 
-        titleView.text = LichiiApplication.appContext.getString(name)
+        titleView.setText(name)
         sliderContainer.visibility = View.VISIBLE
+        if (setting == ShortSetting.RENDERER_SPEED_LIMIT) {
+            titleView.visibility = View.GONE
+            slider.contentDescription = titleView.text
+        }
 
         slider.valueFrom = minValue.toFloat()
         slider.valueTo = maxValue.toFloat()
@@ -264,7 +269,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         selectedIndex: Int,
         onSelected: (Int) -> Unit
     ) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_menu, container, false)
         val headerView = itemView.findViewById<ViewGroup>(R.id.setting_header)
         val titleView = itemView.findViewById<TextView>(R.id.setting_title)
@@ -284,7 +289,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         var isExpanded = false
         choices.forEachIndexed { index, name ->
             val radioButton = com.google.android.material.radiobutton.MaterialRadioButton(
-                emulationFragment.requireContext()
+                container.context
             )
             radioButton.text = name
             radioButton.id = View.generateViewId()
@@ -323,7 +328,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         onCommitted: (Int) -> Unit,
         onChanged: (Int) -> Unit
     ) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_menu, container, false)
 
         val sliderContainer = itemView.findViewById<ViewGroup>(R.id.slider_container)
@@ -379,7 +384,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         container: ViewGroup,
         onRemove: () -> Unit
     ): ViewGroup {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_shader, container, false)
 
         val headerView = itemView.findViewById<ViewGroup>(R.id.shader_header)
@@ -430,7 +435,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
         onRemoveAll: () -> Unit,
         onPicked: (Int) -> Unit
     ) {
-        val context = emulationFragment.requireContext()
+        val context = container.context
         val inflater = LayoutInflater.from(context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_add, container, false)
 
@@ -520,7 +525,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
     }
 
     fun addPresetBand(container: ViewGroup, name: String, summary: String) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_preset, container, false)
 
         val titleView = itemView.findViewById<TextView>(R.id.preset_title)
@@ -561,11 +566,11 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
             }
             if (summary.isEmpty()) {
                 summary =
-                    LichiiApplication.appContext.getString(R.string.post_processing_preset_locked)
+                    container.context.getString(R.string.post_processing_preset_locked)
             }
             if (NativePostProcessing.isPresetModified()) {
                 summary = summary + "\n" +
-                    LichiiApplication.appContext.getString(R.string.post_processing_preset_modified)
+                    container.context.getString(R.string.post_processing_preset_modified)
             }
 
             addPresetBand(container, preset, summary)
@@ -687,7 +692,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
     }
 
     fun addFrameGen(container: ViewGroup) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val itemView = inflater.inflate(R.layout.item_quick_settings_frame_gen, container, false)
 
         val multiplierRow = itemView.findViewById<LinearLayout>(R.id.frame_gen_multipliers)
@@ -841,7 +846,7 @@ class QuickSettings(val emulationFragment: EmulationFragment) {
     }
 
     fun addDivider(container: ViewGroup) {
-        val inflater = LayoutInflater.from(emulationFragment.requireContext())
+        val inflater = LayoutInflater.from(container.context)
         val dividerView = inflater.inflate(R.layout.item_quick_settings_divider, container, false)
         container.addView(dividerView)
     }

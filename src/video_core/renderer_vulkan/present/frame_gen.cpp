@@ -107,6 +107,16 @@ constexpr auto ACTIVITY_LOG_INTERVAL = std::chrono::seconds(10);
     return std::clamp(stepped, 0.25f, 1.0f);
 }
 
+#ifdef HAS_FLYHIGH
+[[nodiscard]] FlyHighSettings ConfiguredFlyHighSettings() {
+    return {
+        .protect_hud = Settings::values.frame_gen_flyhigh_protect_hud.GetValue(),
+        .precise_motion = Settings::values.frame_gen_flyhigh_precise_motion.GetValue(),
+        .gpu_priority = Settings::values.frame_gen_flyhigh_gpu_priority.GetValue(),
+    };
+}
+#endif
+
 bool IsBlueFirst(VkFormat format) {
     return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
 }
@@ -536,7 +546,7 @@ bool FrameGen::FlyHighBlocked(VkColorSpaceKHR color_space) const {
 
 bool FrameGen::FlyHighSettingsChanged() const {
 #ifdef HAS_FLYHIGH
-    return flyhigh && built_protect_hud != Settings::values.frame_gen_flyhigh_protect_hud.GetValue();
+    return flyhigh && built_flyhigh != ConfiguredFlyHighSettings();
 #else
     return false;
 #endif
@@ -576,9 +586,9 @@ void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format,
         optical_flow_chain.emplace(device, memory_allocator, extent, format);
     } else if (built_type == Settings::FrameGenType::FlyHigh) {
 #ifdef HAS_FLYHIGH
-        built_protect_hud = Settings::values.frame_gen_flyhigh_protect_hud.GetValue();
+        built_flyhigh = ConfiguredFlyHighSettings();
         try {
-            flyhigh.emplace(device, memory_allocator, extent, format, built_protect_hud);
+            flyhigh.emplace(device, memory_allocator, extent, format, built_flyhigh);
             unavailable = false;
         } catch (const vk::Exception& error) {
             if (error.GetResult() == VK_ERROR_DEVICE_LOST) {

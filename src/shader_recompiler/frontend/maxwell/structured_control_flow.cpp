@@ -411,6 +411,25 @@ private:
     void BuildTree(Flow::CFG& cfg, Flow::Function& function, u32& label_id,
                    std::vector<Node>& gotos, Node function_insert_point,
                    std::optional<Node> return_label) {
+        // A call is built by inlining the function it calls. A function that calls itself,
+        // directly or through others, would be inlined without end; it can't be represented
+        // this way and is refused. Calls nested deeper than any program needs are refused too,
+        // before the inlining runs out of stack.
+        if (std::ranges::find(active_calls, &function) != active_calls.end()) {
+            throw NotImplementedException("Recursive call to the function at {:#x}",
+                                          function.entrypoint.Offset());
+        }
+        // The entry function is the first of active_calls: the calls nested in it follow.
+        if (active_calls.size() > MaxCallDepth) {
+            throw NotImplementedException("A call nested deeper than {}", MaxCallDepth);
+        }
+        active_calls.push_back(&function);
+        struct PopCall {
+            std::vector<const Flow::Function*>& calls;
+            ~PopCall() {
+                calls.pop_back();
+            }
+        } const pop_call{active_calls};
         Statement* const false_stmt{pool.Create(Identity{}, IR::Condition{false}, &root_stmt)};
         Tree& root{root_stmt.children};
         ::Common::unordered_map<Flow::Block*, Node> local_labels;
@@ -487,8 +506,12 @@ private:
                 }
                 break;
             case Flow::EndClass::Return: {
+                // The entry function was not called: there is nowhere to return to.
+                if (!return_label) {
+                    throw NotImplementedException("A return outside a called function");
+                }
                 Statement* const always_cond{pool.Create(Identity{}, block.cond, &root_stmt)};
-                auto goto_stmt{pool.Create(Goto{}, always_cond, return_label.value(), &root_stmt)};
+                auto goto_stmt{pool.Create(Goto{}, always_cond, *return_label, &root_stmt)};
                 gotos.push_back(root.insert(ip, *goto_stmt));
                 break;
             }
@@ -650,6 +673,9 @@ private:
     Statement root_stmt{FunctionTag{}};
     bool converge_exits{};
     std::optional<Node> exit_label;
+    /// The functions being inlined, outermost first.
+    std::vector<const Flow::Function*> active_calls;
+    static constexpr size_t MaxCallDepth{64};
 };
 
 [[nodiscard]] Statement* TryFindForwardBlock(Statement& stmt) {

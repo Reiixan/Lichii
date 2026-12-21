@@ -1,0 +1,9 @@
+<resources>
+    <dimen name="panorama_play_sheet_margin">24dp</dimen>
+    <dimen name="panorama_play_sheet_end">24dp</dimen>
+    <dimen name="panorama_play_sheet_radius">30dp</dimen>
+    <dimen name="panorama_play_quick_padding">28dp</dimen>
+    <dimen name="panorama_play_quick_width">452dp</dimen>
+    <dimen name="panorama_play_quick_gap">32dp</dimen>
+    <bool name="panorama_play_show_hints">true</bool>
+</resources>

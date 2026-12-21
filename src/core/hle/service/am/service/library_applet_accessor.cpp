@@ -8,7 +8,7 @@
 #include <span>
 #include <vector>
 
-#include "common/settings.h"
+#include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
@@ -34,7 +34,8 @@ void EnableSingleUserPlay(const std::shared_ptr<LibraryAppletStorage>& impl) {
     impl->Write(DisplayOptionsOffset + ShowSkipButtonOffset, &enabled, sizeof(enabled));
 }
 
-void ReplaceEmptyUuidWithCurrentUser(const std::shared_ptr<LibraryAppletStorage>& impl) {
+void ReplaceEmptyUuidWithCurrentUser(Core::System& system,
+                                     const std::shared_ptr<LibraryAppletStorage>& impl) {
     Frontend::UiReturnArg return_arg{};
     impl->Read(0, &return_arg, sizeof(return_arg));
 
@@ -42,10 +43,7 @@ void ReplaceEmptyUuidWithCurrentUser(const std::shared_ptr<LibraryAppletStorage>
         return;
     }
 
-    Service::Account::ProfileManager profile_manager;
-    const auto current_user_idx = Settings::values.current_user.GetValue();
-
-    if (auto uuid = profile_manager.GetUser(current_user_idx)) {
+    if (auto uuid = system.GetProfileManager().GetCurrentUser(); uuid && uuid->IsValid()) {
         return_arg.result = 0;
         return_arg.uuid_selected = *uuid;
         impl->Write(0, &return_arg, sizeof(return_arg));
@@ -209,7 +207,7 @@ Result ILibraryAppletAccessor::PopOutData(Out<SharedPointer<IStorage>> out_stora
         auto impl = (*out_storage)->GetImpl();
 
         if (impl->GetSize() == sizeof(Frontend::UiReturnArg)) {
-            ReplaceEmptyUuidWithCurrentUser(impl);
+            ReplaceEmptyUuidWithCurrentUser(system, impl);
         }
     }
 

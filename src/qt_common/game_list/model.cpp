@@ -85,6 +85,8 @@ void GameListModel::StartScan(QVector<UISettings::GameDir>& game_dirs, const QSt
     }
     const bool publish_snapshot = rowCount() == 0;
     scan_in_progress = true;
+    content_ready = false;
+    scan_rows_shown = false;
     current_worker = std::make_unique<GameListWorker>(vfs, provider, game_dirs,
                                                       play_time_manager, system, paths,
                                                       publish_snapshot);
@@ -127,6 +129,18 @@ void GameListModel::ShowCachedScan() {
     FinishRows();
 }
 
+void GameListModel::ShowRowsWhileScanning() {
+    content_ready = true;
+    emit RowsReady();
+}
+
+void GameListModel::ScanRowsAdded() {
+    if (!std::exchange(scan_rows_shown, true)) {
+        emit ShowList(true);
+    }
+    emit RowsAdded();
+}
+
 void GameListModel::ResetForVerifiedScan() {
     if (rowCount() != 0) {
         emit PopulatingStarted();
@@ -140,6 +154,7 @@ void GameListModel::ResetForVerifiedScan() {
 void GameListModel::DonePopulating(const QStringList& watch_list) {
     SetWatchedPaths(watch_list);
     scan_in_progress = false;
+    content_ready = true;
     if (!std::exchange(showing_snapshot, false)) {
         FinishRows();
     }

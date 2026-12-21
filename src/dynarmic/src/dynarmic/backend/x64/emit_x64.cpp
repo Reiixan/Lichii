@@ -33,8 +33,12 @@ namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
 
-EmitContext::EmitContext(RegAlloc& reg_alloc, IR::Block& block, boost::container::stable_vector<Xbyak::Label>& shared_labels)
-    : reg_alloc(reg_alloc)
+EmitContext::EmitContext(RegAlloc& reg_alloc, IR::Block& block, LabelPool& shared_labels,
+                         std::vector<DeferredEmit>& deferred_emits,
+                         std::vector<DeferredEmit>& far_deferred_emits)
+    : deferred_emits(deferred_emits)
+    , far_deferred_emits(far_deferred_emits)
+    , reg_alloc(reg_alloc)
     , block(block)
     , shared_labels(shared_labels)
 {}
@@ -43,6 +47,10 @@ EmitContext::~EmitContext() = default;
 
 EmitX64::EmitX64(BlockOfCode& code)
         : code(code) {
+    block_descriptors.reserve(8192);
+    patch_information.reserve(8192);
+    deferred_emits.reserve(32);
+    far_deferred_emits.reserve(32);
     exception_handler.Register(code);
 }
 
@@ -63,13 +71,28 @@ void EmitX64::EmitInvalid(EmitContext&, IR::Inst* inst) {
 void EmitX64::EmitVoid(EmitContext&, IR::Inst*) {
 }
 
-bool IsZeroExtendedU32Producer(const IR::Inst* inst) noexcept {
+bool IsZeroExtendedU32Producer(IR::Inst* inst) noexcept {
     switch (inst->GetOpcode()) {
     case IR::Opcode::A64GetW:              // mov r32, [mem]
+    case IR::Opcode::A64ReadMemory8:       // movzx r32, byte [mem]
+    case IR::Opcode::A64ReadMemory16:      // movzx r32, word [mem]
     case IR::Opcode::A64ReadMemory32:      // mov r32, [mem]; the fallbacks zero-extend
     case IR::Opcode::LeastSignificantWord: // mov r32, r32
     case IR::Opcode::Add32:                // add/adc/lea r32
     case IR::Opcode::Sub32:                // sub/sbb/add/lea r32
+    case IR::Opcode::Mul32:                // imul r32
+    case IR::Opcode::And32:                // and r32
+    case IR::Opcode::AndNot32:             // andn / not+and r32
+    case IR::Opcode::Or32:                 // or r32
+    case IR::Opcode::Eor32:                // xor r32
+    case IR::Opcode::Not32:                // not r32
+    case IR::Opcode::LogicalShiftLeft32:
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::ArithmeticShiftRight32:
+        return inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp) == nullptr;
+    case IR::Opcode::ZeroExtendByteToWord: // movzx r32, r8
+    case IR::Opcode::ZeroExtendHalfToWord: // movzx r32, r16
+    case IR::Opcode::ByteReverseWord:      // bswap r32
     case IR::Opcode::ConditionalSelect32:  // cmovcc r32 always clears the upper half
         return true;
     default:
@@ -449,15 +472,23 @@ void EmitX64::ClearCache() {
     PerfMapClear(code.GetCodeBegin(), code.getCode() + code.GetTotalCodeSize());
 }
 
-void EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations) {
+std::pair<size_t, size_t> EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations) {
+    if (locations.empty()) {
+        return {0, 0};
+    }
+    size_t count = 0;
+    size_t bytes = 0;
     code.EnableWriting();
     for (const auto& descriptor : locations) {
         if (auto const it = block_descriptors.find(descriptor); it != block_descriptors.end()) {
+            ++count;
+            bytes += it->second.size;
             Unpatch(descriptor);
             block_descriptors.erase(it);
         }
     }
     code.DisableWriting();
+    return {count, bytes};
 }
 
 }  // namespace Dynarmic::Backend::X64

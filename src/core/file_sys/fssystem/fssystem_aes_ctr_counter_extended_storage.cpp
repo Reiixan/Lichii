@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
+
 #include "core/file_sys/fssystem/fssystem_aes_ctr_counter_extended_storage.h"
 #include "core/file_sys/fssystem/fssystem_aes_ctr_storage.h"
 #include "core/file_sys/fssystem/fssystem_nca_header.h"
@@ -171,8 +173,14 @@ size_t AesCtrCounterExtendedStorage::Read(u8* buffer, size_t size, size_t offset
 
     ASSERT(table_offsets.IsInclude(offset, size));
 
-    // Read the data.
-    m_data_storage->Read(buffer, size, offset);
+    // Read the data. Like AesCtrStorage, a read the data storage cannot complete reads nothing.
+    if (m_data_storage->Read(buffer, size, offset) != size) {
+        // Nothing of the read is delivered, and the buffer holds the raw (undecrypted) bytes the
+        // base did read: clear them, so that a caller that ignores the count sees zeros rather
+        // than stored bytes it could parse as data.
+        std::memset(buffer, 0, size);
+        return 0;
+    }
 
     // Find the offset in our tree.
     BucketTree::Visitor visitor;
