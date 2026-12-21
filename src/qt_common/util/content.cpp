@@ -7,6 +7,7 @@
 #include "qt_common/util/game.h"
 
 #include "common/fs/fs.h"
+#include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "frontend_common/content_manager.h"
@@ -24,6 +25,8 @@
 #include <utility>
 
 #include <JlCompress.h>
+#include <quazip.h>
+#include <quazipfileinfo.h>
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QFutureWatcher>
@@ -52,6 +55,21 @@ struct DataTransferProgress {
     std::atomic<int> percent{0};
     std::atomic<bool> cancelled{false};
 };
+
+bool HasNoSymlinkEntries(const QString& archive_path) {
+    QuaZip zip(archive_path);
+    if (!zip.open(QuaZip::mdUnzip)) {
+        return false;
+    }
+    const auto entries = zip.getFileInfoList64();
+    const int zip_error = zip.getZipError();
+    zip.close();
+    if (zip_error != UNZ_OK) {
+        return false;
+    }
+    return std::none_of(entries.cbegin(), entries.cend(),
+                        [](const QuaZipFileInfo64& info) { return info.isSymbolicLink(); });
+}
 
 void RunDataTransfer(Frontend::QtProgressDialog* progress,
                      std::function<bool(const QtProgressCallback&)> transfer,
@@ -498,9 +516,13 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
 
 void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::string& user_id,
                    std::function<void()> callback) {
-    const std::string dir = FrontendCommon::DataManager::GetDataDirString(data_dir, user_id);
-
     using namespace QtCommon::Frontend;
+
+    if (QtCommon::system && QtCommon::system->IsPoweredOn()) {
+        Warning(tr("Emulation Running"),
+                tr("Please stop the running game before importing data."));
+        return;
+    }
 
     const QString zip_dump_location =
         GetOpenFileName(tr("Select Import Location"), {}, tr("Zipped Archives (*.zip)"));
@@ -517,26 +539,60 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
     if (button != QtCommon::Frontend::Yes)
         return;
 
+    if (QtCommon::system && QtCommon::system->IsPoweredOn()) {
+        Warning(tr("Emulation Running"),
+                tr("Please stop the running game before importing data."));
+        return;
+    }
+
     auto* progress =
         newProgressDialogPtr(tr("Importing data. This may take a while..."), tr("Cancel"), 0, 100);
 
     progress->setTitle(tr("Importing"));
 
+    auto retained_backup = std::make_shared<std::filesystem::path>();
+
     RunDataTransfer(
         progress,
-        [data_dir, user_id, zip_dump_location, dir](const QtProgressCallback& report_progress) {
+        [data_dir, user_id, zip_dump_location,
+         retained_backup](const QtProgressCallback& report_progress) {
             if (!report_progress(0, 0)) {
                 return false;
             }
-            FrontendCommon::DataManager::ClearDir(data_dir, user_id);
-            return report_progress(0, 0) &&
-                   !Compress::extractDir(zip_dump_location, QString::fromStdString(dir),
-                                         report_progress)
-                        .empty();
+            const auto result = FrontendCommon::DataManager::AtomicReplaceDataDirWithStatus(
+                data_dir, user_id,
+                [&zip_dump_location, &report_progress](const std::filesystem::path& staging_dir) {
+                    if (!report_progress(0, 0) || !HasNoSymlinkEntries(zip_dump_location)) {
+                        return false;
+                    }
+                    const bool extracted =
+                        !Compress::extractDir(
+                             zip_dump_location,
+                             QString::fromStdString(Common::FS::PathToUTF8String(staging_dir)),
+                             report_progress)
+                             .empty();
+                    return extracted && report_progress(0, 0);
+                });
+            *retained_backup = result.retained_backup_dir;
+            return result.succeeded;
         },
-        [callback = std::move(callback)](bool succeeded, bool cancelled) {
-            if (succeeded) {
+        [callback = std::move(callback), retained_backup](bool succeeded, bool cancelled) {
+            const QString backup_str =
+                retained_backup->empty()
+                    ? QString{}
+                    : QString::fromStdString(Common::FS::PathToUTF8String(*retained_backup));
+            if (succeeded && backup_str.isEmpty()) {
                 Success(tr("Imported Successfully"), tr("Data was imported successfully."));
+            } else if (succeeded) {
+                Warning(tr("Imported with Backup Retained"),
+                        tr("Data was imported successfully, but the previous backup could not be "
+                           "removed automatically:\n%1\n\nYou may delete it manually.")
+                            .arg(backup_str));
+            } else if (!backup_str.isEmpty()) {
+                Critical(tr("Import Failed"),
+                         tr("The import failed and the previous data could not be restored "
+                            "automatically. Your previous data is preserved at:\n%1")
+                             .arg(backup_str));
             } else if (cancelled) {
                 Information(tr("Import Cancelled"), tr("Import was cancelled by the user."));
             } else {

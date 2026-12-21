@@ -227,6 +227,38 @@ public:
         return it != subpage_ranges.end() && it->first < end;
     }
 
+    [[nodiscard]] bool Covers(DAddr addr, u64 size) const {
+        constexpr DAddr max_addr = StalePages::MAX_PAGES << PAGE_BITS;
+        if (Empty() || size == 0 || addr >= max_addr || size > max_addr - addr) {
+            return false;
+        }
+        const DAddr end = addr + size;
+        const DAddr full_first = (addr + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        const DAddr full_end = end & ~(PAGE_SIZE - 1);
+        const auto subpage_covered = [&](DAddr seg_start, DAddr seg_end) {
+            const DAddr page_addr = seg_start & ~(PAGE_SIZE - 1);
+            if (full_pages.Any(page_addr, PAGE_SIZE)) {
+                return true;
+            }
+            if (subpage_ranges.empty()) {
+                return false;
+            }
+            const auto it = subpage_ranges.upper_bound(seg_start);
+            return it != subpage_ranges.begin() && std::prev(it)->first <= seg_start &&
+                   std::prev(it)->second >= seg_end;
+        };
+        if (addr < full_first && !subpage_covered(addr, (std::min)(end, full_first))) {
+            return false;
+        }
+        if (full_first < full_end && !full_pages.IsAll(full_first, full_end - full_first)) {
+            return false;
+        }
+        if (full_end < end && full_end >= full_first && !subpage_covered(full_end, end)) {
+            return false;
+        }
+        return true;
+    }
+
     [[nodiscard]] bool Empty() const {
         return full_pages.Count() == 0 && subpage_ranges.empty();
     }

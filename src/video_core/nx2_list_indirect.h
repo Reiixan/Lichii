@@ -840,7 +840,9 @@ template <typename Register>
 void NoteUploadMethod(UploadState& upload, u32 method, u32 argument, Register&& reg) {
     if (method == UploadExec) {
         upload.words = 0;
-        upload.size = reg(UploadLineLength) * reg(UploadLineCount);
+        // As ProcessExec: a size that does not fit in 32 bits is an upload of nothing.
+        const u64 size = u64{reg(UploadLineLength)} * reg(UploadLineCount);
+        upload.size = size > 0xFFFF'FFFFULL ? 0 : static_cast<u32>(size);
         upload.linear = (argument & 1) != 0;
     } else if (method == UploadData) {
         ++upload.words;

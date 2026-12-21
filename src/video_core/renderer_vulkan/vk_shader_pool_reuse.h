@@ -13,10 +13,11 @@ namespace Vulkan {
 
 template <typename Pools, typename Allocator>
 void ReturnShaderPools(std::shared_ptr<Pools> pools, std::mutex& mutex,
-                       std::vector<std::shared_ptr<Pools>, Allocator>& spares) try {
+                       std::vector<std::shared_ptr<Pools>, Allocator>& spares,
+                       size_t max_spares = 16) try {
     pools->ReleaseContents();
     std::scoped_lock lock{mutex};
-    if (spares.size() < 4) {
+    if (spares.size() < max_spares) {
         spares.push_back(std::move(pools));
     }
 } catch (const std::bad_alloc&) {

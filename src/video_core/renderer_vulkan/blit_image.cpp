@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/fsr.h"
@@ -60,6 +61,15 @@ namespace Vulkan {
 using VideoCommon::ImageViewType;
 
 namespace {
+
+/// Makes room for one more element without reallocating on the push that follows, growing
+/// geometrically as push_back would.
+template <typename Vector>
+void ReserveOneMore(Vector& vector) {
+    if (vector.size() == vector.capacity()) {
+        vector.reserve(vector.size() * 2 + 1);
+    }
+}
 
 [[nodiscard]] VkImageAspectFlags AspectMaskFromFormat(VideoCore::Surface::PixelFormat format) {
     using VideoCore::Surface::SurfaceType;
@@ -1108,6 +1118,15 @@ void BlitImageHelper::ClearColor(const Framebuffer* dst_framebuffer, u32 color_s
         .samples = dst_framebuffer->Samples(),
     };
     const VkPipeline pipeline = FindOrEmplaceClearColorPipeline(key);
+    if (pipeline == VK_NULL_HANDLE) {
+        // A driver that reports VK_INCOMPLETE may hand back no pipeline; binding none crashes.
+        static std::atomic_bool logged{};
+        if (!logged.exchange(true)) {
+            LOG_ERROR(Render_Vulkan, "The driver made no masked colour clear pipeline; skipping "
+                                     "masked colour clears");
+        }
+        return;
+    }
     const VkPipelineLayout layout = *clear_color_pipeline_layout;
     scheduler.RequestRenderpass(dst_framebuffer);
     scheduler.Record(
@@ -1462,7 +1481,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceColorPipeline(const BlitImagePipelineKe
     if (it != blit_color_keys.end()) {
         return *blit_color_pipelines[std::distance(blit_color_keys.begin(), it)];
     }
-    blit_color_keys.push_back(key);
 
     using Operation = Tegra::Engines::Fermi2D::Operation;
     const VkShaderModule fragment = key.operation == Operation::SrcCopySrgbToLinear
@@ -1494,6 +1512,9 @@ VkPipeline BlitImageHelper::FindOrEmplaceColorPipeline(const BlitImagePipelineKe
         .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    // Room for the key first: recording it after the pipeline must not throw, or the two lists
+    // would pair keys with the wrong pipelines.
+    ReserveOneMore(blit_color_keys);
     blit_color_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1515,6 +1536,8 @@ VkPipeline BlitImageHelper::FindOrEmplaceColorPipeline(const BlitImagePipelineKe
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    // Only once its pipeline exists: a creation that throws leaves no key without a pipeline.
+    blit_color_keys.push_back(key);
     return *blit_color_pipelines.back();
 }
 
@@ -1523,7 +1546,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceTemporalUpscalePipeline(VkRenderPass re
     if (it != temporal_upscale_keys.end()) {
         return *temporal_upscale_pipelines[std::distance(temporal_upscale_keys.begin(), it)];
     }
-    temporal_upscale_keys.push_back(renderpass);
     const std::array stages = MakeStages(*full_screen_vert, *temporal_upscale_frag);
     const VkPipelineColorBlendAttachmentState blend_attachment{
         .blendEnable = VK_FALSE,
@@ -1547,6 +1569,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceTemporalUpscalePipeline(VkRenderPass re
         .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(temporal_upscale_keys);
     temporal_upscale_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1568,6 +1591,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceTemporalUpscalePipeline(VkRenderPass re
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    temporal_upscale_keys.push_back(renderpass);
     return *temporal_upscale_pipelines.back();
 }
 
@@ -1576,7 +1600,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceTemporalSharpenPipeline(VkRenderPass re
     if (it != temporal_sharpen_keys.end()) {
         return *temporal_sharpen_pipelines[std::distance(temporal_sharpen_keys.begin(), it)];
     }
-    temporal_sharpen_keys.push_back(renderpass);
     const std::array stages = MakeStages(*full_screen_vert, *temporal_sharpen_frag);
     const VkPipelineColorBlendAttachmentState blend_attachment{
         .blendEnable = VK_FALSE,
@@ -1600,6 +1623,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceTemporalSharpenPipeline(VkRenderPass re
         .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(temporal_sharpen_keys);
     temporal_sharpen_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1621,6 +1645,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceTemporalSharpenPipeline(VkRenderPass re
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    temporal_sharpen_keys.push_back(renderpass);
     return *temporal_sharpen_pipelines.back();
 }
 
@@ -1629,9 +1654,9 @@ VkPipeline BlitImageHelper::FindOrEmplaceDepthStencilPipeline(const BlitImagePip
     if (it != blit_depth_stencil_keys.end()) {
         return *blit_depth_stencil_pipelines[std::distance(blit_depth_stencil_keys.begin(), it)];
     }
-    blit_depth_stencil_keys.push_back(key);
     const std::array stages = MakeStages(*full_screen_vert, *blit_depth_stencil_frag);
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(blit_depth_stencil_keys);
     blit_depth_stencil_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1653,6 +1678,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceDepthStencilPipeline(const BlitImagePip
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    blit_depth_stencil_keys.push_back(key);
     return *blit_depth_stencil_pipelines.back();
 }
 
@@ -1661,7 +1687,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const ClearColorPipe
     if (it != clear_color_keys.end()) {
         return *clear_color_pipelines[std::distance(clear_color_keys.begin(), it)];
     }
-    clear_color_keys.push_back(key);
     const std::array stages = MakeStages(*clear_color_vert, *clear_color_frag);
     std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT>
         color_blend_attachment_states{};
@@ -1698,6 +1723,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const ClearColorPipe
         .alphaToOneEnable = VK_FALSE,
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(clear_color_keys);
     clear_color_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1719,6 +1745,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const ClearColorPipe
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    clear_color_keys.push_back(key);
     return *clear_color_pipelines.back();
 }
 
@@ -1728,7 +1755,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
     if (it != clear_stencil_keys.end()) {
         return *clear_stencil_pipelines[std::distance(clear_stencil_keys.begin(), it)];
     }
-    clear_stencil_keys.push_back(key);
     const std::array stages = MakeStages(*clear_color_vert, *clear_stencil_frag);
     const auto stencil = VkStencilOpState{
         .failOp = VK_STENCIL_OP_KEEP,
@@ -1765,6 +1791,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
         .alphaToOneEnable = VK_FALSE,
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(clear_stencil_keys);
     clear_stencil_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1786,6 +1813,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    clear_stencil_keys.push_back(key);
     return *clear_stencil_pipelines.back();
 }
 
@@ -1794,7 +1822,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitColorMSAAPipeline(const BlitMSAAPip
     if (it != blit_msaa_color_keys.end()) {
         return *blit_msaa_color_pipelines[std::distance(blit_msaa_color_keys.begin(), it)];
     }
-    blit_msaa_color_keys.push_back(key);
     const std::array stages = MakeStages(*full_screen_vert, *blit_color_msaa_frag);
     const VkPipelineMultisampleStateCreateInfo multisample_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
@@ -1808,6 +1835,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitColorMSAAPipeline(const BlitMSAAPip
         .alphaToOneEnable = VK_FALSE,
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(blit_msaa_color_keys);
     blit_msaa_color_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1829,6 +1857,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitColorMSAAPipeline(const BlitMSAAPip
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    blit_msaa_color_keys.push_back(key);
     return *blit_msaa_color_pipelines.back();
 }
 
@@ -1840,7 +1869,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitDepthStencilMSAAPipeline(
     if (it != keys.end()) {
         return *pipelines[std::distance(keys.begin(), it)];
     }
-    keys.push_back(key);
     const std::array stages =
         MakeStages(*full_screen_vert,
                    blit_stencil ? *blit_depth_stencil_msaa_frag : *blit_depth_msaa_frag);
@@ -1856,6 +1884,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitDepthStencilMSAAPipeline(
         .alphaToOneEnable = VK_FALSE,
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(keys);
     pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1878,6 +1907,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitDepthStencilMSAAPipeline(
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }));
+    keys.push_back(key);
     return *pipelines.back();
 }
 
@@ -1886,9 +1916,9 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitDepthPipeline(VkRenderPass renderpa
     if (it != blit_depth_keys.end()) {
         return *blit_depth_pipelines[std::distance(blit_depth_keys.begin(), it)];
     }
-    blit_depth_keys.push_back(renderpass);
     const std::array stages = MakeStages(*full_screen_vert, *blit_depth_frag);
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(blit_depth_keys);
     blit_depth_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1910,6 +1940,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceBlitDepthPipeline(VkRenderPass renderpa
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }));
+    blit_depth_keys.push_back(renderpass);
     return *blit_depth_pipelines.back();
 }
 
@@ -1921,11 +1952,11 @@ VkPipeline BlitImageHelper::FindOrEmplaceResolveDepthStencilPipeline(VkRenderPas
     if (it != keys.end()) {
         return *pipelines[std::distance(keys.begin(), it)];
     }
-    keys.push_back(renderpass);
     const std::array stages =
         MakeStages(*full_screen_vert,
                    resolve_stencil ? *blit_depth_stencil_msaa_frag : *blit_depth_msaa_frag);
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(keys);
     pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -1948,6 +1979,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceResolveDepthStencilPipeline(VkRenderPas
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    keys.push_back(renderpass);
     return *pipelines.back();
 }
 
@@ -2017,7 +2049,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceMSAACopyPipeline(const MSAACopyPipeline
     if (it != msaa_copy_keys.end()) {
         return *msaa_copy_pipelines[std::distance(msaa_copy_keys.begin(), it)];
     }
-    msaa_copy_keys.push_back(key);
     VkShaderModule frag_module = key.msaa_to_non_msaa ? *convert_msaa_to_non_msaa_frag
                                                      : *convert_non_msaa_to_msaa_frag;
     if (key.format_class == MSAACopyFormatClass::SignedInteger) {
@@ -2040,6 +2071,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceMSAACopyPipeline(const MSAACopyPipeline
         .alphaToOneEnable = VK_FALSE,
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(msaa_copy_keys);
     msaa_copy_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -2061,6 +2093,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceMSAACopyPipeline(const MSAACopyPipeline
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }, device.StaticPipelineCache()));
+    msaa_copy_keys.push_back(key);
     return *msaa_copy_pipelines.back();
 }
 
@@ -2072,7 +2105,6 @@ VkPipeline BlitImageHelper::FindOrEmplaceMSAACopyDepthPipeline(const MSAACopyPip
     if (it != keys.end()) {
         return *pipelines[std::distance(keys.begin(), it)];
     }
-    keys.push_back(key);
     VkShaderModule frag_module;
     if (key.msaa_to_non_msaa) {
         frag_module = copy_stencil ? *convert_msaa_to_non_msaa_depth_stencil_frag
@@ -2118,6 +2150,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceMSAACopyDepthPipeline(const MSAACopyPip
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci =
         GetPipelineInputAssemblyStateCreateInfo(device);
+    ReserveOneMore(keys);
     pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
@@ -2140,6 +2173,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceMSAACopyDepthPipeline(const MSAACopyPip
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = 0,
     }));
+    keys.push_back(key);
     return *pipelines.back();
 }
 

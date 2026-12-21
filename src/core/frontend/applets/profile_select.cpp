@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/settings.h"
 #include "core/frontend/applets/profile_select.h"
 #include "core/hle/service/acc/profile_manager.h"
 
@@ -8,12 +7,15 @@ namespace Core::Frontend {
 
 ProfileSelectApplet::~ProfileSelectApplet() = default;
 
+DefaultProfileSelectApplet::DefaultProfileSelectApplet(
+    Service::Account::ProfileManager& profile_manager_)
+    : profile_manager{profile_manager_} {}
+
 void DefaultProfileSelectApplet::Close() const {}
 
 void DefaultProfileSelectApplet::SelectProfile(SelectProfileCallback callback,
                                                const ProfileSelectParameters& parameters) const {
-    Service::Account::ProfileManager manager;
-    callback(manager.GetUser(Settings::values.current_user.GetValue()).value_or(Common::UUID{}));
+    callback(profile_manager.GetCurrentUser().value_or(Common::UUID{}));
     LOG_INFO(Service_ACC, "called, selecting current user instead of prompting...");
 }
 

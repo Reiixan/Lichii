@@ -143,8 +143,9 @@ TEST_CASE("Strongly ordered SULD.P loads and SUST.P stores are fenced",
 TEST_CASE("A surface load's destination may not reach the register mirror",
           "[video_core][ampere][xenoblade]") {
     // Every dimension writes count consecutive registers from the destination, so the span has to
-    // stay below the reserved register, as it already does for the mirrored-coordinate forms.
-    for (const u32 dimension : {3U, 4U, 5U}) {
+    // stay below the reserved register and start on a boundary Maxwell accepts, as it already
+    // does for the mirrored-coordinate forms.
+    for (const u32 dimension : {2U, 3U, 4U, 5U}) {
         auto over = Surface(0xb97, dimension, 0x001e0000U);
         Set(over, 72, 4, 15);
         Set(over, 16, 8, 244);
@@ -152,15 +153,46 @@ TEST_CASE("A surface load's destination may not reach the register mirror",
         REQUIRE_FALSE(LowerToMaxwell(std::array{over, Exit}));
 
         auto fits = over;
-        Set(fits, 16, 8, 242);
+        Set(fits, 16, 8, 240);
         REQUIRE(LowerToMaxwell(std::array{fits, Exit}));
+
+        auto unaligned = over;
+        Set(unaligned, 16, 8, 242);
+        REQUIRE_FALSE(LowerToMaxwell(std::array{unaligned, Exit}));
     }
+}
+
+TEST_CASE("Yoshi 1D-array surfaces keep coordinate and data spans inside the mirror",
+          "[video_core][ampere][yoshi]") {
+    for (const u32 opcode : {0xb97U, 0xb9bU}) {
+        const u32 mode = opcode == 0xb97 ? 0x001e0000U : 0x00100000U;
+        for (const u32 dimension : {2U, 3U}) {
+            auto over = Surface(opcode, dimension, mode);
+            Set(over, 72, 4, 1);
+            Set(over, 24, 8, 245); // Two coordinates, the second at the reserved register.
+            INFO(opcode << " " << dimension);
+            REQUIRE_FALSE(LowerToMaxwell(std::array{over, Exit}));
+
+            auto fits = over;
+            Set(fits, 24, 8, 244);
+            REQUIRE(LowerToMaxwell(std::array{fits, Exit}));
+        }
+    }
+    // A direct store validates its data span like the bindless form does, and forwards the mask.
+    auto store = Surface(0xb9b, 2, 0x00100000U);
+    Set(store, 72, 4, 5);
+    REQUIRE(LowerToMaxwell(std::array{store, Exit}));
+    Set(store, 72, 4, 15);
+    Set(store, 32, 8, 244);
+    REQUIRE_FALSE(LowerToMaxwell(std::array{store, Exit}));
+    Set(store, 32, 8, 242);
+    REQUIRE(LowerToMaxwell(std::array{store, Exit}));
 }
 
 TEST_CASE("Yoshi one-dimensional surfaces retain masks and strong stores",
           "[video_core][ampere][yoshi]") {
-    for (const u32 dimension : {0U, 1U, 3U, 4U, 5U}) {
-        for (const u32 mask : {1U, 3U, 15U}) {
+    for (const u32 dimension : {0U, 1U, 2U, 3U, 4U, 5U}) {
+        for (const u32 mask : {1U, 3U, 5U, 15U}) {
             for (const u32 opcode : {0xb97U, 0xb9bU}) {
                 for (const bool strong : {false, true}) {
                     if (strong && opcode == 0xb97) continue;
@@ -182,16 +214,13 @@ TEST_CASE("Yoshi one-dimensional surfaces retain masks and strong stores",
         }
     }
     for (const u32 opcode : {0xb97U, 0xb9bU}) {
-        auto instruction = Surface(opcode, 2, opcode == 0xb97 ? 0x001e0f00 : 0x00100f00);
+        auto instruction = Surface(opcode, 6, opcode == 0xb97 ? 0x001e0f00 : 0x00100f00);
         REQUIRE_FALSE(LowerToMaxwell(std::array{instruction, Exit}));
         Set(instruction, 61, 3, 1);
         Set(instruction, opcode == 0xb97 ? 16 : 32, 8, 214);
         REQUIRE_FALSE(LowerToMaxwell(std::array{Popcount, instruction, Exit}));
     }
     auto first = Surface(0xb9b, 1, 0x00100300);
-    auto invalid_mask = first;
-    Set(invalid_mask, 72, 4, 5);
-    REQUIRE_FALSE(LowerToMaxwell(std::array{invalid_mask, Exit}));
     auto second = first;
     Set(second, 54, 5, 3);
     const auto lowered = LowerToMaxwell(std::array{first, second, Exit});
@@ -204,7 +233,7 @@ TEST_CASE("Yoshi one-dimensional surfaces retain masks and strong stores",
 
 TEST_CASE("Yoshi surface atomics match Maxwell bound U32 operation fields",
           "[video_core][ampere][yoshi]") {
-    for (const u32 dimension : {0U, 1U, 3U, 4U, 5U}) {
+    for (const u32 dimension : {0U, 1U, 2U, 3U, 4U, 5U}) {
         for (u32 operation = 0; operation <= 8; ++operation) {
             auto instruction = Surface(0x593, dimension, 0x001ee000);
             Set(instruction, 87, 4, operation);
@@ -219,7 +248,7 @@ TEST_CASE("Yoshi surface atomics match Maxwell bound U32 operation fields",
         }
     }
     for (const auto [bit, count, value] : std::array{
-             std::array{87U, 4U, 9U}, std::array{61U, 3U, 2U},
+             std::array{87U, 4U, 9U}, std::array{61U, 3U, 6U},
              std::array{54U, 5U, 18U}, std::array{40U, 14U, 0x2000U},
              std::array{59U, 1U, 1U}, std::array{73U, 1U, 1U},
              std::array{96U, 1U, 1U}, std::array{32U, 8U, 246U},

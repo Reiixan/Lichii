@@ -861,6 +861,10 @@ public:
             GuardPools(gpu_addr, size);
         }
     }
+    /// True when StampWrite performs work on the current thread.
+    [[nodiscard]] bool StampsWrites() const noexcept {
+        return on_back_thread && render_unlend;
+    }
     /// The back's direct guest writes, by path, as CheckRenderRead names them.
     enum class Writer : u8 { Word, Block, ConstantData, Payload, Gather, Count };
 #ifdef _MSC_VER

@@ -48,6 +48,7 @@ The following are handled by Eden's externals:
 
 * [FFmpeg](https://ffmpeg.org/) (should use `-DLICHII_USE_EXTERNAL_FFMPEG=ON`)
 * [SDL3](https://www.libsdl.org/download-2.0.php) 3.2.10+ (Use `-DLICHII_USE_BUNDLED_SDL2=ON` to reduce compile time)
+* [RenHDrum 0.8.0](https://github.com/trzz1214/RenHDrum/tree/493dfddc7967bd184423d16b84287882e0e363ec) by Three-Dola (optional, MIT). Native x86-64 Windows MSVC and Linux glibc builds with Rust 1.87+ and Cargo compile the pinned source with `--locked`. Keep `renhdrum.dll` or `librenhdrum.so` beside the executable. Use `-DENABLE_RENHDRUM=OFF` to omit it. For Switch 2 Pro USB output use `-DLICHII_USE_BUNDLED_SDL3=ON -DENABLE_LIBUSB=ON` so SDL includes the raw report patch. Linux source builds of SDL need the [SDL development packages](https://github.com/libsdl-org/SDL/blob/release-3.4.20/docs/README-linux.md) for the display backends you use.
 
 All other dependencies will be downloaded and built by [CPM](https://github.com/cpm-cmake/CPM.cmake/) if `LICHII_USE_CPM` is on, but will always use system dependencies if available (UNIX-like only):
 

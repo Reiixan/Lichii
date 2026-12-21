@@ -9,6 +9,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 
@@ -473,17 +474,20 @@ std::map<u32, u32> Constants(const std::vector<u32>& code) {
     return constants;
 }
 
-void RequireHmmaMatrixTypes(const std::vector<u32>& code, u32 columns = 8) {
+// Requires exactly the A (rows x 16), B (16 x columns) and accumulator (rows x columns) types.
+void RequireHmmaMatrixTypes(const std::vector<u32>& code, u32 columns = 8, u32 rows = 16) {
     const auto constants = Constants(code);
     const auto types = Instructions(code, OP_TYPE_COOPERATIVE_MATRIX);
     REQUIRE(types.size() == 3);
+    std::array<u32, 3> rows_by_use{};
     std::array<u32, 3> columns_by_use{};
     for (const auto& words : types) {
         REQUIRE(words.size() == 6);
         REQUIRE(constants.at(words[2]) == 3); // Subgroup scope
-        REQUIRE(constants.at(words[3]) == 16);
+        rows_by_use.at(constants.at(words[5])) = constants.at(words[3]);
         columns_by_use.at(constants.at(words[5])) = constants.at(words[4]);
     }
+    REQUIRE(rows_by_use == std::array<u32, 3>{rows, 16, rows});          // A, B, accumulator
     REQUIRE(columns_by_use == std::array<u32, 3>{16, columns, columns}); // A, B, accumulator
 }
 
@@ -624,7 +628,7 @@ TEST_CASE("A deferred compute pipeline that uses the reference SPIR-V takes the 
     // pipeline must keep the full subgroups that SPIR-V needs.
     TensorProgram fixture{3, 16};
     fixture.profile.support_cooperative_hmma_16x16x16 = true;
-    fixture.profile.max_compute_shared_memory_size = 2 * 384 * 4;
+    fixture.profile.max_compute_shared_memory_size = 2 * 576 * 4;
     const std::vector<u32> reference =
         Vulkan::EmitComputeShader(fixture.profile, fixture.program, 0x1234);
     REQUIRE(HasCapability(reference, CAPABILITY_COOPERATIVE_MATRIX));
@@ -860,13 +864,77 @@ TEST_CASE("16x16x16 cooperative HMMA runs both depths through shared memory",
         RequireVulkanMemoryModel(code);
         RequireHmmaMatrixTypes(code, 16);
         REQUIRE(fixture.program.info.uses_cooperative_matrix);
-        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 9);
+        // A and B are loaded once for all three, C once for the first; each result feeds the
+        // next as a matrix, and only the last is stored.
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 3);
         REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 3);
-        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 3);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 1);
         REQUIRE(Instructions(code, 202).empty()); // OpBitFieldUExtract
         REQUIRE(Instructions(code, 57).empty());  // OpFunctionCall
         REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
-        REQUIRE(fixture.program.shared_memory_size == 2 * 384 * 4);
+        REQUIRE(fixture.program.shared_memory_size == 2 * 576 * 4);
+    }
+}
+
+// Intel Xe2's only fp16 shape: each HMMA is one transposed product, D^T = B^T A^T + C^T.
+TEST_CASE("8x16x16 cooperative HMMA runs each HMMA as one transposed product",
+          "[video_core][tensor][ampere]") {
+    for (const auto& [depth, version] : {std::pair{16U, 0x00010500U}, std::pair{16U, 0x00010600U},
+                                        std::pair{8U, 0x00010600U}}) {
+        TensorProgram fixture{3, depth};
+        fixture.profile.supported_spirv = version;
+        fixture.profile.support_cooperative_hmma_8x16x16 = true;
+        const auto code = fixture.Emit("cooperative-8x16x16-k" + std::to_string(depth) + "-" +
+                                       std::to_string(version));
+        REQUIRE(code[1] == version);
+        REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
+        RequireVulkanMemoryModel(code);
+        RequireHmmaMatrixTypes(code, 16, 8);
+        REQUIRE(fixture.program.info.uses_cooperative_matrix);
+        // A^T and B^T are loaded once for all three, C^T once for the first; each result feeds
+        // the next as a matrix, and only the last D^T is stored.
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_LOAD).size() == 3);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 3);
+        REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_STORE).size() == 1);
+        REQUIRE(Instructions(code, 57).empty());  // OpFunctionCall
+        REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
+        REQUIRE(fixture.program.shared_memory_size == 2 * 576 * 4);
+        // The access chain index of each shared-memory pointer: the A tile is the subgroup's base,
+        // B and C are OpIAdd(base, 192) and OpIAdd(base, 384) with HmmaTileStride = 12.
+        std::map<u32, std::vector<u32>> definitions;
+        for (const u32 opcode : {65U, 128U}) { // OpAccessChain, OpIAdd
+            for (auto& words : Instructions(code, opcode)) {
+                definitions.emplace(words[1], std::move(words));
+            }
+        }
+        const auto constants = Constants(code);
+        const auto index = [&](u32 pointer) { return definitions.at(pointer).back(); };
+        const auto tile_offset = [&](u32 id, u32 base) {
+            const auto& add = definitions.at(id);
+            return add[2] == base ? constants.at(add[3]) : ~0U;
+        };
+        const auto loads = Instructions(code, OP_COOPERATIVE_MATRIX_LOAD);
+        const auto mul_adds = Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD);
+        const auto stores = Instructions(code, OP_COOPERATIVE_MATRIX_STORE);
+        // loads[0] = A^T (A tile, ColumnMajor), loads[1] = B^T (B tile, RowMajor),
+        // loads[2] = C^T (C tile, ColumnMajor); D^T stored ColumnMajor over C.
+        const auto& load_a = loads[0];
+        const auto& load_b = loads[1];
+        const auto& load_c = loads[2];
+        const u32 base = index(load_a[2]);
+        REQUIRE(tile_offset(index(load_b[2]), base) == 192);
+        REQUIRE(tile_offset(index(load_c[2]), base) == 384);
+        // The store runs in the third chained HMMA, which computes its own OpIAdd(base, 384).
+        REQUIRE(constants.at(definitions.at(index(stores[0][0]))[3]) == 384);
+        REQUIRE(constants.at(load_a[3]) == 1);     // ColumnMajor (A^T)
+        REQUIRE(constants.at(load_b[3]) == 0);     // RowMajor (B^T)
+        REQUIRE(constants.at(load_c[3]) == 1);     // ColumnMajor (C^T)
+        REQUIRE(constants.at(stores[0][2]) == 1);  // ColumnMajor (D^T)
+        for (const auto& mul_add : mul_adds) {
+            // D^T = B^T * A^T + C^T: lhs is B^T (loads[1]), rhs is A^T (loads[0]).
+            REQUIRE(mul_add[2] == load_b[1]);
+            REQUIRE(mul_add[3] == load_a[1]);
+        }
     }
 }
 
@@ -884,7 +952,7 @@ TEST_CASE("16x16x16 cooperative HMMA falls back to the software helper",
         fixture.program.info.requires_coherent_image_memory = true;
     }
     SECTION("scratch past the shared memory limit") {
-        fixture.profile.max_compute_shared_memory_size = 2 * 384 * 4 - 4;
+        fixture.profile.max_compute_shared_memory_size = 2 * 576 * 4 - 4;
     }
     const auto code = fixture.Emit();
     REQUIRE_FALSE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));

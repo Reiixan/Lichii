@@ -8,6 +8,7 @@
 #include <memory>
 #include <thread>
 
+#include <QMessageBox>
 #include <QSignalBlocker>
 #include <QTabBar>
 #include <QVBoxLayout>
@@ -20,7 +21,7 @@
 #include "core/hle/service/sm/sm.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
-#include "qt_common/qt_compat.h"
+#include "input_common/drivers/joycon2link.h"
 #include "ui_configure_input.h"
 #include "ui_configure_input_advanced.h"
 #include "ui_configure_input_player.h"
@@ -155,11 +156,8 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
                 &ConfigureInput::UpdateAllInputDevices);
         connect(player_controllers[i], &ConfigureInputPlayer::RefreshInputProfiles, this,
                 &ConfigureInput::UpdateAllInputProfiles, Qt::QueuedConnection);
-        connect(connected_controller_checkboxes[i], &QCheckBox::STATE_CHANGED,
-                [this, i](int state) {
-                    // Keep activated controllers synced with the "Connected Controllers" checkboxes
-                    player_controllers[i]->ConnectPlayer(state == Qt::Checked);
-                });
+        connect(connected_controller_checkboxes[i], &QCheckBox::toggled, player_controllers[i],
+                &ConfigureInputPlayer::ConnectPlayer);
 
         // Remove/hide all the elements that exceed max_players, if applicable.
         if (i >= max_players) {
@@ -205,11 +203,81 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
         CallConfigureDialog<ConfigureMotionTouch>(*this, input_subsystem);
     });
 
+    const bool can_join = player_controllers[0]->CanSelectDirectJoyCon(2);
+    const bool can_split = max_players >= 2 && player_controllers[0]->CanSelectDirectJoyCon(0) &&
+                           player_controllers[1]->CanSelectDirectJoyCon(1);
+    if (can_join || can_split) {
+        direct_joycon_actions = new QWidget(this);
+        direct_joycon_actions->setProperty("spotlightTransparent", true);
+    }
+    auto* direct_controls = direct_joycon_actions ? new QHBoxLayout(direct_joycon_actions) : nullptr;
+    if (direct_controls) {
+        direct_controls->setContentsMargins(0, 0, 0, 0);
+        ui->verticalLayout_5->insertWidget(0, direct_joycon_actions);
+    }
+    if (can_join) {
+        auto* join = new Spotlight::PillButton(tr("Join Joy-Cons on P1"), {});
+        direct_controls->addWidget(join);
+        connect(join, &QAbstractButton::clicked, this, [this] {
+            auto* const p1 = player_controllers[0];
+            auto* const p2 = player_controllers[1];
+            if (!p1->CanSelectDirectJoyCon(2)) {
+                return;
+            }
+            // Keep the bindings each player customized, P1's over P2's.
+            const auto p1_previous = p1->CurrentBindings();
+            const auto p1_defaults = p1->DirectLayoutDefaults();
+            const auto p2_previous = p2->CurrentBindings();
+            const auto p2_defaults = p2->DirectLayoutDefaults();
+            p1->SelectDirectJoyCon(2);
+            p1->KeepCustomDirectBindings(p2_previous, p2_defaults, 1);
+            p1->KeepCustomDirectBindings(p1_previous, p1_defaults, -1);
+            connected_controller_checkboxes[0]->setChecked(true);
+            if (player_controllers[1]->UsesDirectJoyCon()) {
+                PropagatePlayerNumberChanged(1, false);
+            }
+        });
+    }
+    if (can_split) {
+        auto* split = new Spotlight::PillButton(tr("Split Joy-Cons across P1 and P2"), {});
+        direct_controls->addWidget(split);
+        connect(split, &QAbstractButton::clicked, this, [this] {
+            auto* const p1 = player_controllers[0];
+            auto* const p2 = player_controllers[1];
+            if (!p1->CanSelectDirectJoyCon(0) || !p2->CanSelectDirectJoyCon(1)) {
+                return;
+            }
+            // As the Join/Split hotkey does, do not take over a connected P2 that is not a
+            // JoyCon2Link Direct controller: Split would replace its device and lose its custom
+            // bindings.
+            if (connected_controller_checkboxes[1]->isChecked() && !p2->UsesDirectJoyCon()) {
+                QMessageBox::information(
+                    this, tr("Split Joy-Cons across P1 and P2"),
+                    tr("Player 2 is connected with a controller that is not a JoyCon2Link Direct "
+                       "Joy-Con. Disconnect Player 2 or change its device first."));
+                return;
+            }
+            // Keep the bindings each player customized on the hand it now has, P1's over P2's.
+            const auto p1_previous = p1->CurrentBindings();
+            const auto p1_defaults = p1->DirectLayoutDefaults();
+            const auto p2_previous = p2->CurrentBindings();
+            const auto p2_defaults = p2->DirectLayoutDefaults();
+            p1->SelectDirectJoyCon(0);
+            p2->SelectDirectJoyCon(1);
+            p1->KeepCustomDirectBindings(p1_previous, p1_defaults, 0);
+            p2->KeepCustomDirectBindings(p2_previous, p2_defaults, 1);
+            p2->KeepCustomDirectBindings(p1_previous, p1_defaults, 1);
+            connected_controller_checkboxes[0]->setChecked(true);
+            connected_controller_checkboxes[1]->setChecked(true);
+        });
+    }
+
     connect(ui->buttonClearAll, &QPushButton::clicked, [this] { ClearAll(); });
     connect(ui->buttonRestoreDefaults, &QPushButton::clicked, [this] { RestoreDefaults(); });
 
     RetranslateUI();
     LoadConfiguration();
+    last_applied_direct_split = AppliedDirectSplit();
 }
 
 void ConfigureInput::PropagatePlayerNumberChanged(size_t player_index, bool checked,
@@ -250,6 +318,28 @@ QCheckBox* ConfigureInput::PlayerConnected(std::size_t player) const {
 
 ConfigureInputPlayer* ConfigureInput::Player(std::size_t player) const {
     return player_controllers[player];
+}
+
+QWidget* ConfigureInput::DirectJoyConActions() const {
+    return direct_joycon_actions;
+}
+
+QWidget* ConfigureInput::BindConsoleMode() {
+    auto* mode = new Spotlight::SegmentedControl({tr("Handheld"), tr("Docked")},
+                                                 Spotlight::SegmentedControl::Kind::Accent, 38);
+    const auto sync = [this, mode] {
+        const QSignalBlocker blocker(mode);
+        mode->SetCurrentIndex(ui->radioDocked->isChecked() ? 1 : 0);
+        mode->setEnabled(ui->radioDocked->isEnabled() || ui->radioUndocked->isEnabled());
+    };
+    connect(ui->radioDocked, &QAbstractButton::toggled, mode, sync);
+    connect(this, &ConfigureInput::DockedStateChanged, mode, sync);
+    connect(mode, &Spotlight::SegmentedControl::CurrentChanged, this, [this, sync](int index) {
+        (index == 1 ? ui->radioDocked : ui->radioUndocked)->click();
+        sync();
+    });
+    sync();
+    return mode;
 }
 
 QWidget* ConfigureInput::MappingPage() {
@@ -299,7 +389,42 @@ QWidget* ConfigureInput::MappingPage() {
     };
     size_to_current();
     connect(ui->tabWidget, &QTabWidget::currentChanged, mapping_page, size_to_current);
-    layout->addWidget(players, 0, Qt::AlignLeft);
+    auto* actions = new QHBoxLayout;
+    actions->addWidget(players);
+    actions->addStretch();
+    auto* view = new Spotlight::PillButton(tr("Controller view"));
+    actions->addWidget(view);
+    auto* reset = new Spotlight::PillButton(tr("Restore defaults"),
+                                            QStringLiteral("arrow-counter-clockwise"));
+    actions->addWidget(reset);
+    layout->addLayout(actions);
+    for (int index = 0; index < static_cast<int>(player_count); ++index) {
+        auto* device = Player(index)->findChild<QComboBox*>(QStringLiteral("comboDevices"));
+        connect(device, &QComboBox::currentIndexChanged, reset,
+                [this, index, reset](int selection) {
+                    if (ui->tabWidget->currentIndex() == index) {
+                        reset->setEnabled(selection > 0);
+                    }
+                });
+    }
+    const auto show_bindings = [this, view, reset](int index) {
+        if (index < 0 || index >= static_cast<int>(player_count)) {
+            return;
+        }
+        auto* player = Player(index);
+        player->SetBindingListVisible(!view->isChecked());
+        auto* device = player->findChild<QComboBox*>(QStringLiteral("comboDevices"));
+        reset->setEnabled(device->currentIndex() > 0);
+    };
+    view->setCheckable(true);
+    connect(view, &QAbstractButton::toggled, this, [this, view, show_bindings](bool diagram) {
+        view->setText(diagram ? tr("Button list") : tr("Controller view"));
+        show_bindings(ui->tabWidget->currentIndex());
+    });
+    connect(ui->tabWidget, &QTabWidget::currentChanged, mapping_page, show_bindings);
+    connect(reset, &QAbstractButton::clicked, this,
+            [this] { Player(ui->tabWidget->currentIndex())->RestoreDefaults(); });
+    show_bindings(ui->tabWidget->currentIndex());
     for (auto* tab : player_tabs) {
         tab->setProperty("spotlightTransparent", true);
     }
@@ -330,6 +455,31 @@ void ConfigureInput::ApplyConfiguration() {
     Settings::values.vibration_enabled.SetValue(ui->vibrationGroup->isChecked());
     Settings::values.motion_enabled.SetValue(ui->motionGroup->isChecked());
     Settings::values.players.SetGlobal(was_global);
+
+    const auto applied_split = AppliedDirectSplit();
+    if (applied_split && applied_split != last_applied_direct_split) {
+        InputCommon::NotifyJoyCon2LinkLayout(*applied_split);
+    }
+    last_applied_direct_split = applied_split;
+}
+
+std::optional<bool> ConfigureInput::AppliedDirectSplit() const {
+    const auto* p1 = system.HIDCore().GetEmulatedControllerByIndex(0);
+    if (!p1->IsConnected(false) || !player_controllers[0]->UsesDirectJoyCon()) {
+        return std::nullopt;
+    }
+    using Style = Core::HID::NpadStyleIndex;
+    const auto p1_style = p1->GetNpadStyleIndex(false);
+    if (p1_style == Style::JoyconDual) {
+        return false;
+    }
+    const auto* p2 = system.HIDCore().GetEmulatedControllerByIndex(1);
+    if (p1_style == Style::JoyconLeft && p2->IsConnected(false) &&
+        p2->GetNpadStyleIndex(false) == Style::JoyconRight &&
+        player_controllers[1]->UsesDirectJoyCon()) {
+        return true;
+    }
+    return std::nullopt;
 }
 
 void ConfigureInput::RestoreConfiguration() {

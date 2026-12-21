@@ -8,6 +8,8 @@
 
 #include <array>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -161,6 +163,18 @@ public:
                 reader.setScaledSize(size.scaled(max_size, Qt::KeepAspectRatio).expandedTo({1, 1}));
             }
             picture = QPixmap::fromImage(reader.read());
+            if (picture.isNull()) {
+                // Once per game: every library refresh makes its items again.
+                static std::mutex logged_mutex;
+                static std::set<u64> logged;
+                const u64 program_id = item->data(ProgramIdRole).toULongLong();
+                std::scoped_lock lock{logged_mutex};
+                if (logged.insert(program_id).second) {
+                    LOG_WARNING(Frontend, "The picture for {:016X} ({} bytes) can't be decoded: {}",
+                                program_id, picture_data.size(),
+                                reader.errorString().toStdString());
+                }
+            }
         }
         const bool has_icon = !picture.isNull();
         if (!has_icon) {

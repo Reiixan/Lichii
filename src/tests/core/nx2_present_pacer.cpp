@@ -146,3 +146,78 @@ TEST_CASE("NX2 vsync timer steps in only when the display stops", "[core][nx2_pr
     REQUIRE_FALSE(TimerVsyncSignals(Start, 20, Start + 100ms, OneVblank));
     REQUIRE(TimerVsyncSignals(Start, 20, Start + 101ms, OneVblank));
 }
+
+TEST_CASE("NX2 display refresh rate follows 120 Hz capability and caps",
+          "[core][nx2_present_pacer]") {
+    using Service::Nx2DisplayRefreshRateHz;
+    using Service::Nx2DisplayRefreshRateWireMode;
+    using Service::Nx2EffectiveVsyncRateHz;
+    using Service::Nx2PacedVblankInterval;
+    using Service::Nx2RealTimeSpeedPercent;
+    using Service::Nx2RequestedFrameDurationUs;
+
+    // Default 60 Hz until the game requests 120 Hz capability.
+    REQUIRE(Nx2DisplayRefreshRateHz(false, true, false, 0, 0) == 60);
+    REQUIRE(Nx2DisplayRefreshRateWireMode(60) == 1);
+
+    // Uncapped / Target_Auto / Target_120 honors 120 Hz capability.
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 0) == 120);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 120) == 120);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 120, 0) == 120);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 240, 0) == 120);
+    REQUIRE(Nx2DisplayRefreshRateWireMode(120) == 2);
+
+    // Caps below 120 Hz, non-default sub-120 user vsync, online lock, or EDEN_NX2_DISPLAY_120=0 keep 60 Hz.
+    REQUIRE(Nx2DisplayRefreshRateHz(true, false, false, 0, 0) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, true, 0, 0) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 60, 0) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 90, 0) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 30) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 60) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 90) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 0, 30) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 0, 59) == 60);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 0, 90) == 60);
+    // Default 60 Hz and legitimate >=120 Hz custom vsync allow 120 Hz capability.
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 0, 60) == 120);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 0, 120) == 120);
+    REQUIRE(Nx2DisplayRefreshRateHz(true, true, false, 0, 0, 240) == 120);
+
+    // Sub-60 and above-60 user vsync limits stay untouched; only default 60 Hz follows 120 Hz display.
+    REQUIRE(Nx2EffectiveVsyncRateHz(30, 60, false) == 30);
+    REQUIRE(Nx2EffectiveVsyncRateHz(30, 120, false) == 30);
+    REQUIRE(Nx2EffectiveVsyncRateHz(45, 60, false) == 45);
+    REQUIRE(Nx2EffectiveVsyncRateHz(60, 60, false) == 60);
+    REQUIRE(Nx2EffectiveVsyncRateHz(60, 120, false) == 120);
+    REQUIRE(Nx2EffectiveVsyncRateHz(90, 60, false) == 90);
+    REQUIRE(Nx2EffectiveVsyncRateHz(60, 120, true) == 60);
+
+    // PresentInterval respects display refresh floor without halving multi-vblank 120 Hz timing words.
+    REQUIRE(Nx2PacedVblankInterval(1, 120, 60, 100) == 16'666'666ns);
+    REQUIRE(Nx2PacedVblankInterval(2, 120, 60, 100) == 16'666'666ns);
+    REQUIRE(Nx2PacedVblankInterval(4, 120, 60, 100) == 33'333'333ns);
+    REQUIRE(Nx2PacedVblankInterval(1, 120, 120, 100) == 8'333'333ns);
+    REQUIRE(Nx2PacedVblankInterval(2, 120, 120, 100) == 16'666'666ns);
+    REQUIRE(Nx2PacedVblankInterval(1, 60, 120, 100) == 16'666'666ns);
+    REQUIRE(Nx2PacedVblankInterval(2, 60, 60, 100) == 33'333'333ns);
+
+    // Per-present requested guest duration keeps real-time % accurate across mixed-rate windows.
+    // Case A: 0x1003c (1 @ 60 Hz) while display is 120 Hz -> 100%, not 50%.
+    const auto req_60 = 599 * Nx2RequestedFrameDurationUs(1, 60);
+    REQUIRE(Nx2RealTimeSpeedPercent(req_60, 599 * 16'667LL) == 99);
+    // Case B: 0x20078 (2 @ 120 Hz) while display is 60 Hz -> 100%, not 200%.
+    const auto req_2x120 = 599 * Nx2RequestedFrameDurationUs(2, 120);
+    REQUIRE(Nx2RealTimeSpeedPercent(req_2x120, 599 * 16'667LL) == 99);
+    // Case C: mid-window 120 -> 60 switch (590 @ 120 Hz + 9 @ 60 Hz) -> ~100%, not 197%.
+    const auto req_mixed_down =
+        590 * Nx2RequestedFrameDurationUs(1, 120) + 9 * Nx2RequestedFrameDurationUs(1, 60);
+    const auto actual_mixed_down = 590 * 8'333LL + 9 * 16'667LL;
+    REQUIRE(Nx2RealTimeSpeedPercent(req_mixed_down, actual_mixed_down) == 99);
+    // Case D: mid-window 60 -> 120 switch (590 @ 60 Hz + 9 @ 120 Hz) -> ~100%, not 50%.
+    const auto req_mixed_up =
+        590 * Nx2RequestedFrameDurationUs(1, 60) + 9 * Nx2RequestedFrameDurationUs(1, 120);
+    const auto actual_mixed_up = 590 * 16'667LL + 9 * 8'333LL;
+    REQUIRE(Nx2RealTimeSpeedPercent(req_mixed_up, actual_mixed_up) == 99);
+    // Case E: genuine 2x speedup (60 Hz requested, running at 120 Hz) still flags ~200%.
+    REQUIRE(Nx2RealTimeSpeedPercent(req_60, 599 * 8'333LL) == 200);
+}

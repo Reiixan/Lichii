@@ -796,6 +796,10 @@ u64 GPU::RunOnGpuThread(std::function<void()>&& action) {
     return impl->RequestSyncOperation(std::move(action));
 }
 
+bool GPU::RunOnGpuThreadSync(std::function<void()>&& action) {
+    return impl->RunSyncOperation(std::move(action));
+}
+
 u64 GPU::CurrentSyncRequestFence() const {
     return impl->CurrentSyncRequestFence();
 }

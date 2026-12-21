@@ -13,11 +13,39 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <version>
 #include <boost/container/static_vector.hpp>
 
 #include <dynarmic/common/spin_lock.h>
 
 namespace Dynarmic {
+
+namespace Detail {
+
+inline void StoreReservationAddress(std::uint64_t& target, std::uint64_t value,
+                                    std::memory_order order) noexcept {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+    std::atomic_ref<std::uint64_t>{target}.store(value, order);
+#elif defined(__GNUC__) || defined(__clang__)
+    int builtin_order = __ATOMIC_SEQ_CST;
+    switch (order) {
+    case std::memory_order_relaxed:
+        builtin_order = __ATOMIC_RELAXED;
+        break;
+    case std::memory_order_release:
+        builtin_order = __ATOMIC_RELEASE;
+        break;
+    default:
+        builtin_order = __ATOMIC_SEQ_CST;
+        break;
+    }
+    __atomic_store_n(&target, value, builtin_order);
+#else
+    std::atomic_ref<std::uint64_t>{target}.store(value, order);
+#endif
+}
+
+}  // namespace Detail
 
 using VAddr = std::uint64_t;
 using Vector = std::array<std::uint64_t, 2>;
@@ -39,12 +67,14 @@ public:
         const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
 
 #ifdef ARCHITECTURE_arm64
-        std::atomic_ref<VAddr>{reservations[processor_id].address}.store(masked_address, std::memory_order_release);
+        Detail::StoreReservationAddress(reservations[processor_id].address, masked_address,
+                                        std::memory_order_release);
         const T value = op();
         std::memcpy(reservations[processor_id].value.data(), &value, sizeof(T));
 #else
         Lock();
-        std::atomic_ref<VAddr>{reservations[processor_id].address}.store(masked_address, std::memory_order_relaxed);
+        Detail::StoreReservationAddress(reservations[processor_id].address, masked_address,
+                                        std::memory_order_relaxed);
         const T value = op();
         std::memcpy(reservations[processor_id].value.data(), &value, sizeof(T));
         Unlock();

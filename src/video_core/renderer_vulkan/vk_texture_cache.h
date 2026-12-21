@@ -243,6 +243,12 @@ public:
         return false;
     }
 
+    /// Attachment-less passes are cut to their scissors where the render area costs
+    /// (AttachmentlessRenderArea, Device::HasRenderAreaCost)
+    bool CutsAttachmentlessRenderArea() const noexcept {
+        return device.HasRenderAreaCost();
+    }
+
     bool CanUploadMSAA() const noexcept {
         return true;
     }
@@ -315,6 +321,25 @@ public:
 
     VkImageView ResolveColorFeedback(const ImageView& sampled, const ImageView& attachment);
 
+    [[nodiscard]] bool MatchesActiveDepthFeedback(const ImageView& attachment) const noexcept;
+
+    VkImageView ResolveDepthFeedback(const ImageView& sampled, const ImageView& attachment,
+                                     Shader::TextureType texture_type,
+                                     VideoCommon::DepthFeedback mode);
+
+    void EndDepthFeedback() noexcept {
+        if (active_depth_feedback.valid) [[unlikely]] {
+            active_depth_feedback.valid = false;
+        }
+    }
+
+    void InvalidateDepthFeedback(VkImage handle) noexcept {
+        if (active_depth_feedback.valid && active_depth_feedback.source_image == handle)
+            [[unlikely]] {
+            active_depth_feedback.valid = false;
+        }
+    }
+
     bool IsFormatDitherable(VideoCore::Surface::PixelFormat format);
     bool IsFormatScalable(VideoCore::Surface::PixelFormat format);
 
@@ -333,7 +358,7 @@ public:
     bool UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale);
+                         std::array<f32, 2> motion_scale, bool preserve_native);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
     /// The backend that last drew a DLSS replacement and why, so each change is logged once.
@@ -360,7 +385,7 @@ public:
     bool UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale, bool reset);
+                         std::array<f32, 2> motion_scale, bool reset, bool preserve_native);
     std::unique_ptr<StreamlineDlssUpscaler> dlss_upscaler;
     bool dlss_unsupported{};
 #endif
@@ -464,6 +489,31 @@ public:
         bool used_this_frame{};
     };
     std::vector<ColorFeedbackSnapshot> color_feedback_snapshots;
+    struct DepthFeedbackSnapshot {
+        struct ViewEntry {
+            vk::ImageView view;
+            VkImageViewType view_type{};
+            VkComponentMapping swizzle{};
+        };
+        vk::Image image;
+        std::vector<ViewEntry> views;
+        VkFormat format{};
+        VideoCommon::Extent3D size{};
+        u64 tick{};
+        u32 unused_frames{};
+        bool used_this_frame{};
+    };
+    std::vector<DepthFeedbackSnapshot> depth_feedback_snapshots;
+    struct ActiveDepthFeedback {
+        VkImage source_image{};
+        VideoCommon::ImageId source_image_id{};
+        VideoCommon::SubresourceRange source_range{};
+        VkFormat format{};
+        VideoCommon::Extent3D extent{};
+        size_t snapshot_index{};
+        bool valid{};
+    };
+    ActiveDepthFeedback active_depth_feedback{};
     mutable std::mutex transient_pool_mutex;
     std::optional<VideoCommon::DepthImageReusePool<vk::Image>> depth_image_pool;
     /// TickFrame has logged that the image pool could not be made.
@@ -688,7 +738,8 @@ public:
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
     void DownloadMemory(std::span<VkBuffer> buffers, std::span<size_t> offsets,
-                        std::span<const VideoCommon::BufferImageCopy> copies);
+                        std::span<const VideoCommon::BufferImageCopy> copies,
+                        std::optional<bool> stencil_low_override = std::nullopt);
 
     void DownloadMemory(const StagingBufferRef& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
@@ -980,6 +1031,10 @@ public:
 
     [[nodiscard]] const VkComponentMapping& Swizzle() const noexcept {
         return swizzle_mapping;
+    }
+
+    [[nodiscard]] VkFormat ViewVkFormat() const noexcept {
+        return view_vk_format;
     }
 
     [[nodiscard]] bool HasIdentitySwizzle() const noexcept {

@@ -80,7 +80,8 @@ Result NpadVibrationDevice::Unmount() {
     return ResultSuccess;
 }
 
-Result NpadVibrationDevice::SendVibrationValue(const Core::HID::VibrationValue& value) {
+Result NpadVibrationDevice::SendVibrationValue(const Core::HID::VibrationValue& value,
+                                                bool nx2_mode2) {
     if (ref_counter == 0) {
         return ResultVibrationNotInitialized;
     }
@@ -102,7 +103,7 @@ Result NpadVibrationDevice::SendVibrationValue(const Core::HID::VibrationValue& 
     vibration_value.high_amplitude *= volume;
     vibration_value.low_amplitude *= volume;
 
-    xcd_handle->SetVibration(device_index, vibration_value);
+    xcd_handle->SetVibration(device_index, vibration_value, nx2_mode2);
     return ResultSuccess;
 }
 

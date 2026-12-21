@@ -12,6 +12,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -19,8 +20,12 @@
 #ifdef Q_OS_WIN
 #include <QtMath>
 #include <qt_windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "Dwmapi.lib")
+#endif
 #endif
 
 #include "lichii/game/search_field.h"
@@ -154,7 +159,7 @@ public:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
-        if (event->type() == QEvent::MouseButtonPress) {
+        if (event->type() == QEvent::MouseButtonPress && button && button->isVisible()) {
             const auto* press = static_cast<QMouseEvent*>(event);
             if (button->rect().contains(button->mapFromGlobal(press->globalPosition().toPoint()))) {
                 static_cast<QWidget*>(watched)->setAttribute(Qt::WA_NoMouseReplay);
@@ -164,7 +169,7 @@ protected:
     }
 
 private:
-    QWidget* button;
+    QPointer<QWidget> button;
 };
 
 /// "Emulation ▾": a pill with a caret, accent-ringed while its menu is open.
@@ -287,6 +292,29 @@ void SyncClientGeometry(QWidget& window) {
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
+// Undocumented messages Windows sends a captioned window to paint its themed caption and frame.
+constexpr UINT NcUahDrawCaption = 0x00AE;
+constexpr UINT NcUahDrawFrame = 0x00AF;
+
+// On Windows 10 (where NativeWindowCorners applies a window region that disables DWM non-client
+// rendering) or whenever DWM non-client rendering is off, DefWindowProc(WM_NCPAINT) paints classic
+// caption buttons and a 1 px caption-bottom line into the window DC over the client area. On
+// Windows 11 with DWM composing the frame normally, leaving WM_NCPAINT to DefWindowProc keeps
+// DWM's rounded border and drop shadow intact.
+bool SuppressNonClientPaint(HWND hwnd) {
+    if (!SystemRoundsWindows()) {
+        return true;
+    }
+    BOOL nc_rendering = FALSE;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED, &nc_rendering,
+                                     sizeof(nc_rendering))) ||
+        !nc_rendering) {
+        return true;
+    }
+    RECT rgn_box{};
+    return GetWindowRgnBox(hwnd, &rgn_box) != ERROR;
+}
+
 qintptr NativeResizeHit(QWidget& window, const MSG& msg) {
     RECT bounds{};
     if (IsZoomed(msg.hwnd) || !GetWindowRect(msg.hwnd, &bounds)) {
@@ -327,7 +355,38 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
         return false;
     }
 
+    // DefWindowProc paints classic non-client chrome (caption buttons and the 1 px caption-bottom
+    // rule) into the window DC for these messages once WM_NCCALCSIZE removes the non-client area,
+    // especially on Windows 10 where SetWindowRgn disables DWM non-client composition.
     switch (msg.message) {
+    case NcUahDrawCaption:
+    case NcUahDrawFrame:
+        *result = 0;
+        return true;
+    case WM_NCPAINT:
+        if (SuppressNonClientPaint(msg.hwnd)) {
+            *result = 0;
+            return true;
+        }
+        return false;
+    case WM_NCACTIVATE:
+        if (IsIconic(msg.hwnd)) {
+            return false;
+        }
+        // An lParam of -1 updates the activation state without repainting the non-client area.
+        *result = DefWindowProcW(msg.hwnd, WM_NCACTIVATE, msg.wParam, -1);
+        return true;
+    case WM_SETTEXT:
+    case WM_SETICON:
+        // Without WS_CAPTION DefWindowProc updates the title or icon (taskbar, Alt+Tab) without
+        // painting a caption. Restoring the style without SWP_FRAMECHANGED keeps the frame intact.
+        SetWindowLongPtrW(msg.hwnd, GWL_STYLE, style & ~WS_CAPTION);
+        *result = DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+        if (IsWindow(msg.hwnd)) {
+            SetWindowLongPtrW(msg.hwnd, GWL_STYLE,
+                              GetWindowLongPtrW(msg.hwnd, GWL_STYLE) | (style & WS_CAPTION));
+        }
+        return true;
     case WM_NCCALCSIZE: {
         auto& bounds = msg.wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(msg.lParam)->rgrc[0]
                                   : *reinterpret_cast<RECT*>(msg.lParam);
@@ -353,7 +412,9 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
             return true;
         }
         auto* child = CaptionChildAt(window, msg);
-        if ((style & WS_MAXIMIZEBOX) && MaximizeButton(child)) {
+        // Only Windows 11 shows Snap Layouts on HTMAXBUTTON hover; on Windows 10 leaving the
+        // button in HTCLIENT keeps DefWindowProc from handling HTMAXBUTTON non-client mouse events.
+        if (SystemRoundsWindows() && (style & WS_MAXIMIZEBOX) && MaximizeButton(child)) {
             *result = HTMAXBUTTON;
             return true;
         }
@@ -670,8 +731,8 @@ void WindowDragBar::mouseDoubleClickEvent(QMouseEvent* event) {
     QWidget::mouseDoubleClickEvent(event);
 }
 
-TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more,
-               QWidget* parent)
+TopBar::TopBar(GameListSearchField* search, QMenu* multiplayer, QMenu* add, QAction* settings,
+               QMenu* more, QWidget* parent)
     : WindowDragBar(parent), row(new QHBoxLayout), compact_row(new QHBoxLayout),
       platforms(new SegmentedControl({tr("All"), tr("Switch 2"), tr("Switch 1")},
                                      SegmentedControl::Kind::Light, 40, this)),
@@ -707,34 +768,58 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
         emit PlatformChanged(static_cast<Lichii::LibraryPlatform>(index));
     });
     row->addWidget(platforms);
+
+    const auto link_menu = [this](QAbstractButton* button, QMenu* menu, bool align_left = false) {
+        menu->installEventFilter(new MenuButtonPress(button, menu));
+        connect(button, &QAbstractButton::pressed, this, [button, menu, align_left] {
+            button->setDown(false);
+            const int x = align_left ? 0 : button->width() - menu->sizeHint().width();
+            menu->popup(button->mapToGlobal(QPoint(x, button->height() + 5)));
+        });
+    };
+
+    if (multiplayer != nullptr) {
+        multiplayer_button = new PillButton(tr("Multiplayer"), QStringLiteral("users"),
+                                            PillButton::Kind::Control, 40, this);
+        multiplayer_button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        multiplayer_button->setToolTip(tr("Multiplayer rooms and public lobby"));
+        multiplayer_button->setAccessibleName(tr("Multiplayer"));
+        row->addWidget(multiplayer_button);
+        connect(multiplayer_button, &QAbstractButton::pressed, multiplayer_button,
+                [button = multiplayer_button] { button->SetKind(PillButton::Kind::Light); });
+        connect(multiplayer, &QMenu::aboutToHide, multiplayer_button,
+                [button = multiplayer_button] { button->SetKind(PillButton::Kind::Control); });
+        link_menu(multiplayer_button, multiplayer, true);
+    }
+
     row->addStretch();
     row->addWidget(search);
 
-    const auto add_button = [&](QString icon, const QString& description) {
-        auto* button = new CircleButton(std::move(icon), 38, this);
-        button->setToolTip(description);
-        button->setAccessibleName(description);
+    auto* add_game = new CircleButton(QStringLiteral("plus"), 38, this);
+    add_game->setToolTip(tr("Add or load games"));
+    add_game->setAccessibleName(add_game->toolTip());
+    row->addWidget(add_game);
+    link_menu(add_game, add);
+
+    const auto action_button = [this](const QString& text, const QString& icon) {
+        auto* button = new PillButton(text, icon, PillButton::Kind::Control, 40, this);
+        button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        button->setAccessibleName(text);
         row->addWidget(button);
         return button;
     };
-    const auto link_menu = [this](CircleButton* button, QMenu* menu) {
-        menu->installEventFilter(new MenuButtonPress(button, menu));
-        connect(button, &QAbstractButton::pressed, this, [button, menu] {
-            button->setDown(false);
-            menu->popup(button->mapToGlobal(
-                QPoint(button->width() - menu->sizeHint().width(), button->height() + 5)));
-        });
-    };
-    link_menu(add_button(QStringLiteral("plus"), tr("Add or load games")), add);
-    auto* configure = add_button(QStringLiteral("gear-six"), tr("Settings"));
+    auto* configure = action_button(tr("Settings"), QStringLiteral("gear-six"));
     configure->setEnabled(settings->isEnabled());
     connect(settings, &QAction::changed, configure,
             [configure, settings] { configure->setEnabled(settings->isEnabled()); });
     connect(configure, &QAbstractButton::clicked, settings, &QAction::trigger);
-    link_menu(add_button(QStringLiteral("dots-three"), tr("More menus")), more);
+    link_menu(action_button(tr("Tools & help"), QStringLiteral("dots-three")), more);
     AddWindowControls(row);
     wide_minimum = row->minimumSize().width();
-    const int filters_width = platforms->sizeHint().width() + search_field->minimumWidth();
+    const int multiplayer_width =
+        multiplayer_button != nullptr ? multiplayer_button->sizeHint().width() + row->spacing() : 0;
+    const int filters_width =
+        platforms->sizeHint().width() + multiplayer_width + search_field->minimumWidth();
     compact_minimum = std::max(wide_minimum - filters_width - 2 * row->spacing(),
                                filters_width + row->spacing() + row->contentsMargins().left() +
                                    row->contentsMargins().right());
@@ -750,10 +835,18 @@ void TopBar::resizeEvent(QResizeEvent* event) {
         compact = needs_compact;
         if (compact) {
             compact_row->addWidget(platforms);
+            if (multiplayer_button != nullptr) {
+                compact_row->addWidget(multiplayer_button);
+            }
             compact_row->addWidget(search_field, 1);
         } else {
             row->insertWidget(3, platforms);
-            row->insertWidget(5, search_field);
+            if (multiplayer_button != nullptr) {
+                row->insertWidget(4, multiplayer_button);
+                row->insertWidget(6, search_field);
+            } else {
+                row->insertWidget(5, search_field);
+            }
         }
         setFixedHeight(compact ? 108 : 64);
     }

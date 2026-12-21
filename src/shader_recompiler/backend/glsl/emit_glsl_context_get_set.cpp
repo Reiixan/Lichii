@@ -345,7 +345,7 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, std::string_view val
 
 void EmitGetAttributeIndexed(EmitContext& ctx, IR::Inst& inst, std::string_view offset,
                              std::string_view vertex) {
-    const bool is_array{ctx.stage == Stage::Geometry};
+    const bool is_array{IsInputArray(ctx.stage)};
     const auto vertex_arg{is_array ? fmt::format(",{}", vertex) : ""};
     ctx.AddF32("{}=IndexedAttrLoad(int({}){});", inst, offset, vertex_arg);
 }

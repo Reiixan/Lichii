@@ -3,11 +3,19 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
 #include <catch2/catch_test_macros.hpp>
 
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
 #include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "shader_recompiler/frontend/maxwell/decode.h"
+#include "shader_recompiler/frontend/maxwell/structured_control_flow.h"
+#include "shader_recompiler/frontend/maxwell/translate_program.h"
+#include "shader_recompiler/host_translate_info.h"
 
 namespace {
 using Shader::Ampere::Instruction;
@@ -99,6 +107,34 @@ TEST_CASE("Ampere float-to-double conversion preserves its source and modifiers"
     }
     const Instruction unsupported{{0x002c7310, 2, 0x00201801, 0}};
     REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(std::array{unsupported, EXIT})));
+}
+
+/// Checks the scalar half conversions read their formats from the destination and source fields.
+TEST_CASE("Ampere scalar half conversion reads both formats from the fields", "[video_core][ampere]") {
+    // F2F.F32.F16 R23, R23: bits 75-76 hold the destination format (2: F32) and 84-85 the
+    // source's (1: F16).
+    const Instruction widening{{0x00177304, 0x00000017, 0x00101000, 0}};
+    const auto lowered = LowerToMaxwell(std::array{widening, EXIT});
+    INFO(lowered.error);
+    REQUIRE(static_cast<bool>(lowered));
+    REQUIRE(!lowered.instructions.empty());
+    REQUIRE(Shader::Maxwell::Decode(lowered.instructions.front()) == Shader::Maxwell::Opcode::F2F_reg);
+    CHECK(((lowered.instructions.front() >> 8) & 3) == 2);
+    CHECK(((lowered.instructions.front() >> 10) & 3) == 1);
+    CHECK(((lowered.instructions.front() >> 20) & 255) == 23);
+    // F2F.F16.F32 keeps its narrowing direction.
+    const Instruction narrowing{{0x00177304, 0x00000017, 0x00200800, 0}};
+    const auto narrow = LowerToMaxwell(std::array{narrowing, EXIT});
+    REQUIRE(static_cast<bool>(narrow));
+    CHECK(((narrow.instructions.front() >> 8) & 3) == 1);
+    CHECK(((narrow.instructions.front() >> 10) & 3) == 2);
+    // A half source's .H1, a 64-bit format and a half-to-half form stay rejected.
+    const Instruction upper_half{{0x00177304, 0x10000017, 0x00101000, 0}};
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{upper_half, EXIT})));
+    for (const u32 mode : {0x00100800U, 0x00201800U, 0x00300800U}) {
+        const Instruction convert{{0x00177304, 0x00000017, mode, 0}};
+        CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{convert, EXIT})));
+    }
 }
 
 /// Checks double-to-float rounding and rejects invalid register pairs or conversion modifiers.
@@ -1224,4 +1260,170 @@ TEST_CASE("Ampere FRND.F16 lowers floor and ceil rounding modes", "[video_core][
     REQUIRE(f2f_rp != 0);
     CHECK(((f2f_rp >> 39) & 0x0b) == 10);   // Ceil
     CHECK(((f2f_rp >> 41) & 1) == 1);       // H1
+}
+
+TEST_CASE("Ampere LEA constant-buffer carry-out uses R250 even when Rd is RZ",
+          "[video_core][ampere]") {
+    // LEA RZ, P1, R6, c[0][0x174], 0x4: sum goes to R250, no MOV to RZ, and ISETP compares R250.
+    const Instruction lea_rz{{0x06ff7a11, 0x00005d00, 0x078220ff, 0x040fe400}};
+    const auto lowered_rz = LowerToMaxwell(std::array{lea_rz, EXIT});
+    INFO(lowered_rz.error);
+    REQUIRE(static_cast<bool>(lowered_rz));
+    CHECK(CountMaxwell(lowered_rz, 0x5c98, 48) == 0);
+    const u64 iscadd_rz = FindMaxwell(lowered_rz, 0x5c18, 48);
+    REQUIRE(iscadd_rz != 0);
+    CHECK((iscadd_rz & 0xff) == 250);
+    CHECK(((iscadd_rz >> 8) & 0xff) == 6);
+    CHECK(((iscadd_rz >> 20) & 0xff) == 251);
+    CHECK(((iscadd_rz >> 39) & 0x1f) == 4);
+    const u64 isetp_rz = FindMaxwell(lowered_rz, 0x5b6, 52);
+    REQUIRE(isetp_rz != 0);
+    CHECK(((isetp_rz >> 3) & 7) == 1);
+    CHECK(((isetp_rz >> 8) & 0xff) == 250);
+    CHECK(((isetp_rz >> 20) & 0xff) == 251);
+
+    // Non-RZ LEA and guarded @P1 LEA writing P1 must emit MOV R6, R250 before ISETP mutates P1.
+    for (const u32 guard : {7U, 1U}) {
+        const Instruction lea_r6{{0x06060a11U | (guard << 12), 0x00005d00, 0x078220ff, 0x040fe400}};
+        const auto lowered = LowerToMaxwell(std::array{lea_r6, EXIT});
+        INFO(lowered.error);
+        REQUIRE(static_cast<bool>(lowered));
+        const auto find_index = [&](u64 opcode, u32 shift) -> size_t {
+            for (size_t i = 0; i < lowered.instructions.size(); ++i) {
+                if ((lowered.instructions[i] >> shift) == opcode)
+                    return i;
+            }
+            return lowered.instructions.size();
+        };
+        const size_t iscadd_idx = find_index(0x5c18, 48);
+        const size_t mov_idx = find_index(0x5c98, 48);
+        const size_t isetp_idx = find_index(0x5b6, 52);
+        REQUIRE(iscadd_idx < lowered.instructions.size());
+        REQUIRE(mov_idx < lowered.instructions.size());
+        REQUIRE(isetp_idx < lowered.instructions.size());
+        CHECK(iscadd_idx < mov_idx);
+        CHECK(mov_idx < isetp_idx);
+        const u64 mov = lowered.instructions[mov_idx];
+        CHECK((mov & 0xff) == 6);
+        CHECK(((mov >> 20) & 0xff) == 250);
+        CHECK(((mov >> 16) & 0xf) == guard);
+        const u64 isetp = lowered.instructions[isetp_idx];
+        CHECK(((isetp >> 3) & 7) == 1);
+        CHECK(((isetp >> 8) & 0xff) == 250);
+        CHECK(((isetp >> 20) & 0xff) == 251);
+        CHECK(((isetp >> 16) & 0xf) == guard);
+    }
+
+    // End-to-end LEA RZ carry-out -> LEA.HI.X -> IR evaluation & SPIR-V emission.
+    const Instruction lea_hi_x{{0x06067211, 0x000000ff, 0x008f24ff, 0x000fe400}};
+    const auto pair_lowered = LowerToMaxwell(std::array{lea_rz, lea_hi_x, EXIT});
+    INFO(pair_lowered.error);
+    REQUIRE(static_cast<bool>(pair_lowered));
+
+    class LeaEnvironment final : public Shader::Environment {
+    public:
+        explicit LeaEnvironment(std::span<const u64> code_) : code{code_} {
+            stage = Shader::Stage::Compute;
+        }
+        bool IsNativeProgram() const override { return true; }
+        bool HasNativeInstructions() const override { return true; }
+        bool IsCbufStorageBufferPointer(u32, u32) override { return false; }
+        u64 ReadInstruction(u32 address) override {
+            for (u32 i = 0; i < static_cast<u32>(code.size()); ++i) {
+                if (0x50U + i * 8U + ((i + 1U) / 3U) * 8U == address)
+                    return code[i];
+            }
+            FAIL("Read outside lowered program at " << address);
+            return 0;
+        }
+        u32 ReadCbufValue(u32, u32) override { return 0; }
+        Shader::TextureType ReadTextureType(u32) override { return Shader::TextureType::Color2D; }
+        Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override {
+            return Shader::TexturePixelFormat::A8B8G8R8_UNORM;
+        }
+        bool IsTexturePixelFormatInteger(u32) override { return false; }
+        u32 ReadViewportTransformState() override { return 1; }
+        u32 TextureBoundBuffer() const override { return 0; }
+        u32 LocalMemorySize() const override { return 0; }
+        u32 SharedMemorySize() const override { return 4096; }
+        std::array<u32, 3> WorkgroupSize() const override { return {32, 1, 1}; }
+        bool HasHLEMacroState() const override { return false; }
+        std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32, u32) override {
+            return std::nullopt;
+        }
+        void Dump(u64, u64) override {}
+
+    private:
+        std::span<const u64> code;
+    };
+
+    const auto evaluate = [&](u32 r6_init, u32 cbuf_val) -> u32 {
+        auto maxwell = pair_lowered.instructions;
+        // MOV R6, r6_init at start; STS [RZ+4], R6 before EXIT.
+        maxwell.insert(maxwell.begin(), 0x0100000000070000ULL | 6 | (15ULL << 12) | (u64{r6_init} << 20));
+        maxwell.insert(maxwell.end() - 1, 0xef58000000070000ULL | 6 | (255ULL << 8) | (4ULL << 48));
+
+        LeaEnvironment env{maxwell};
+        Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool;
+        Shader::Maxwell::Flow::CFG cfg{env, flow_pool, Shader::Maxwell::Location{0x50}};
+        Shader::ObjectPool<Shader::IR::Inst> inst_pool;
+        Shader::ObjectPool<Shader::IR::Block> block_pool;
+        auto program = Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg,
+                                                        Shader::HostTranslateInfo{});
+
+        Shader::Profile profile{};
+        profile.supported_spirv = 0x00010500;
+        const auto spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, program);
+        REQUIRE(spirv.size() > 5);
+        CHECK(spirv.front() == 0x07230203);
+
+        auto eval = [&](auto& self, Shader::IR::Value v) -> u32 {
+            v = v.Resolve();
+            if (v.IsImmediate())
+                return v.Type() == Shader::IR::Type::U1 ? u32{v.U1()} : v.U32();
+            const auto& inst = *v.Inst();
+            switch (inst.GetOpcode()) {
+            case Shader::IR::Opcode::Identity:
+                return self(self, inst.Arg(0));
+            case Shader::IR::Opcode::GetCbufU32: {
+                const auto bank = inst.Arg(0).Resolve();
+                const auto offset = inst.Arg(1).Resolve();
+                REQUIRE(bank.IsImmediate());
+                REQUIRE(offset.IsImmediate());
+                CHECK(bank.U32() == 0U);
+                CHECK(offset.U32() == 0x174U);
+                return cbuf_val;
+            }
+            case Shader::IR::Opcode::IAdd32:
+                return self(self, inst.Arg(0)) + self(self, inst.Arg(1));
+            case Shader::IR::Opcode::ShiftLeftLogical32:
+                return self(self, inst.Arg(0)) << self(self, inst.Arg(1));
+            case Shader::IR::Opcode::ShiftRightLogical32:
+                return self(self, inst.Arg(0)) >> self(self, inst.Arg(1));
+            case Shader::IR::Opcode::ULessThan:
+                return self(self, inst.Arg(0)) < self(self, inst.Arg(1));
+            case Shader::IR::Opcode::SelectU32:
+                return self(self, inst.Arg(0)) ? self(self, inst.Arg(1)) : self(self, inst.Arg(2));
+            default:
+                throw std::logic_error(std::string{Shader::IR::NameOf(inst.GetOpcode())});
+            }
+        };
+
+        std::optional<u32> stored;
+        for (const auto* block : program.blocks) {
+            for (const auto& inst : block->Instructions()) {
+                if (inst.GetOpcode() == Shader::IR::Opcode::WriteSharedU32)
+                    stored = eval(eval, inst.Arg(1));
+            }
+        }
+        REQUIRE(stored.has_value());
+        return *stored;
+    };
+
+    // r6 = 0, cbuf = 1 -> carry = ((0 << 4) + 1 < 1) = 0 -> LEA.HI.X = 0 (previously 1!)
+    CHECK(evaluate(0U, 1U) == 0U);
+    // r6 = 0x08000000, cbuf = 1 -> (0x80000000 + 1 < 1) = 0 -> LEA.HI.X = 0 + 0 = 0
+    CHECK(evaluate(0x08000000U, 1U) == 0U);
+    // r6 = 0x08000000, cbuf = 0x80000000 -> (0 + carry=1) -> LEA.HI.X = 1
+    CHECK(evaluate(0x08000000U, 0x80000000U) == 1U);
 }

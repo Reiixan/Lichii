@@ -1,0 +1,10 @@
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient
+        android:type="radial"
+        android:gradientRadius="72%p"
+        android:centerX="0.7"
+        android:centerY="0.36"
+        android:startColor="#78304E"
+        android:centerColor="#332239"
+        android:endColor="@color/panorama_background" />
+</shape>

@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">مرحلهٔ %1$d از %2$d</string>
+    <string name="panorama_setup_welcome">به Lichii خوش آمدید</string>
+    <string name="panorama_setup_welcome_body">بازی‌هایتان را اکنون اضافه کنید یا بعداً کتابخانه را در تنظیمات راه‌اندازی کنید.</string>
+    <string name="panorama_setup_notifications">اختیاری. برای بازگشت به بازی روی اعلان بزنید.</string>
+    <string name="panorama_setup_notifications_on">روشن</string>
+    <string name="panorama_setup_files">فایل‌های بازی</string>
+    <string name="panorama_setup_files_body">پوشهٔ بازی‌ها را انتخاب و فایل‌های لازم را وارد کنید.</string>
+    <string name="panorama_setup_firmware">بعضی بازی‌ها به فایل ZIP میان‌افزار نیاز دارند.</string>
+    <string name="panorama_setup_games">محل جستجوی بازی‌ها را انتخاب کنید.</string>
+    <string name="panorama_setup_scaling">اختیاری. برای تولید فریم، Lossless.dll را اضافه کنید.</string>
+    <string name="panorama_setup_ready">همه چیز آماده است</string>
+    <string name="panorama_setup_ready_body">هر زمان می‌توانید در تنظیمات پوشه اضافه کنید و فایل‌هایتان را مدیریت کنید.</string>
+    <string name="panorama_setup_open">باز کردن کتابخانه</string>
+</resources>

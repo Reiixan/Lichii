@@ -6,6 +6,7 @@
 package io.github.zortos293.lichii.features.settings.ui
 
 import android.content.Context
+import android.content.Intent
 import io.github.zortos293.lichii.LichiiApplication
 import android.os.Bundle
 import android.view.View
@@ -25,6 +26,7 @@ import java.io.IOException
 import io.github.zortos293.lichii.R
 import io.github.zortos293.lichii.databinding.ActivitySettingsBinding
 import io.github.zortos293.lichii.features.input.NativeInput
+import io.github.zortos293.lichii.features.settings.model.Settings
 import io.github.zortos293.lichii.features.settings.utils.SettingsFile
 import io.github.zortos293.lichii.fragments.ResetSettingsDialogFragment
 import io.github.zortos293.lichii.utils.*
@@ -45,6 +47,7 @@ class SettingsActivity : AppCompatActivity() {
         ThemeHelper.setTheme(this)
 
         super.onCreate(savedInstanceState)
+        applySettingsChrome()
 
         binding = ActivitySettingsBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -56,7 +59,12 @@ class SettingsActivity : AppCompatActivity() {
 
         val navHostFragment =
             supportFragmentManager.findFragmentById(R.id.fragment_container) as NavHostFragment
-        navHostFragment.navController.setGraph(R.navigation.settings_navigation, intent.extras)
+        val controller = navHostFragment.navController
+        val graph = controller.navInflater.inflate(R.navigation.settings_navigation)
+        if (intent.getBooleanExtra(OPEN_SEARCH, false)) {
+            graph.setStartDestination(R.id.settingsSearchFragment)
+        }
+        controller.setGraph(graph, intent.extras)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
@@ -203,5 +211,19 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun applyFullscreenPreference() {
         FullscreenHelper.applyToActivity(this)
+    }
+
+    companion object {
+        private const val OPEN_SEARCH = "open_settings_search"
+
+        fun openSearch(context: Context) {
+            val args = SettingsActivityArgs(null, Settings.MenuTag.SECTION_ROOT)
+            context.startActivity(
+                Intent(context, SettingsActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtras(args.toBundle())
+                    .putExtra(OPEN_SEARCH, true)
+            )
+        }
     }
 }

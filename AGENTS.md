@@ -12,6 +12,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 |---|---|
 | 040074A01BF12000 | Donkey Kong Bananza |
 | 040077201BE50000 | Kirby Air Riders |
+| 0400B7C00933A000 | Pikmin 4 |
 | 04007C6028AA8000 | Yoshi and the Mysterious Book (demo) |
 | 0400D4201C6EA000 | Mario Tennis Fever |
 | 0400E88025B1A000 | Star Fox |
@@ -30,17 +31,23 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0400486024DEC000 | The Legend of Zelda: Ocarina of Time |
 | 0400245021D2C000 | Yoshi and the Mysterious Book |
 | 0400DDB020648000 | Cyberpunk 2077: Ultimate Edition |
+| 04009570209F8000 | Hogwarts Legacy |
 | 0100606026F12000 | Final Fantasy Resonance |
 | 0100B8A026F14000 | Final Fantasy Resonance (1.0.1) |
+| 010038B015560000 | Final Fantasy Tactics - The Ivalice Chronicles (Switch 1) |
+| 01007E301AA90000 | Professor Layton and the New World of Steam (Switch 1) |
 | 0100EA80032EA000 | New Super Mario Bros. U Deluxe (Switch 1) |
 | 010019A01E2F2000 | Metroid Prime 4: Beyond (Switch 1) |
 | 040019A01E2F2001 | Metroid Prime 4: Beyond - Nintendo Switch 2 Edition |
+| 010012101468C000 | Metroid Prime Remastered (Switch 1) |
 | 0100152000022000 | Mario Kart 8 Deluxe (Switch 1) |
+| 0400152000022000 | Mario Kart 8 Deluxe - Nintendo Switch 2 Edition |
 | 040032B023CA4000 | Orbitals |
 | 0400921025B32000 | Sonic Frontiers (Switch 2 Edition) |
 | 04003F40232DE000 | Hyrule Warriors: Age of Imprisonment |
 | 010015100B514000 | Super Mario Bros. Wonder (Switch 1) |
 | 040015100B514001 | Super Mario Bros. Wonder - Nintendo Switch 2 Edition + Meetup in Bellabel Park |
+| 0400965017338001 | Super Mario Party Jamboree - Nintendo Switch 2 Edition + Jamboree TV |
 | 01004D300C5AE000 | Kirby and the Forgotten Land (Switch 1) |
 | 04004D300C5AE001 | Kirby and the Forgotten Land - Nintendo Switch 2 Edition |
 | 01007EF00011E000 | The Legend of Zelda: Breath of the Wild (Switch 1) |
@@ -66,17 +73,20 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 040074F013262001 | Xenoblade Chronicles 3 - Nintendo Switch 2 Edition |
 | 0400453019AA8001 | Xenoblade Chronicles X: Definitive Edition - Nintendo Switch 2 Edition |
 | 04003DC020784000 | Shine Post: Be Your Idol! |
+| 040091C0232EE000 | Persona 3 Reload |
+| 040023502410A000 | Cronos: The New Dawn |
 
 Add ids here when a report identifies a new game.
 
 ## Before writing a fix
 
-Lichii is a fork of [Eglantine](https://github.com/Djihads80/Eglantine). Do not guess, and do not rewrite a fix upstream already has.
+Start here for every incoming issue or PR, including performance work, before proposing a fix or writing code.
 
-1. `git remote add upstream https://github.com/Djihads80/Eglantine.git && git fetch upstream`.
-2. Check `upstream/nx2`, open and closed PRs, unmerged branches, and issues for the game and symptom (`gh pr list -R Djihads80/Eglantine --state all`, `gh issue list -R Djihads80/Eglantine --state all`, `gh pr diff <n>`). Read the diffs, not only the titles.
-3. If nx2 is behind `upstream/nx2`, merge upstream first. Port an existing upstream fix before writing a new one, and cite its PR or commit.
-4. Write a new fix only when nothing upstream addresses the root cause the log shows.
+1. Lichii is a fork of [Eglantine](https://github.com/Eglantine-Community/Eglantine). If `upstream` is missing, run `git remote add upstream https://github.com/Eglantine-Community/Eglantine.git`. Run `git fetch origin && git fetch upstream` and check `upstream/nx2` for comparison only. Never request or perform a sync with Eglantine. Don't merge its branches into Lichii or rebase onto them. Work from Lichii's own base even when it is behind.
+2. Search Lichii and Eglantine by game, program ID, symptom, error text, and subsystem. Check open and closed issues and PRs, including merged PRs (`gh issue list -R OWNER/REPO --state all --search "TERM" --limit 300`, `gh pr list -R OWNER/REPO --state all --search "TERM" --limit 300`). If either returns 300 results, narrow the search or page through the rest. Search branches and commits, including unmerged work (`git branch -r`, `git log --all -i --grep="TERM"`).
+3. Check other relevant emulators, including [nxnative](https://github.com/seedds/nxnative) for Switch 2 and [Eden](https://git.eden-emu.dev/eden-emu/eden) for Switch 1. Read the diffs, comments, and dependencies. On GitHub, run `gh pr diff NUMBER -R OWNER/REPO`. For Eden, append `/files` to the PR URL to open the [Forgejo diff](https://git.eden-emu.dev/eden-emu/eden/pulls/3606/files). Use logs, traces, or measurements to confirm the same root cause. Don't guess from titles or symptoms.
+4. Select individual PRs or commits that fix the same root cause. Port only the changes and dependencies the fix needs. Adapt them to preserve Lichii-specific features, follow the license, credit the authors, and link the source PR or commit. Write a new fix only if none applies. In that case, note what you checked and why any candidates didn't fit.
+5. Verify the fix against the original symptom. For performance work, report before-and-after measurements with the same workload, hardware, and settings.
 
 ## Live debug server
 
@@ -138,6 +148,7 @@ Use these before guessing. All are off unless the variable is set; pass them as 
 | Draw preparation reuse (would a cross-frame draw template hit, and what do those draws cost?) | `EDEN_NX2_DRAW_REUSE_PROBE=1` | One `Draw reuse per frame` line every 10 s: draws per frame and mean PrepareDraw us by class (key seen last frame, only earlier this frame, new) and path (full, delta); the gate (full-path hits' cost over 1.1 us, ms/frame); images created, deleted and joined, TIC table invalidations and TIC/TSC table moves, texture memo hits and misses per frame. Uses no profile zones, so fast Maxwell3D stays on. |
 | Shader stutter or not, boot and cache costs | `EDEN_NX2_STUTTER_TRACE=1` | One `Nx2Stutter` line per frame presented over 33 ms after the last, with its top cause (gfx/compute pipeline built on the GPU thread, pipeline wait, shader capture, texture, buffer, query/fence, present, other) and each GPU thread's ms; `Nx2StutterSummary` every 10 s (frame-time histogram, builds, cache lookups, cache file size); `Nx2Boot` boot phases with commit and peak commit. Frames over `EDEN_NX2_STUTTER_DETAIL_MS` (default 50) also get `Nx2StutterDetail`: each GPU thread's eight largest zones (ms/calls) and the rare sites that ran (device memory allocate/free, staging, buffer and image create/delete/GC, synchronous downloads, `Scheduler::Finish`), with each run over 2 ms by thread; the summary adds the sites per 10 s. Both lines end with the guest CPU JIT's work in the frame or window, summed over the cores: `jit=ms:..,blocks:..,clears:..,full:..,inval:..,inval_kib:..,fastmem:..` (compile ms, blocks compiled, code cache clears and those because it was full, invalidated blocks and their KiB, fastmem invalidation requests; the x64 backend fills only blocks, clears and fastmem requests), and the summary adds each core's code cache in use as `jit_cache_mib=core:MiB` (arm64 only). The category totals in the summary are every frame's steady cost, not hitch time. `python3 -I tools/nx2/cache_metrics.py parse <log>` turns a log into JSON, `compare` A/B runs; `tools/nx2/cache_bench.py` runs the cold/warm matrix on the PC. |
 | Texture creation and upload hitches (`Nx2Stutter` frames with `cause=texture`) | `EDEN_NX2_TC_TRACE=1` | A `TCTRACE create` line per image the cache creates (format, size, joins, ms including its upload), a `TCTRACE delete` line per image deleted (why, its flags as in `image_base.h` with `BadOverlap` kept for collector deletes, and whether the collector wrote it back to guest memory), a `TCTRACE stale-skip` line per image made over pages a dropped GPU-written image left stale (no upload: it keeps whatever its host memory held), and a `TCTRACE upload` line per whole-image upload: ms, then the part spent getting a staging buffer, touching each guest page first on the texture workers (`prefault`: Windows, 1 MiB or more), reading guest memory, and untiling (and converting) it on the CPU (read and untile are 0 for GPU decodes and for `chunked=true` uploads), and the page faults the whole process took meanwhile. What is left of ms is recording the copy. |
+| Partial texture remaps during transitions | `EDEN_NX2_TC_TRACE=1` | `TCTRACE remap` reports the changed GPU range, new staging downloads and bytes, whether an overlapping write-back was pending, and wall ms spent preserving the old contents (including waits, excluding scheduler handoff). Read-only remaps emit no line. |
 | Command corruption or pop-in | `EDEN_NX2_PB_CHECK=1`; A/B with `EDEN_NX2_PB_SNAPSHOT=0` or `EDEN_NX2_FETCH_DRAIN=1` | How many pushbuffer entries change between submit and parse. |
 | Commands read from memory instead of their submit-time copy (frames ahead, #392) | `EDEN_NX2_LIVE_READ_CHECK=1` | Every 10000 such entries, `Entries parsed from memory (<reason>): N checked, M differ` per reason, plus the first four differing entries per reason. GPU-written pages differ by design (the GPU rewrote them after submit), so compare against a frames-ahead-0 run. |
 | Split GPU thread races | `EDEN_NX2_SPLIT_CHECK=1` | Reports scheduler use from the wrong thread. |

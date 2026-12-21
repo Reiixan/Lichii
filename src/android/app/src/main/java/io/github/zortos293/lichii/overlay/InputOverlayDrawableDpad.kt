@@ -85,10 +85,9 @@ class InputOverlayDrawableDpad(
             }
             trackId = pointerId
         }
-        if (isActionUp) {
-            if (trackId != pointerId) {
-                return false
-            }
+        if ((isActionUp && trackId == pointerId) ||
+            (motionEvent == MotionEvent.ACTION_CANCEL && trackId != -1)
+        ) {
             trackId = -1
             upButtonState = false
             downButtonState = false

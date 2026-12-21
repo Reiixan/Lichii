@@ -10,14 +10,14 @@
 
 #include <algorithm>
 #include <atomic>
+
+#include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
-#include "common/assert.h"
-#include "common/common_types.h"
-#include "dynarmic/ir/terminal.h"
-#include "dynarmic/mcl/integer_of_size.hpp"
-#include <boost/container/static_vector.hpp>
 
+#include "common/assert.h"
+#include "common/atomic_ref.h"
+#include "common/common_types.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/abi.h"
 #include "dynarmic/backend/x64/block_of_code.h"
@@ -32,6 +32,8 @@
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
+#include "dynarmic/ir/terminal.h"
+#include "dynarmic/mcl/integer_of_size.hpp"
 
 // TODO: Have ARM flags in host flags and not have them use up GPR registers unless necessary.
 // TODO: Actually implement that proper instruction selector you've always wanted to sweetheart.
@@ -82,7 +84,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 A64EmitX64::~A64EmitX64() = default;
 
-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
+A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* entered) noexcept {
     if (conf.very_verbose_debugging_output) [[unlikely]] {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -145,6 +147,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
     // Start emitting.
     code.align();
     const auto* const entrypoint = code.getCurr();
+    if (entered) {
+        static_assert(std::atomic<u8>::is_always_lock_free && sizeof(std::atomic<u8>) == 1);
+        Xbyak::Label seen;
+        code.mov(rax, reinterpret_cast<uintptr_t>(entered));
+        code.cmp(code.byte[rax], 0);
+        code.jne(seen);
+        code.mov(code.byte[rax], 1);
+        code.L(seen);
+    }
     code.nzcv_flags_pos = nullptr;
     code.nzcv_live_pos = nullptr;
     check_bit_in_zf = false;
@@ -275,8 +286,8 @@ void A64EmitX64::ClearCache() {
     auto blocks = block_ranges.InvalidateRanges(ranges);
     const auto [inv_count, inv_bytes] = InvalidateBasicBlocks(blocks);
     if (counters && inv_count != 0) {
-        std::atomic_ref{counters->blocks_invalidated}.fetch_add(inv_count, std::memory_order_relaxed);
-        std::atomic_ref{counters->invalidated_bytes}.fetch_add(inv_bytes, std::memory_order_relaxed);
+        ::Common::AtomicRef<u64>{counters->blocks_invalidated}.fetch_add(inv_count, std::memory_order_relaxed);
+        ::Common::AtomicRef<u64>{counters->invalidated_bytes}.fetch_add(inv_bytes, std::memory_order_relaxed);
     }
     return blocks;
 }
@@ -1094,7 +1105,7 @@ void A64EmitX64::RelinkCompactPatch(const u8* displacement, const IR::LocationDe
     }
     const s64 rel = static_cast<const u8*>(target_code_ptr) - (displacement + 4);
     ASSERT(rel == s64(s32(rel)));
-    std::atomic_ref<u32>{*reinterpret_cast<u32*>(const_cast<u8*>(displacement))}.store(u32(s32(rel)), std::memory_order_release);
+    ::Common::AtomicRef<u32>{*reinterpret_cast<u32*>(const_cast<u8*>(displacement))}.store(u32(s32(rel)), std::memory_order_release);
 }
 
 // Compact exits: a rel32 jump to the target block, or to the target's shared exit stub while

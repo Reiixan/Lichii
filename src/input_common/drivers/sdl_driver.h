@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include "common/container/unordered_map.h"
 
 #include <SDL3/SDL.h>
@@ -127,7 +128,17 @@ private:
     /// Map of GUID of a list of corresponding virtual Joysticks
     ::Common::unordered_map<Common::UUID, std::vector<std::shared_ptr<SDLJoystick>>> joystick_map;
     std::mutex joystick_map_mutex;
+#ifdef HAVE_RENHDRUM
+    std::atomic_bool rumble_devices_changed{true};
+    std::vector<std::shared_ptr<SDLJoystick>> rumble_devices;
+    bool single_dualsense{};
+    bool steam_input{};
+#endif
     std::chrono::steady_clock::time_point last_motion_stall_check{};
+    std::chrono::steady_clock::time_point last_joystick_reconcile{};
+    /// SDL ids rejected by the joycon/pro controller passthrough checks, so the reconciliation
+    /// does not reopen them on every pass. Cleared when the device is removed.
+    std::unordered_set<SDL_JoystickID> ignored_joysticks;
 
     std::atomic<bool> initialized = false;
     bool start_thread;

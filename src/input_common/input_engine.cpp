@@ -496,13 +496,13 @@ bool InputEngine::IsInputIdentifierEqual(const InputIdentifier& input_identifier
 }
 
 void InputEngine::BeginConfiguration() {
-    std::scoped_lock lock{mutex_callback};
+    std::scoped_lock lock{mutex, mutex_callback};
     motion_baselines.clear();
     configuring = true;
 }
 
 void InputEngine::EndConfiguration() {
-    std::scoped_lock lock{mutex_callback};
+    std::scoped_lock lock{mutex, mutex_callback};
     motion_baselines.clear();
     configuring = false;
 }

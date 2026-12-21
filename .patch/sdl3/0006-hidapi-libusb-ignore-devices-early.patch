@@ -1,0 +1,40 @@
+From 515233589a033b4e7e38955cbc757eee4bb30e68 Mon Sep 17 00:00:00 2001
+From: Sam Lantinga <slouken@libsdl.org>
+Date: Sun, 8 Nov 2026 18:13:34 -0800
+Subject: [PATCH] hidapi: check to see if we should ignore devices early on
+ non-macOS platforms
+
+Fixes https://github.com/libsdl-org/SDL/issues/16383
+
+(cherry picked from commit 277d37b871d1ed1f9c98f68223ee0ac6f0fb32e2)
+---
+ src/hidapi/libusb/hid.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/hidapi/libusb/hid.c b/src/hidapi/libusb/hid.c
+index 7e37931b3..a88bc4c0d 100644
+--- a/src/hidapi/libusb/hid.c
++++ b/src/hidapi/libusb/hid.c
+@@ -1040,7 +1040,7 @@ static int should_enumerate_interface(unsigned short vendor_id, unsigned short p
+ 	printf("Checking interface 0x%x %d/%d/%d/%d\n", vendor_id, intf_desc->bInterfaceNumber, intf_desc->bInterfaceClass, intf_desc->bInterfaceSubClass, intf_desc->bInterfaceProtocol);
+ #endif
+ 
+-#ifdef HIDAPI_IGNORE_DEVICE
++#if defined(HIDAPI_IGNORE_DEVICE) && defined(SDL_PLATFORM_MACOS)
+ 	/* See if there are any devices we should skip in enumeration */
+ 	if (HIDAPI_IGNORE_DEVICE(HID_API_BUS_USB, vendor_id, product_id, 0, 0, true, is_xbox)) {
+ 		return 0;
+@@ -1108,6 +1108,13 @@ struct hid_device_info  HID_API_EXPORT *hid_enumerate(unsigned short vendor_id,
+ 			continue;
+ 		}
+ 
++#if defined(HIDAPI_IGNORE_DEVICE) && !defined(SDL_PLATFORM_MACOS)
++		/* See if there are any devices we should skip in enumeration */
++		if (HIDAPI_IGNORE_DEVICE(HID_API_BUS_USB, dev_vid, dev_pid, 0, 0, true, false)) {
++			continue;
++		}
++#endif
++
+ 		res = libusb_get_active_config_descriptor(dev, &conf_desc);
+ 		if (res < 0)
+ 			libusb_get_config_descriptor(dev, 0, &conf_desc);

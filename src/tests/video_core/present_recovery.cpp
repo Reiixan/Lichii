@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <chrono>
 
 #include <catch2/catch_test_macros.hpp>
@@ -10,6 +11,17 @@
 using namespace std::chrono_literals;
 using Vulkan::AcquireAction;
 using Vulkan::PresentRecovery;
+
+TEST_CASE("Mutable swapchain views preserve the selected channel order",
+          "[video_core][present_recovery]") {
+    for (const auto pair : {std::array{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB},
+                            std::array{VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}}) {
+        REQUIRE(Vulkan::SwapchainViewFormats(pair[0]) == pair);
+        REQUIRE(Vulkan::SwapchainViewFormats(pair[1]) == std::array{pair[1], pair[0]});
+    }
+    REQUIRE(Vulkan::SwapchainViewFormats(VK_FORMAT_A2B10G10R10_UNORM_PACK32)[1] ==
+            VK_FORMAT_UNDEFINED);
+}
 
 TEST_CASE("An acquire that gets no image recreates the swapchain", "[video_core][present_recovery]") {
     REQUIRE(Vulkan::ClassifyAcquire(VK_SUCCESS) == AcquireAction::Present);

@@ -82,6 +82,7 @@ public:
     Result CreateNewUser(Common::UUID uuid, const ProfileUsername& username);
     Result CreateNewUser(Common::UUID uuid, const std::string& username);
     std::optional<Common::UUID> GetUser(std::size_t index) const;
+    std::optional<Common::UUID> GetCurrentUser() const;
     std::optional<std::size_t> GetUserIndex(const Common::UUID& uuid) const;
     std::optional<std::size_t> GetUserIndex(const ProfileInfo& user) const;
     std::optional<std::size_t> GetUserIndex(const std::string& username) const;

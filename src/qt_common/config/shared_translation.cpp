@@ -105,6 +105,15 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, cpu_ticks, tr("Custom CPU Ticks"),
            tr("Set a custom value of CPU ticks. Higher values can increase performance, but may "
               "cause deadlocks. A range of 77-21000 is recommended."));
+#ifdef ARCHITECTURE_x86_64
+    INSERT(Settings, static_cpu, tr("Compile CPU code at startup"),
+           tr("Compile parts of 64-bit games before they run. Requires the shared multicore "
+              "Dynarmic cache. Increases startup time and memory use."));
+#endif
+    INSERT(Settings, yield_backoff, tr("Back off spinning threads"),
+           tr("When a game thread keeps yielding with nothing else to run, briefly gives its "
+              "host CPU core away instead of spinning.\nSaves CPU time and power, but on hosts "
+              "that lower their clocks with the load it can cost some frame pacing."));
     INSERT(Settings, cpu_backend, tr("Backend:"), QString());
 
     // Cpu Debug
@@ -188,8 +197,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, frame_rate_limit, tr("Frame rate limit (Switch 2):"),
            tr("Rate of the Switch 2 VSync event that games start their frames on (default 60 Hz)."
               "\nAbove 60 Hz most games run too fast; use it with a game patch that follows real "
-              "time, such as \"FPS Unlock (built-in)\" for Ocarina of Time.\nTakes effect when a "
-              "game starts."));
+              "time, such as \"FPS Unlock (built-in)\" for Ocarina of Time or Tears of the "
+              "Kingdom.\nTakes effect when a game starts."));
     INSERT(Settings, fsr_sharpening_slider, tr("RCAS Sharpness:"),
            tr("Strength of RCAS (AMD's contrast-adaptive sharpening) on the upscaler used in place "
               "of a game's DLSS (AMD FSR 3.1); 0% turns it off.\nAlso sets the sharpening "
@@ -566,6 +575,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     // Ui General
     INSERT(UISettings, select_user_on_boot, tr("Prompt for user profile on boot"),
            tr("Useful if multiple people use the same PC."));
+    INSERT(UISettings, show_fullscreen_hint, tr("Show fullscreen controls hint"),
+           tr("Shows the controls hint when entering fullscreen."));
     INSERT(UISettings, pause_when_in_background, tr("Pause when not in focus"),
            tr("Pauses emulation when focusing on other windows."));
     INSERT(UISettings, confirm_before_stopping, tr("Confirm before stopping emulation"),
@@ -573,6 +584,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "it bypasses such prompts and directly exits the emulation."));
     INSERT(UISettings, hide_mouse, tr("Hide mouse on inactivity"),
            tr("Hides the mouse after 2.5s of inactivity."));
+    INSERT(UISettings, show_shader_toast, tr("Show shader compilation toast"),
+           tr("Shows a corner popup in fullscreen while shaders are building. "
+              "When turned off, exit fullscreen and expand the in-game bar if collapsed to view "
+              "shader progress."));
     INSERT(UISettings, check_for_updates, tr("Check for updates"),
            tr("Whether or not to check for updates upon startup."));
     INSERT(UISettings, update_channel, tr("Update channel"),
@@ -799,6 +814,7 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(AspectRatio, R4_3, tr("Force 4:3")),
                               PAIR(AspectRatio, R21_9, tr("Force 21:9")),
                               PAIR(AspectRatio, R16_10, tr("Force 16:10")),
+                              PAIR(AspectRatio, R32_9, tr("Force 32:9")),
                               PAIR(AspectRatio, Stretch, tr("Stretch to Window")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AnisotropyMode>::Index(),

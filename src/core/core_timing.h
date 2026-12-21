@@ -213,4 +213,11 @@ public:
 ///
 std::shared_ptr<EventType> CreateEvent(std::string name, TimedCallback&& callback);
 
+/// Converts a span of guest nanoseconds to the host nanoseconds the kernel waits compare
+/// against. The guest counter runs at the configured clock (System.fast_cpu_time) and, with core
+/// speed sync, at the speed limit, so a guest timeout added to the host-based tick base drifted
+/// from the counter: with Boost the guest slept 1734/1020 too long and titles that pace
+/// themselves on their own counter ran at half rate. The base clock is the identity.
+[[nodiscard]] s64 GuestNsToHostNs(s64 guest_ns);
+
 } // namespace Core::Timing

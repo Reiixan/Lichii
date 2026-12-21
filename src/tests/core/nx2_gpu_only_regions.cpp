@@ -26,6 +26,7 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/hle_ipc.h"
+#include "core/hle/service/nvdrv/devices/nvhost_as_gpu.h"
 #include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/hle/service/nx2_gsv.h"
 #include "core/hle/service/server_manager.h"
@@ -248,8 +249,38 @@ TEST_CASE("nx2:gpu 214 again on the same start does not make the GPU back wait f
     REQUIRE(space.WaitBacked(Start, 2, std::chrono::seconds{2}));
 }
 
-TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-backed GPU-only regions",
-          "[core][nx2_gsv]") {
+namespace {
+
+constexpr u64 PoolBase = 0x4000'0000ULL;
+constexpr u64 RegionStart = 0x81'a76a'0000ULL;
+constexpr u64 RegionSize = 0x20'0000ULL;
+
+struct MappingEvents {
+    enum class Step { Publish, Invalidate, Bind, Destroy };
+    std::vector<Step> steps;
+    std::vector<std::tuple<u64, u64, u64>> maps;
+    std::vector<std::pair<u64, u64>> unmaps;
+    std::vector<std::tuple<u64, u64, u64, bool>> tiles;
+    std::vector<size_t> tiles_at_destroy;
+    std::mutex mutex;
+
+    void FlushRegion(DAddr device, u64 size, VideoCommon::CacheType type) {
+        CHECK(device == std::get<0>(tiles.back()));
+        CHECK(size == std::get<2>(tiles.back()));
+        CHECK(type == VideoCommon::CacheType::TextureCache);
+        steps.push_back(Step::Publish);
+    }
+    void Unmap(DAddr, u64) {
+        steps.push_back(Step::Invalidate);
+    }
+    void Map(DAddr, u64 cpu, u64, Core::Asid, bool track) {
+        CHECK(cpu == std::get<1>(tiles.back()));
+        CHECK(track);
+        steps.push_back(Step::Bind);
+    }
+};
+
+void WithGpuOnlyRegion(u64 program_id, const auto& exercise) {
     ScopedSystemTestContext environment;
     const auto previous_backend = Settings::values.renderer_backend.GetValue();
     const auto previous_async = Settings::values.use_asynchronous_gpu_emulation.GetValue();
@@ -292,7 +323,7 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
     };
     Kernel::Svc::CreateProcessParameter parameters{};
     parameters.flags = Kernel::Svc::CreateProcessFlag::AddressSpace64Bit;
-    parameters.program_id = 0x040019A01E2F2001ULL;
+    parameters.program_id = program_id;
     REQUIRE(
         process.Initialize(kernel, parameters, kernel.GetSystemResourceLimit(), false).IsSuccess());
     SCOPE_EXIT {
@@ -323,21 +354,34 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
     auto& registry = Registry::Get();
     registry.Reset();
     Tegra::Nx2ClearSparseRegions();
-    std::vector<std::tuple<u64, u64, u64>> maps;
-    std::vector<std::pair<u64, u64>> unmaps;
-    std::mutex event_mutex;
+    MappingEvents events;
     registry.AddListener(
-        &maps,
+        &events,
         [&](u64 gpu, u64 cpu, u64 sz) {
-            std::scoped_lock lk{event_mutex};
-            maps.emplace_back(gpu, cpu, sz);
+            std::scoped_lock lk{events.mutex};
+            events.maps.emplace_back(gpu, cpu, sz);
         },
         [&](u64 gpu, u64 sz) {
-            std::scoped_lock lk{event_mutex};
-            unmaps.emplace_back(gpu, sz);
+            std::scoped_lock lk{events.mutex};
+            events.unmaps.emplace_back(gpu, sz);
+        },
+        {},
+        [&](u64, u64, bool create) {
+            if (!create) {
+                std::scoped_lock lk{events.mutex};
+                events.steps.push_back(MappingEvents::Step::Destroy);
+                events.tiles_at_destroy.push_back(events.tiles.size());
+            }
+        },
+        {},
+        [&](u64 gpu, u64 cpu, u64 sz, bool publish) {
+            std::scoped_lock lk{events.mutex};
+            events.tiles.emplace_back(gpu, cpu, sz, publish);
+            Service::Nvidia::Devices::RemapSparseTile(events, publish ? &events : nullptr, gpu, cpu,
+                                                      sz, Core::Asid{});
         });
     SCOPE_EXIT {
-        registry.RemoveListener(&maps);
+        registry.RemoveListener(&events);
         registry.Reset();
         Tegra::Nx2ClearSparseRegions();
     };
@@ -349,7 +393,6 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
     auto session = std::make_shared<Service::INx2GpuSession>(system);
 
     // 1. Register guest memory pool (sub 101) -> handle 1.
-    constexpr u64 PoolBase = 0x4000'0000ULL;
     constexpr u64 PoolSize = 0x100'0000ULL;
     {
         std::array<u32, IPC::COMMAND_BUFFER_LENGTH> words{};
@@ -370,13 +413,11 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
     }
 
     // 2. Create a non-sparse GPU-only region (sub 214, w[7] = 0xc -> lazily backed).
-    constexpr u64 RegionStart = 0x81'a76a'0000ULL;
-    constexpr u64 RegionSize = 0x20'0000ULL;
-    {
+    const auto region_command = [&](u32 command) {
         std::array<u32, IPC::COMMAND_BUFFER_LENGTH> words{};
         IPC::CommandHeader header{};
         header.type.Assign(static_cast<IPC::CommandType>(
-            static_cast<u32>(IPC::CommandType::TIPC_CommandRegion) + 214));
+            static_cast<u32>(IPC::CommandType::TIPC_CommandRegion) + command));
         header.data_size.Assign(11);
         std::memcpy(words.data(), &header, sizeof(header));
         const u64 last = RegionStart + RegionSize - 1;
@@ -389,7 +430,8 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
         ctx.SetSessionRequestManager(manager);
         REQUIRE(ctx.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
         session->InvokeRequestTipc(ctx);
-    }
+    };
+    region_command(214);
 
     struct SparseMapRequest {
         u64 gpu_address;
@@ -429,33 +471,100 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
     };
 
     {
-        std::scoped_lock lk{event_mutex};
-        maps.clear();
-        unmaps.clear();
+        std::scoped_lock lk{events.mutex};
+        events.maps.clear();
+        events.unmaps.clear();
     }
+    exercise(send_216, events, region_command);
+}
 
-    // Compressible, non-cacheable, or oversized requests remain kept out of MapAt.
-    send_216({RegionStart, 0x10000, 0, 1, 0, 0xfe, 0x6, 0, 0, 1, 0, 0x10000});
-    send_216({RegionStart, 0x10000, 0, 0, 0, 0x6, 0x6, 0, 0, 1, 0, 0x10000});
-    send_216({RegionStart, 0x20000, 0, 1, 0, 0x6, 0x6, 0, 0, 1, 0, 0x10000});
-    {
-        std::scoped_lock lk{event_mutex};
-        CHECK(maps.empty());
-    }
+}
 
-    // Cacheable uncompressed 64 KiB tile maps through to the pool and unmaps cleanly.
-    send_216({RegionStart + 0x10000, 0x10000, 0, 1, 0, 0x6, 0x6, 0, 0, 1, 0, 0x30000});
-    {
-        std::scoped_lock lk{event_mutex};
-        REQUIRE(maps.size() == 1);
-        CHECK(maps[0] ==
-              std::tuple<u64, u64, u64>{RegionStart + 0x10000, PoolBase + 0x30000, u64{0x10000}});
-    }
+TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-backed GPU-only regions",
+          "[core][nx2_gsv]") {
+    WithGpuOnlyRegion(0x040019A01E2F2001ULL, [](const auto& send_216, MappingEvents& events, auto) {
+        // Compressible, non-cacheable, or oversized requests remain kept out of MapAt.
+        send_216({RegionStart, 0x10000, 0, 1, 0, 0xfe, 0x6, 0, 0, 1, 0, 0x10000});
+        send_216({RegionStart, 0x10000, 0, 0, 0, 0x6, 0x6, 0, 0, 1, 0, 0x10000});
+        send_216({RegionStart, 0x20000, 0, 1, 0, 0x6, 0x6, 0, 0, 1, 0, 0x10000});
+        send_216({RegionStart, RegionSize, 0, 1, 0, 8, 6, 0, 0, 1, 0, 0});
+        {
+            std::scoped_lock lk{events.mutex};
+            CHECK(events.maps.empty());
+        }
 
-    send_216({RegionStart + 0x10000, 0x10000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
-    {
-        std::scoped_lock lk{event_mutex};
-        REQUIRE(unmaps.size() == 1);
-        CHECK(unmaps[0] == std::pair<u64, u64>{RegionStart + 0x10000, u64{0x10000}});
-    }
+        // Cacheable uncompressed 64 KiB tile maps through to the pool and unmaps cleanly.
+        send_216({RegionStart + 0x10000, 0x10000, 0, 1, 0, 0x6, 0x6, 0, 0, 1, 0, 0x30000});
+        {
+            std::scoped_lock lk{events.mutex};
+            REQUIRE(events.maps.size() == 1);
+            CHECK(events.maps[0] ==
+                  std::tuple<u64, u64, u64>{RegionStart + 0x10000, PoolBase + 0x30000, u64{0x10000}});
+        }
+
+        send_216({RegionStart + 0x10000, 0x10000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        std::scoped_lock lk{events.mutex};
+        REQUIRE(events.unmaps.size() == 1);
+        CHECK(events.unmaps[0] == std::pair<u64, u64>{RegionStart + 0x10000, u64{0x10000}});
+        CHECK(events.tiles.empty());
+    });
+}
+
+TEST_CASE("nx2:gpu 216 preserves a temporary world-map writer before its pages change",
+          "[core][nx2_gsv]") {
+    WithGpuOnlyRegion(Settings::MarioKartWorldProgramId, [](const auto& send_216,
+                                                            MappingEvents& events, auto) {
+        send_216({RegionStart, 0x10000, 0, 1, 0, 8, 6, 0, 0, 1, 0, 0});
+        send_216({RegionStart, RegionSize, 0, 0, 0, 8, 6, 0, 0, 1, 0, 0});
+        send_216({RegionStart, RegionSize, 1, 1, 0, 8, 6, 0, 0, 1, 0, 0});
+        send_216({RegionStart, RegionSize, 0, 1, 0, 6, 6, 0, 0, 1, 0, 0});
+        send_216({RegionStart, RegionSize, 0, 1, 0, 8, 6, 0, 0, 1, 0, 0x100'0000});
+        send_216({RegionStart, RegionSize, 0, 1, 0, 8, 6, 0, 0, 1, 0, 0x10000});
+        send_216({RegionStart, RegionSize, 0, 1, 0, 8, 6, 0, 0, 1, 0, 0x30000});
+        send_216({RegionStart, RegionSize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        std::scoped_lock lk{events.mutex};
+        CHECK(events.maps.empty());
+        CHECK(events.unmaps.empty());
+        REQUIRE(events.tiles.size() == 3);
+        CHECK(events.tiles[0] == std::make_tuple(RegionStart, PoolBase + 0x10000, RegionSize, false));
+        CHECK(events.tiles[1] == std::make_tuple(RegionStart, PoolBase + 0x30000, RegionSize, true));
+        CHECK(events.tiles[2] == std::make_tuple(RegionStart, u64{0}, RegionSize, true));
+        using Step = MappingEvents::Step;
+        CHECK(events.steps == std::vector{Step::Invalidate, Step::Bind, Step::Publish,
+                                          Step::Invalidate, Step::Bind, Step::Publish,
+                                          Step::Invalidate});
+    });
+}
+
+TEST_CASE("nx2:gpu retires a mapped world writer before destroying or replacing its region",
+          "[core][nx2_gsv][world_map_retire]") {
+    WithGpuOnlyRegion(
+        Settings::MarioKartWorldProgramId,
+        [](const auto& send_216, MappingEvents& events, const auto& region_command) {
+            const auto attach = [&] {
+                send_216({RegionStart, RegionSize, 0, 1, 0, 8, 6, 0, 0, 1, 0, 0x10000});
+            };
+            attach();
+            region_command(214);
+            attach();
+            send_216({RegionStart, 0x10000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+            region_command(215);
+            region_command(214);
+            attach();
+            send_216({RegionStart, RegionSize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+            region_command(215);
+            std::scoped_lock lk{events.mutex};
+            CHECK(events.tiles_at_destroy == std::vector<size_t>{2, 5, 7});
+            REQUIRE(events.tiles.size() == 7);
+            CHECK(events.tiles[1] == std::make_tuple(RegionStart, u64{0}, RegionSize, true));
+            CHECK(events.tiles[3] == std::make_tuple(RegionStart, u64{0}, u64{0x10000}, true));
+            CHECK(events.tiles[4] == std::make_tuple(RegionStart, u64{0}, RegionSize, true));
+            using Step = MappingEvents::Step;
+            CHECK(events.steps == std::vector{Step::Invalidate, Step::Bind, Step::Publish,
+                                              Step::Invalidate, Step::Destroy, Step::Invalidate,
+                                              Step::Bind, Step::Publish, Step::Invalidate,
+                                              Step::Publish, Step::Invalidate, Step::Destroy,
+                                              Step::Invalidate, Step::Bind, Step::Publish,
+                                              Step::Invalidate, Step::Destroy});
+        });
 }

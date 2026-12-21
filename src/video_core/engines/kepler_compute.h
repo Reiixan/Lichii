@@ -326,6 +326,9 @@ private:
     std::optional<Texture::TICEntry> ConstBuffer0Image(u32 offset) const;
     void RememberDlssMotionVectors();
     bool TryFireEmblemUpscale(bool allow_history = true);
+    bool TryScarletUpscale();
+    void CaptureLegendsZAInputs();
+    void TryLegendsZAUpscale();
     bool ScaleDlssRenderRegion(GPUVAddr constants, const std::optional<Texture::TICEntry>& input,
                                const std::optional<Texture::TICEntry>& output,
                                const std::optional<VideoCommon::FireEmblemUpscale::JitterSample>& jitter,

@@ -7,12 +7,14 @@
 #include <map>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 
 #include <fmt/format.h>
 
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/logging.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
@@ -92,21 +94,42 @@ struct Control {
     std::vector<u8> icon;
 };
 
-Control ReadControl(const NCA* nca) {
+// `source` says where the control NCA came from. Each step that comes up empty is logged at Info;
+// the caller warns once if the game ends up with no control data or no icon.
+Control ReadControl(const NCA* nca, std::string_view source) {
     Control control;
-    if (nca == nullptr || nca->GetStatus() != Loader::ResultStatus::Success) {
+    if (nca == nullptr) {
+        LOG_INFO(Loader, "NUP conversion: no control NCA ({})", source);
+        return control;
+    }
+    if (nca->GetStatus() != Loader::ResultStatus::Success) {
+        LOG_INFO(Loader, "NUP conversion: the control NCA ({}) can't be read: {}", source,
+                 Loader::GetResultStatusString(nca->GetStatus()));
         return control;
     }
     const auto dir = ExtractRomFS(nca->GetRomFS());
     if (dir == nullptr) {
+        LOG_INFO(Loader, "NUP conversion: the control NCA's RomFS ({}) can't be read", source);
         return control;
     }
     control.nacp = dir->GetFile("control.nacp");
+    std::string icon_name;
     for (const auto* language : LANGUAGE_NAMES) {
         if (const auto icon = dir->GetFile(fmt::format("icon_{}.dat", language))) {
-            control.icon = icon->ReadAllBytes();
+            icon_name = icon->GetName();
+            // The size is the RomFS entry's, which can claim more than the NCA holds.
+            control.icon = ReadDeliveredBytes(*icon, icon->GetSize());
             break;
         }
+    }
+    if (control.nacp == nullptr || control.icon.empty()) {
+        const std::string icon_state = !control.icon.empty() ? ""
+                                       : icon_name.empty()
+                                           ? " and no icon_<language>.dat"
+                                           : fmt::format(" and no data read from {}", icon_name);
+        LOG_INFO(Loader, "NUP conversion: the control RomFS ({}) has {}{}; its root holds {} files",
+                 source, control.nacp == nullptr ? "no control.nacp" : "a control.nacp", icon_state,
+                 dir->GetFiles().size());
     }
     return control;
 }
@@ -318,10 +341,12 @@ std::optional<GameSource> ReadGameSource(const ContentProvider& provider,
     base.romfs = base_romfs != nullptr ? ExtractRomFS(base_romfs) : nullptr;
     Control base_control;
     if (nsp != nullptr && !extracted) {
-        base_control = ReadControl(nsp->GetNCA(program_id, ContentRecordType::Control).get());
+        base_control =
+            ReadControl(nsp->GetNCA(program_id, ContentRecordType::Control).get(), "base, package");
     }
     if (base_control.nacp == nullptr) {
-        base_control = ReadControl(provider.GetEntry(program_id, ContentRecordType::Control).get());
+        base_control = ReadControl(provider.GetEntry(program_id, ContentRecordType::Control).get(),
+                                   "base, installed");
     }
     base.nacp = base_control.nacp;
     base.icon = std::move(base_control.icon);
@@ -358,9 +383,11 @@ std::optional<GameSource> ReadGameSource(const ContentProvider& provider,
                                   .version = update_version};
             package.exefs = update->GetExeFS();
             package.romfs = update->GetRomFS() != nullptr ? ExtractRomFS(update->GetRomFS()) : nullptr;
-            auto control = packed_control != nullptr
-                               ? ReadControl(packed_control.get())
-                               : ReadControl(provider.GetEntry(update_id, ContentRecordType::Control).get());
+            auto control =
+                packed_control != nullptr
+                    ? ReadControl(packed_control.get(), "update, package")
+                    : ReadControl(provider.GetEntry(update_id, ContentRecordType::Control).get(),
+                                  "update, installed");
             package.nacp = control.nacp;
             package.icon = std::move(control.icon);
             package.size = PackageStats(package).bytes;
@@ -433,6 +460,15 @@ std::optional<GameSource> ReadGameSource(const ContentProvider& provider,
                                           ? fmt::format("update v{}", package.version)
                                           : std::string{"base"};
         }
+    }
+    // Warned on what is returned: an update can supply the name and icon its base lacks.
+    if (metadata.title_name.empty() || metadata.icon.empty()) {
+        LOG_WARNING(Loader,
+                    "NUP conversion: the game's control data (base and update) gives {} "
+                    "(see the lines above)",
+                    metadata.title_name.empty() && metadata.icon.empty() ? "no name or icon"
+                    : metadata.title_name.empty()                        ? "no name"
+                                                                         : "no icon");
     }
     return source;
 }

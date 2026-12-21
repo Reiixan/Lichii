@@ -19,6 +19,7 @@ class QMenu;
 
 namespace Spotlight {
 
+class PillButton;
 class SegmentedControl;
 
 #ifdef Q_OS_MACOS
@@ -120,8 +121,8 @@ class TopBar final : public WindowDragBar {
     Q_OBJECT
 
 public:
-    TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more,
-           QWidget* parent = nullptr);
+    TopBar(GameListSearchField* search, QMenu* multiplayer, QMenu* add, QAction* settings,
+           QMenu* more, QWidget* parent = nullptr);
 
     QSize minimumSizeHint() const override;
 
@@ -135,6 +136,7 @@ private:
     QHBoxLayout* row;
     QHBoxLayout* compact_row;
     SegmentedControl* platforms;
+    PillButton* multiplayer_button = nullptr;
     GameListSearchField* search_field;
     int wide_minimum = 0;
     int compact_minimum = 0;

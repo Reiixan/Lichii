@@ -33,6 +33,13 @@ else()
 endif()
 
 set(GIT_DESC ${BUILD_VERSION})
+if (NOT (LICHII_BUILD_TAG MATCHES "^build-[1-9][0-9]*$" OR LICHII_BUILD_TAG STREQUAL "nightly"))
+    set(LICHII_BUILD_LABEL "")
+endif()
+string(REPLACE "\\" "\\\\" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
+string(REPLACE "\"" "\\\"" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
+string(REPLACE "\n" "\\n" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
+string(REPLACE "\r" "\\r" LICHII_BUILD_LABEL "${LICHII_BUILD_LABEL}")
 # The nightly tag moves, so the log's version line names the commit.
 if (LICHII_BUILD_TAG STREQUAL "nightly")
     string(SUBSTRING ${GIT_COMMIT} 0 10 GIT_DESC)

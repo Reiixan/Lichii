@@ -370,4 +370,45 @@ TEST_CASE("Settings import keeps written settings private and refuses an incompl
     CHECK((fs::status(install.Config() / "settings_import_backup/qt-config.ini").permissions() &
            others) == fs::perms::none);
 }
+
+TEST_CASE("Settings import and undo refuse files they can't tell are absent",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", "[Renderer]\nvalue=1\n");
+    fs::create_directories(install.Switches().parent_path());
+    std::ofstream{install.Switches(), std::ios::binary} << "mine\n";
+
+    ST::Bundle bundle;
+    bundle.files = {{"qt-config.ini", "[Renderer]\nvalue=2\n"}};
+    const auto plan = ST::Plan(Import(ST::Pack(bundle)));
+
+    // Unsearchable folders: fs::exists fails with EACCES (not as root, which these checks skip).
+    const auto unknown = [](const fs::path& path) {
+        std::error_code ec;
+        return !fs::exists(path, ec) && ec;
+    };
+    const auto switches_dir = install.Switches().parent_path();
+    fs::permissions(switches_dir, fs::perms::none);
+    if (unknown(install.Switches())) {
+        CHECK_FALSE(ST::Apply(plan));
+        CHECK_FALSE(ST::HasBackup());
+        CHECK(install.Read("qt-config.ini") == "[Renderer]\nvalue=1\n");
+    }
+    fs::permissions(switches_dir, fs::perms::owner_all);
+
+    REQUIRE(ST::Apply(plan));
+    const auto backup = install.Config() / "settings_import_backup";
+    fs::permissions(backup, fs::perms::none);
+    if (unknown(backup / "qt-config.ini")) {
+        CHECK_FALSE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == "[Renderer]\nvalue=2\n");
+        CHECK(fs::exists(install.Switches()));
+    }
+    fs::permissions(backup, fs::perms::owner_all);
+
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == "[Renderer]\nvalue=1\n");
+    std::ifstream switches{install.Switches(), std::ios::binary};
+    CHECK(std::string{std::istreambuf_iterator<char>{switches}, {}} == "mine\n");
+}
 #endif

@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/file_sys/program_metadata.h"
+#include "core/file_sys/vfs/vfs_offset.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/loader/loader.h"
 
@@ -40,6 +44,56 @@ VirtualFile MakeNpdm(u32 kac_size, u32 kac_offset = 0x60, u32 fac_offset = 0x240
     Put32(bytes, 0x434, kac_size);
     std::memset(bytes.data() + 0x460, 0x41, 0x20);
     return std::make_shared<VectorVfsFile>(std::move(bytes), "main.npdm");
+}
+
+// Records the largest single read asked of a file: a buffer allocated by a size the file claims
+// shows as one read of that size.
+class LargestReadFile final : public VfsFile {
+public:
+    LargestReadFile(VirtualFile base_, std::size_t& largest_)
+        : base{std::move(base_)}, largest{largest_} {}
+    std::string GetName() const override {
+        return base->GetName();
+    }
+    std::size_t GetSize() const override {
+        return base->GetSize();
+    }
+    std::size_t GetHeldSizeInRange(std::size_t offset, std::size_t length) const override {
+        return base->GetHeldSizeInRange(offset, length);
+    }
+    bool Resize(std::size_t) override {
+        return false;
+    }
+    VirtualDir GetContainingDirectory() const override {
+        return nullptr;
+    }
+    bool IsWritable() const override {
+        return false;
+    }
+    bool IsReadable() const override {
+        return true;
+    }
+    std::size_t Read(u8* data, std::size_t length, std::size_t offset) const override {
+        largest = (std::max)(largest, length);
+        return base->Read(data, length, offset);
+    }
+    std::size_t Write(const u8*, std::size_t, std::size_t) override {
+        return 0;
+    }
+    bool Rename(std::string_view) override {
+        return false;
+    }
+
+private:
+    VirtualFile base;
+    std::size_t& largest;
+};
+
+constexpr std::size_t OneTiB = std::size_t{1} << 40;
+
+// The NPDM of MakeNpdm, read through a file that claims to be `claimed_size` bytes long.
+VirtualFile ClaimSize(VirtualFile npdm, std::size_t claimed_size) {
+    return std::make_shared<OffsetVfsFile>(std::move(npdm), claimed_size, 0, "main.npdm");
 }
 
 } // Anonymous namespace
@@ -90,9 +144,55 @@ TEST_CASE("NPDM with no whole kernel capability word loads none", "[core][file_s
 
 TEST_CASE("NPDM rejects kernel capabilities larger than the file", "[core][file_sys]") {
     // Rejected before the descriptors are allocated: this used to allocate 3.75 GiB.
+    std::size_t largest = 0;
     ProgramMetadata npdm;
-    REQUIRE(npdm.Load(MakeNpdm(0xF0000000)) ==
+    REQUIRE(npdm.Load(std::make_shared<LargestReadFile>(MakeNpdm(0xF0000000), largest)) ==
             Loader::ResultStatus::ErrorBadKernelCapabilityDescriptors);
+    REQUIRE(largest <= 0x400);
+}
+
+TEST_CASE("NPDM rejects huge kernel capabilities in a file that claims to hold them",
+          "[core][file_sys]") {
+    // A file's size can be a claim larger than the bytes behind it. The region was checked only
+    // against that size, so the descriptors were allocated at the size the header gave.
+    std::size_t largest = 0;
+    ProgramMetadata npdm;
+    REQUIRE(npdm.Load(std::make_shared<LargestReadFile>(ClaimSize(MakeNpdm(0xF0000000), OneTiB),
+                                                         largest)) ==
+            Loader::ResultStatus::ErrorBadKernelCapabilityDescriptors);
+    REQUIRE(largest <= 0x400);
+}
+
+TEST_CASE("NPDM rejects kernel capabilities the file does not hold", "[core][file_sys]") {
+    // Under the size cap, but past the 0x480 bytes behind a file that claims 1 TiB.
+    std::size_t largest = 0;
+    ProgramMetadata npdm;
+    REQUIRE(npdm.Load(std::make_shared<LargestReadFile>(ClaimSize(MakeNpdm(0x4000), OneTiB),
+                                                         largest)) ==
+            Loader::ResultStatus::ErrorBadKernelCapabilityDescriptors);
+    REQUIRE(largest <= 0x400);
+}
+
+TEST_CASE("NPDM rejects kernel capabilities larger than any NPDM", "[core][file_sys]") {
+    // Held by the file, but larger than a whole NPDM may be.
+    constexpr std::size_t Cap = ProgramMetadata::MaxKernelCapabilityBytes;
+    const auto held = [](u32 kac_size) {
+        auto bytes = MakeNpdm(kac_size)->ReadAllBytes();
+        bytes.resize(0x460 + kac_size, 0x41);
+        return std::make_shared<VectorVfsFile>(std::move(bytes), "main.npdm");
+    };
+    ProgramMetadata at_cap;
+    REQUIRE(at_cap.Load(held(Cap)) == Loader::ResultStatus::Success);
+    REQUIRE(at_cap.GetKernelCapabilities().size() == Cap / sizeof(u32));
+    ProgramMetadata over_cap;
+    REQUIRE(over_cap.Load(held(Cap + sizeof(u32))) ==
+            Loader::ResultStatus::ErrorBadKernelCapabilityDescriptors);
+}
+
+TEST_CASE("NPDM in a file that claims more than it holds still loads", "[core][file_sys]") {
+    ProgramMetadata npdm;
+    REQUIRE(npdm.Load(ClaimSize(MakeNpdm(8), OneTiB)) == Loader::ResultStatus::Success);
+    REQUIRE(npdm.GetKernelCapabilities() == std::vector<u32>{0x41414141, 0x41414141});
 }
 
 TEST_CASE("NPDM rejects a kernel capability offset that wraps past 4 GiB", "[core][file_sys]") {

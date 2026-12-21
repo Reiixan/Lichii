@@ -42,6 +42,7 @@ using winrt::Windows::Foundation::Metadata::ApiInformation;
 using winrt::Windows::Storage::Streams::DataWriter;
 using winrt::Windows::Storage::Streams::IBuffer;
 using Clock = std::chrono::steady_clock;
+using RumblePacket = std::array<u8, 33>;
 
 constexpr u16 NintendoCompanyId = 0x0553;
 
@@ -145,7 +146,10 @@ struct Pad {
     std::atomic<bool> lost{false};
     bool closed{};
 
-    std::atomic<u32> rumble{};
+    u32 rumble{};
+    std::optional<RumblePacket> pending_effect;
+    bool effect_failed{};
+    bool sent_effect{};
     u32 sent_rumble{};
     u8 rumble_sequence{};
     Clock::time_point next_rumble{};
@@ -501,14 +505,37 @@ void Service(Pad& pad, Clock::time_point now) {
     if (pad.led_dirty.exchange(false)) {
         SendCommand(pad, Switch2::BuildPlayerLedCommand(pad.player_index, Switch2::Transport::Ble));
     }
-    const u32 rumble = pad.rumble;
-    if (!pad.vibration || (rumble == 0 && pad.sent_rumble == 0) || now < pad.next_rumble ||
-        Stopping(pad)) {
+    if (!pad.vibration || now < pad.next_rumble) {
         return;
     }
-    const auto packet = Switch2::BuildBleRumblePacket(
-        pad.rumble_sequence++, static_cast<u16>(rumble >> 16), static_cast<u16>(rumble));
-    Write(pad.vibration, packet);
+    u32 rumble;
+    std::optional<RumblePacket> effect;
+    {
+        std::scoped_lock lock{pad.mutex};
+        if (pad.stopping) {
+            return;
+        }
+        rumble = pad.rumble;
+        effect = std::exchange(pad.pending_effect, std::nullopt);
+    }
+    if (effect) {
+        pad.rumble_sequence = static_cast<u8>(((*effect)[1] + 1) & 0x0F);
+        if (Write(pad.vibration, *effect) != GattCommunicationStatus::Success) {
+            {
+                std::scoped_lock lock{pad.mutex};
+                pad.pending_effect.reset();
+                pad.effect_failed = true;
+            }
+            Write(pad.vibration, Switch2::BuildBleRumblePacket(pad.rumble_sequence++, 0, 0));
+        }
+    } else if (rumble || pad.sent_rumble) {
+        const auto packet = Switch2::BuildBleRumblePacket(
+            pad.rumble_sequence++, static_cast<u16>(rumble >> 16), static_cast<u16>(rumble));
+        Write(pad.vibration, packet);
+    } else {
+        return;
+    }
+    pad.sent_effect = effect.has_value();
     pad.sent_rumble = rumble;
     pad.next_rumble = now + RumbleInterval;
 }
@@ -580,8 +607,26 @@ void AttachJoystick(Pad& pad) {
         self.led_dirty = true;
     };
     desc.Rumble = [](void* userdata, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble) {
-        static_cast<Pad*>(userdata)->rumble =
-            (static_cast<u32>(low_frequency_rumble) << 16) | high_frequency_rumble;
+        auto& self = *static_cast<Pad*>(userdata);
+        std::scoped_lock lock{self.mutex};
+        self.pending_effect.reset();
+        self.rumble = (static_cast<u32>(low_frequency_rumble) << 16) | high_frequency_rumble;
+        return true;
+    };
+    desc.SendEffect = [](void* userdata, const void* data, int size) {
+        auto& self = *static_cast<Pad*>(userdata);
+        const auto* report = static_cast<const u8*>(data);
+        if (!report || size != 64 || report[0] != 0x02 || !self.vibration) {
+            return false;
+        }
+        std::scoped_lock lock{self.mutex};
+        if (self.stopping || self.lost || self.effect_failed) {
+            return false;
+        }
+        auto& packet = self.pending_effect.emplace();
+        packet[0] = 0;
+        std::copy_n(report + 1, packet.size() - 1, packet.begin() + 1);
+        self.rumble = 0;
         return true;
     };
     pad.joystick_id = SDL_AttachVirtualJoystick(&desc);
@@ -726,19 +771,21 @@ struct Switch2Ble::Impl : std::enable_shared_from_this<Impl> {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         bool logged_unavailable = false;
         auto watcher = StartWatcher(logged_unavailable);
-        auto next_watcher_check = Clock::now() + WatcherCheckInterval;
+        auto last_service = Clock::now();
+        auto next_watcher_check = last_service + WatcherCheckInterval;
         while (true) {
             std::vector<std::shared_ptr<Pad>> current;
             {
                 std::unique_lock lock{mutex};
-                cv.wait_for(lock, pads.empty() ? WatcherCheckInterval : RumbleInterval,
-                            [&] { return stopping; });
+                const auto interval = pads.empty() ? WatcherCheckInterval : RumbleInterval;
+                cv.wait_until(lock, last_service + interval, [&] { return stopping; });
                 if (stopping) {
                     break;
                 }
                 current = pads;
             }
             const auto now = Clock::now();
+            last_service = now;
             for (const auto& pad : current) {
                 ServiceOrClose(*pad, now);
             }
@@ -757,6 +804,15 @@ struct Switch2Ble::Impl : std::enable_shared_from_this<Impl> {
         }
         std::scoped_lock lock{mutex};
         for (const auto& pad : pads) {
+            if (pad->sent_effect && !pad->lost) {
+                try {
+                    Write(pad->vibration,
+                          Switch2::BuildBleRumblePacket(pad->rumble_sequence, 0, 0));
+                } catch (const winrt::hresult_error& error) {
+                    LOG_WARNING(Input, "Switch 2 controller {}: stopping rumble failed: {}",
+                                FormatAddress(pad->address), winrt::to_string(error.message()));
+                }
+            }
             ClosePad(*pad);
             pad->closed = true;
         }

@@ -181,6 +181,17 @@ std::optional<UUID> ProfileManager::GetUser(std::size_t index) const {
     return profiles[index].user_uuid;
 }
 
+std::optional<UUID> ProfileManager::GetCurrentUser() const {
+    if (IsScratch()) {
+        if (const auto last = GetLastOpenedUser(); last.IsValid() && UserExists(last)) {
+            return last;
+        }
+        return GetUser(0);
+    }
+
+    return GetUser(Settings::values.current_user.GetValue());
+}
+
 /// Returns a users profile index based on their user id.
 std::optional<std::size_t> ProfileManager::GetUserIndex(const UUID& uuid) const {
     if (uuid.IsInvalid()) {

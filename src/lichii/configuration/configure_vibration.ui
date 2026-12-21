@@ -410,7 +410,7 @@ QLabel[value="true"]:disabled { color: #9effffff; }</string></property>
       <item>
        <widget class="QCheckBox" name="checkBoxDualSenseHaptics">
         <property name="text"><string>Enable DualSense HD Haptics</string></property>
-        <property name="toolTip"><string>Play HD Rumble through the DualSense haptic actuators, left and right apart. Requires a USB connection and a single wired DualSense; otherwise standard rumble is used.</string></property>
+        <property name="toolTip"><string>Play HD Rumble through the DualSense haptic actuators, left and right apart. Works over USB (single wired DualSense) and Bluetooth (HID report 0x32); otherwise standard rumble is used.</string></property>
        </widget>
       </item>
       <item>

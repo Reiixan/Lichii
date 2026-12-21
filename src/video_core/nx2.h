@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/atomic_ref.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/thread.h"
@@ -620,7 +621,7 @@ public:
         free_slot->operation = operation;
         free_slot->word = word;
         free_slot->seen =
-            word != nullptr ? std::atomic_ref<u32>{*word}.load(std::memory_order_relaxed) : 0;
+            word != nullptr ? Common::AtomicRef<u32>{*word}.load(std::memory_order_relaxed) : 0;
         free_slot->latched.store(false, std::memory_order_relaxed);
         free_slot->owner.store(owner, std::memory_order_relaxed);
         count.fetch_add(1, std::memory_order_release);
@@ -664,7 +665,7 @@ public:
             if (slot.word == nullptr || slot.owner.load(std::memory_order_relaxed) == nullptr) {
                 continue;
             }
-            const u32 current = std::atomic_ref<u32>{*slot.word}.load(std::memory_order_relaxed);
+            const u32 current = Common::AtomicRef<u32>{*slot.word}.load(std::memory_order_relaxed);
             if (current != slot.seen) {
                 slot.seen = current;
                 stored = true;

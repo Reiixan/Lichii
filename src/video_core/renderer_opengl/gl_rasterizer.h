@@ -153,6 +153,10 @@ public:
                                                             u32 pixel_stride);
 
 private:
+    /// AccelerateInlineToMemory for one piece SplitInlineWrite gave: device-contiguous, or with no
+    /// device address at its start. It does not split again.
+    void InlineToMemoryPiece(GPUVAddr address, size_t copy_size, std::span<const u8> memory);
+
     static constexpr size_t MAX_TEXTURES = 192;
     static constexpr size_t MAX_IMAGES = 48;
     static constexpr size_t MAX_IMAGE_VIEWS = MAX_TEXTURES + MAX_IMAGES;

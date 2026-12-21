@@ -8,6 +8,7 @@
 #include "common/input.h"
 #include "common/param_package.h"
 #include "input_common/drivers/camera.h"
+#include "input_common/drivers/joycon2link.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/tas_input.h"
@@ -83,6 +84,7 @@ struct InputSubsystem::Impl {
         RegisterEngine("gcpad", gcadapter);
 #endif
         RegisterEngine("cemuhookudp", udp_client);
+        RegisterEngine("joycon2link", joycon2link);
         RegisterEngine("tas", tas_input);
         RegisterEngine("camera", camera);
 #ifdef __ANDROID__
@@ -116,6 +118,7 @@ struct InputSubsystem::Impl {
 #ifdef ENABLE_LIBUSB
         UnregisterEngine(gcadapter);
 #endif
+        UnregisterEngine(joycon2link);
         UnregisterEngine(udp_client);
         UnregisterEngine(tas_input);
         UnregisterEngine(camera);
@@ -152,6 +155,8 @@ struct InputSubsystem::Impl {
         auto gcadapter_devices = gcadapter->GetInputDevices();
         devices.insert(devices.end(), gcadapter_devices.begin(), gcadapter_devices.end());
 #endif
+        auto direct_devices = joycon2link->GetInputDevices();
+        devices.insert(devices.end(), direct_devices.begin(), direct_devices.end());
         auto udp_devices = udp_client->GetInputDevices();
         devices.insert(devices.end(), udp_devices.begin(), udp_devices.end());
 #ifdef HAVE_SDL3
@@ -188,6 +193,9 @@ struct InputSubsystem::Impl {
 #endif
         if (engine == udp_client->GetEngineName()) {
             return udp_client;
+        }
+        if (engine == joycon2link->GetEngineName()) {
+            return joycon2link;
         }
 #ifdef HAVE_SDL3
         if (engine == sdl->GetEngineName()) {
@@ -258,6 +266,9 @@ struct InputSubsystem::Impl {
 
     bool IsController(const Common::ParamPackage& params) {
         const std::string engine = params.Get("engine", "");
+        if (engine == joycon2link->GetEngineName()) {
+            return true;
+        }
         if (engine == mouse->GetEngineName()) {
             return true;
         }
@@ -310,6 +321,7 @@ struct InputSubsystem::Impl {
         gcadapter->BeginConfiguration();
 #endif
         udp_client->BeginConfiguration();
+        joycon2link->BeginConfiguration();
 #ifdef HAVE_SDL3
         sdl->BeginConfiguration();
         joycon->BeginConfiguration();
@@ -326,6 +338,7 @@ struct InputSubsystem::Impl {
         gcadapter->EndConfiguration();
 #endif
         udp_client->EndConfiguration();
+        joycon2link->EndConfiguration();
 #ifdef HAVE_SDL3
         sdl->EndConfiguration();
         joycon->EndConfiguration();
@@ -351,6 +364,7 @@ struct InputSubsystem::Impl {
     std::shared_ptr<TouchScreen> touch_screen;
     std::shared_ptr<TasInput::Tas> tas_input;
     std::shared_ptr<CemuhookUDP::UDPClient> udp_client;
+    std::shared_ptr<JoyCon2Link> joycon2link;
     std::shared_ptr<Camera> camera;
     std::shared_ptr<VirtualAmiibo> virtual_amiibo;
     std::shared_ptr<VirtualGamepad> virtual_gamepad;

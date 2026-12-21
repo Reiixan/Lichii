@@ -227,10 +227,103 @@ enum MetaType : u16 {
     MetaDisplayVersion = 0x0004,
     MetaTitleName = 0x0005,
     MetaPublisher = 0x0006,
+    MetaBuildId = 0x0007,
     MetaSourceDump = 0x0008,
     MetaLocalizedTitles = 0x0009,
     MetaLocalizedIcons = 0x000A,
 };
+
+bool IsIcon(std::string_view data) {
+    return data.starts_with("\xFF\xD8") || data.starts_with("\x89PNG") ||
+           (data.starts_with("RIFF") && data.size() >= 12 && data.substr(8, 4) == "WEBP");
+}
+
+bool IsNpdm(std::string_view data) {
+    if (data.size() < 0x80 || !data.starts_with("META")) {
+        return false;
+    }
+    u32_le aci_offset;
+    std::memcpy(&aci_offset, data.data() + 0x70, sizeof(aci_offset));
+    return aci_offset <= data.size() - 4 && data.substr(aci_offset, 4) == "ACI0";
+}
+
+bool IsNacp(std::string_view data) {
+    return data.size() == sizeof(RawNACP) && !IsIcon(data) && !IsNpdm(data);
+}
+
+} // namespace
+
+std::string NupContainer::PackageInfo::DisplayVersion() const {
+    if (!display_version.empty()) {
+        return display_version;
+    }
+    constexpr auto offset = offsetof(RawNACP, version_string);
+    constexpr auto size = sizeof(RawNACP::version_string);
+    if (nacp.size() >= offset + size) {
+        auto label = Common::StringFromFixedZeroTerminatedBuffer(
+            reinterpret_cast<const char*>(nacp.data() + offset), size);
+        if (!label.empty()) {
+            return label;
+        }
+    }
+    if (version == 0) {
+        return {};
+    }
+    return fmt::format("{}.{}.{}", version >> 16, (version >> 8) & 0xFF, version & 0xFF);
+}
+
+u16 NupContainer::MetadataTag(u16 stored, std::span<const u8> value, MetadataLayout layout) {
+    if (layout == MetadataLayout::Standard || stored >= MetaLocalizedIcons ||
+        (layout == MetadataLayout::ShiftedWithStandardControl && stored == MetaNacp &&
+         IsNacp({reinterpret_cast<const char*>(value.data()), value.size()}))) {
+        return stored;
+    }
+    return stored + 1;
+}
+
+NupContainer::MetadataLayout NupContainer::DetectMetadataLayout(std::span<const u8> block) {
+    std::array<std::string_view, MetaBuildId + 1> fields{};
+    bool standard_control = false;
+    while (block.size() >= TlvHeaderSize) {
+        TlvHeader header;
+        std::memcpy(&header, block.data(), sizeof(header));
+        block = block.subspan(TlvHeaderSize);
+        if (header.size > block.size()) {
+            return MetadataLayout::Standard;
+        }
+        const std::string_view payload{reinterpret_cast<const char*>(block.data()), header.size};
+        if (header.type < fields.size()) {
+            fields[header.type] = payload;
+        }
+        if (header.type == MetaNacp && IsNacp(payload)) {
+            standard_control = true;
+        }
+        block = block.subspan(header.size);
+    }
+
+    const bool shifted_npdm = fields[0].starts_with("META");
+    const auto source = fields[MetaBuildId];
+    const bool shifted_source = source.size() != 32 && !source.empty() &&
+                                source.find('\0') == std::string_view::npos &&
+                                Common::IsValidUTF8(source);
+    if (IsNacp(fields[MetaNpdm])) {
+        return MetadataLayout::Shifted;
+    }
+    if (standard_control) {
+        if (shifted_npdm && fields[0].size() >= 0x80 && (shifted_source || IsNpdm(fields[0])) &&
+            fields[MetaPublisher].size() == 32 && fields[MetaNpdm].empty() &&
+            !IsIcon(fields[MetaIcon])) {
+            return MetadataLayout::ShiftedWithStandardControl;
+        }
+        return MetadataLayout::Standard;
+    }
+    if (IsIcon(fields[MetaNacp]) != IsIcon(fields[MetaIcon])) {
+        return IsIcon(fields[MetaNacp]) ? MetadataLayout::Shifted : MetadataLayout::Standard;
+    }
+    return shifted_npdm || shifted_source ? MetadataLayout::Shifted : MetadataLayout::Standard;
+}
+
+namespace {
 
 bool Sha256(const u8* data, std::size_t size, std::array<u8, 0x20>& out) {
     unsigned int length = 0;
@@ -247,6 +340,20 @@ constexpr std::size_t DecoderCharge = 256 * 1024;
 /// Partly decoded spilled members that keep their decoder, and with it a window of up to
 /// 128 MiB; another one restarts from its first frame when read past its prefix again.
 constexpr std::size_t MaxSpillDecoders = 4;
+
+std::atomic<NupContainer::FreeSpaceProvider> free_space_provider{nullptr};
+
+std::optional<u64> FreeSpaceAt(const std::filesystem::path& dir) {
+    if (const auto provider = free_space_provider.load(std::memory_order_acquire)) {
+        return provider(dir);
+    }
+    std::error_code ec;
+    const std::filesystem::space_info info = std::filesystem::space(dir, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    return static_cast<u64>(info.available);
+}
 
 bool HasSwitch2ResourceTable(const VirtualDir& dir) {
     return std::ranges::any_of(dir->GetFiles(), [](const VirtualFile& file) {
@@ -288,6 +395,8 @@ struct NupMember {
     std::mutex file_mutex;
     std::filesystem::path path;
     Common::FS::IOFile file;
+    // Reserved spill bytes for this member not yet written to disk (guarded by cache->mutex).
+    u64 spill_unwritten{};
 };
 
 /// Members of one container, shared by all files opened from it. In-memory members are charged
@@ -309,9 +418,56 @@ struct NupDecompressCache {
     std::size_t bytes{};
     std::size_t cap{};
     std::filesystem::path spill_dir;
+    /// NupContainer::SpillBudget of the container, how much of it spilled members took, and how
+    /// many of those reserved bytes have not been written to disk yet.
+    u64 spill_budget{};
+    u64 spill_reserved{};
+    u64 spill_outstanding{};
+
+    enum class SpillReserveStatus {
+        Ok,
+        OverBudget,
+        LowFreeSpace,
+    };
 
     bool Spills(u64 size) const {
         return size > cap / 2;
+    }
+
+    /// Takes a spilled member's decoded size from the budget; fails, taking nothing, if it would
+    /// go past it or leave less than SpillFreeSpaceMargin free on the disk after accounting for
+    /// previously admitted members' unwritten spill growth.
+    SpillReserveStatus ReserveSpill(NupMember& member, u64 size) {
+        std::scoped_lock lock{mutex};
+        if (size > spill_budget - spill_reserved) {
+            return SpillReserveStatus::OverBudget;
+        }
+        if (const auto available = FreeSpaceAt(spill_dir)) {
+            if (*available < NupContainer::SpillFreeSpaceMargin) {
+                return SpillReserveStatus::LowFreeSpace;
+            }
+            const u64 usable = *available - NupContainer::SpillFreeSpaceMargin;
+            if (spill_outstanding > usable || size > usable - spill_outstanding) {
+                return SpillReserveStatus::LowFreeSpace;
+            }
+        }
+        spill_reserved += size;
+        spill_outstanding += size;
+        member.spill_unwritten = size;
+        return SpillReserveStatus::Ok;
+    }
+
+    void RecordSpillWritten(NupMember& member, u64 written) {
+        std::scoped_lock lock{mutex};
+        const u64 delta = std::min(written, member.spill_unwritten);
+        member.spill_unwritten -= delta;
+        spill_outstanding -= delta;
+    }
+
+    void ReleaseSpillOutstanding(NupMember& member) {
+        std::scoped_lock lock{mutex};
+        spill_outstanding -= member.spill_unwritten;
+        member.spill_unwritten = 0;
     }
 
     std::shared_ptr<NupMember> Get(std::size_t file_index, u64 size) {
@@ -459,6 +615,12 @@ public:
     }
 
 private:
+    enum class DecodeStepResult {
+        Ok,
+        RetryableFailure,
+        PermanentFailure,
+    };
+
     /// Decodes the member up to `target` bytes one step at a time, waiting while another thread
     /// holds the decoder. False if fewer than `end` bytes can be decoded.
     bool DecodeTo(NupMember& member, u64 end, u64 target) const {
@@ -473,23 +635,29 @@ private:
             }
             member.decoding = true;
             lock.unlock();
-            const bool ok = DecodeStep(member);
+            const DecodeStepResult step = DecodeStep(member);
             lock.lock();
             member.decoding = false;
-            member.failed = !ok;
+            if (step == DecodeStepResult::PermanentFailure) {
+                member.failed = true;
+            }
             member.progress.notify_all();
+            if (step == DecodeStepResult::RetryableFailure) {
+                return member.decoded.load(std::memory_order_acquire) >= end;
+            }
         }
         return true;
     }
 
     /// Decodes the next input chunk; the caller owns the member's decoder. The last byte is
-    /// published only once the extent has ended exactly at the file size. False on failure.
-    bool DecodeStep(NupMember& member) const {
+    /// published only once the extent has ended exactly at the file size.
+    DecodeStepResult DecodeStep(NupMember& member) const {
         u64 decoded = member.decoded.load(std::memory_order_relaxed);
         const auto finish = [&] {
             member.dctx.reset();
             if (spilled) {
                 cache->RemoveSpillDecoder(member);
+                cache->ReleaseSpillOutstanding(member);
             } else {
                 cache->ReleaseDecoder(cache_index, member);
             }
@@ -498,19 +666,31 @@ private:
             LOG_ERROR(Loader, "NUP zstd decompression of {} failed at byte {}: {}", name,
                       member.produced, reason);
             finish();
-            return false;
+            return DecodeStepResult::PermanentFailure;
         };
         if (!member.dctx) {
             if (!member.started) {
-                member.started = true;
                 if (extent_size > backing->GetSize() ||
                     extent_offset > backing->GetSize() - extent_size) {
+                    member.started = true;
                     return fail("extent out of range");
                 }
                 if (spilled) {
-                    std::random_device random;
                     std::error_code ec;
                     std::filesystem::create_directories(cache->spill_dir, ec);
+                    const auto reserve_status = cache->ReserveSpill(member, uncompressed_size);
+                    if (reserve_status == NupDecompressCache::SpillReserveStatus::LowFreeSpace) {
+                        LOG_ERROR(Loader,
+                                  "NUP zstd decompression of {} deferred: insufficient free disk "
+                                  "space to spill {} bytes",
+                                  name, uncompressed_size);
+                        return DecodeStepResult::RetryableFailure;
+                    }
+                    member.started = true;
+                    if (reserve_status == NupDecompressCache::SpillReserveStatus::OverBudget) {
+                        return fail("its size is past what the container may spill");
+                    }
+                    std::random_device random;
                     // The owner's process ID lets a later run remove files a crashed run left.
                     member.path = cache->spill_dir / fmt::format("{}-{:08x}{:08x}-{}.tmp",
                                                                  CurrentProcessId(), random(),
@@ -528,13 +708,14 @@ private:
                     member.path.clear();
 #endif
                 } else {
+                    member.started = true;
                     member.data = std::make_unique_for_overwrite<u8[]>(
                         static_cast<std::size_t>(uncompressed_size));
                 }
             }
             // A spilled member whose decoder was freed starts over; output already in its
             // temporary file is decoded again but not rewritten.
-            member.dctx.reset(ZSTD_createDCtx());
+            member.dctx.reset(CreateNupZstdDecoder());
             if (!member.dctx) {
                 return fail("cannot create a decoder");
             }
@@ -545,7 +726,6 @@ private:
             } else {
                 // Decoding straight into the member skips zstd's window buffer and its copy.
                 ZSTD_DCtx_setParameter(member.dctx.get(), ZSTD_d_stableOutBuffer, 1);
-                ZSTD_DCtx_setParameter(member.dctx.get(), ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);
             }
         }
 
@@ -585,6 +765,7 @@ private:
                         output.data() + (from - member.produced), count}) != count) {
                     return fail("cannot write the temporary file");
                 }
+                cache->RecordSpillWritten(member, count);
             }
             if (produced == 0 && in.pos == in_before) {
                 if (in.pos < in.size) {
@@ -601,7 +782,7 @@ private:
             flush = spilled && out.pos == out.size && member.last_result != 0;
         }
         if (member.consumed < extent_size) {
-            return true;
+            return DecodeStepResult::Ok;
         }
         if (member.produced != uncompressed_size || member.last_result != 0) {
             return fail("the data does not end at the file size");
@@ -623,7 +804,7 @@ private:
         }
         member.decoded.store(uncompressed_size, std::memory_order_release);
         finish();
-        return true;
+        return DecodeStepResult::Ok;
     }
 
     VirtualFile backing;
@@ -638,6 +819,10 @@ private:
 };
 
 } // namespace
+
+void NupContainer::SetFreeSpaceProviderForTest(FreeSpaceProvider provider) {
+    free_space_provider.store(provider, std::memory_order_release);
+}
 
 void NupContainer::RemoveLeftoverSpills(const std::filesystem::path& dir) {
     RemoveSpillsOfEndedRuns(dir);
@@ -660,6 +845,7 @@ NupContainer::NupContainer(VirtualFile file_, std::size_t memory_cache_cap,
                            std::filesystem::path spill_dir_)
     : file(std::move(file_)), cache(std::make_shared<NupDecompressCache>()) {
     cache->cap = memory_cache_cap;
+    cache->spill_budget = SpillBudget(file != nullptr ? file->GetSize() : 0);
     cache->spill_dir = spill_dir_.empty()
                            ? Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "nup"
                            : std::move(spill_dir_);
@@ -901,6 +1087,7 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
     if (block.size() != package.meta_size) {
         return false;
     }
+    const auto layout = DetectMetadataLayout(block);
     std::size_t pos = 0;
     while (pos + TlvHeaderSize <= block.size()) {
         TlvHeader header{};
@@ -911,6 +1098,7 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
         }
         const u8* payload = block.data() + pos;
         pos += header.size;
+        header.type = MetadataTag(header.type, {payload, header.size}, layout);
         switch (header.type) {
         case MetaNpdm:
             package.npdm.assign(payload, payload + header.size);
@@ -928,6 +1116,11 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
             break;
         case MetaPublisher:
             package.publisher = std::string(reinterpret_cast<const char*>(payload), header.size);
+            break;
+        case MetaBuildId:
+            if (layout != MetadataLayout::Standard && header.size == 32) {
+                std::memcpy(package.legacy_build_id.emplace().data(), payload, header.size);
+            }
             break;
         case MetaSourceDump:
             package.source_dump = std::string(reinterpret_cast<const char*>(payload), header.size);
@@ -1173,6 +1366,16 @@ VirtualFile NupContainer::OpenFileAs(std::size_t file_index, const std::string& 
                                         name, cache, file_index);
 }
 
+ZSTD_DCtx* CreateNupZstdDecoder() {
+    ZSTD_DCtx* const dctx = ZSTD_createDCtx();
+    if (dctx != nullptr &&
+        ZSTD_isError(ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, NupZstdWindowLogMax))) {
+        ZSTD_freeDCtx(dctx);
+        return nullptr;
+    }
+    return dctx;
+}
+
 struct NupContainer::ZstdProbeScratch {
     std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{nullptr, &ZSTD_freeDCtx};
     std::vector<u8> buffer;
@@ -1203,11 +1406,10 @@ std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index,
         return std::nullopt;
     }
     if (!scratch.dctx) {
-        scratch.dctx.reset(ZSTD_createDCtx());
+        scratch.dctx.reset(CreateNupZstdDecoder());
         if (!scratch.dctx) {
             return std::nullopt;
         }
-        ZSTD_DCtx_setParameter(scratch.dctx.get(), ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);
     } else {
         ZSTD_DCtx_reset(scratch.dctx.get(), ZSTD_reset_session_only);
     }

@@ -175,6 +175,7 @@ private:
     bool use_changed_string_v2{false};
     bool use_moved_cursor_v2{false};
     bool inline_use_utf8{false};
+    bool config_140010_exchanges_utf8{false};
     s32 current_cursor_position{};
 
     std::u16string current_text;

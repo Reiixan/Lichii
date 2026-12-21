@@ -88,6 +88,7 @@ public:
     void SetLibrarySort(Lichii::LibrarySort sort);
     void RefreshLibraryOrder();
     void PlaySelected();
+    QModelIndex SelectedGame() const;
     /// Selects the program's library entry, when the current view shows it.
     void SelectProgram(u64 program_id);
     void PlaySingleResult();
@@ -178,7 +179,6 @@ private:
     void ApplySort();
     void RememberSelection();
     void UpdateLibrary();
-    QModelIndex SelectedGame() const;
     bool eventFilter(QObject* obj, QEvent* event) override;
     void changeEvent(QEvent*) override;
 

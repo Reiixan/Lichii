@@ -4,7 +4,9 @@ package io.github.zortos293.lichii.features.settings.ui.viewholder
 
 import android.view.View
 import android.widget.CompoundButton
+import io.github.zortos293.lichii.R
 import io.github.zortos293.lichii.databinding.ListItemSettingSwitchBinding
+import io.github.zortos293.lichii.features.settings.model.BooleanSetting
 import io.github.zortos293.lichii.features.settings.model.view.SettingsItem
 import io.github.zortos293.lichii.features.settings.model.view.SwitchSetting
 import io.github.zortos293.lichii.features.settings.ui.SettingsAdapter
@@ -18,7 +20,10 @@ class SwitchSettingViewHolder(val binding: ListItemSettingSwitchBinding, adapter
     override fun bind(item: SettingsItem) {
         setting = item as SwitchSetting
         binding.textSettingName.text = setting.title
-        binding.textSettingDescription.setVisible(setting.description.isNotEmpty())
+        val brief = adapter.graphics && item.setting == BooleanSetting.RENDERER_USE_DISK_SHADER_CACHE &&
+            binding.root.resources.getBoolean(R.bool.panorama_settings_wide)
+        binding.textSettingName.contentDescription = if (brief) "${item.title}\n${item.description}" else null
+        binding.textSettingDescription.setVisible(!brief && setting.description.isNotEmpty())
         binding.textSettingDescription.text = setting.description
 
         // TODO(alekpop): A race condition occurs here if the button is clicked too fast

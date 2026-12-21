@@ -242,6 +242,10 @@ void Init(QWidget* root) {
 
     // info logging
     LOG_INFO(Frontend, "Lichii Version: {}", lichii_build_version);
+    if (Common::g_build_label[0]) {
+        LOG_INFO(Frontend, "Release: {} | {} | {}", Common::g_build_label,
+                 Common::g_build_release_tag, Common::g_scm_rev);
+    }
     LogRuntimes();
 #ifdef ARCHITECTURE_x86_64
     const auto& caps = Common::g_cpu_caps;

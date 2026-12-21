@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
 #include "common/scope_exit.h"
@@ -350,7 +351,9 @@ public:
         std::span<const std::pair<DAddr, std::size_t>> sequences) override {
         constant_data.insert(constant_data.end(), sequences.begin(), sequences.end());
     }
-    void Draw(bool, u32) override {}
+    void Draw(bool indexed, u32 instances) override {
+        draws.emplace_back(indexed, instances);
+    }
     void DrawTexture() override {}
     void Clear(u32) override {}
     void DispatchCompute() override {}
@@ -393,6 +396,7 @@ public:
 
     Ranges inner;
     Ranges constant_data;
+    std::vector<std::pair<bool, u32>> draws; ///< Each draw: indexed, instance count
 };
 
 /// A Turing MME instruction that sends the next macro parameter to `method` (as in
@@ -477,6 +481,76 @@ TEST_CASE("Maxwell3D fast method dispatch issues deferred instanced draws as Cal
     f.Call(MAXWELL3D_REG_INDEX(global_base_instance_index), 9, true);
     f.Compare();
     REQUIRE_FALSE(f.fast.draw_manager.HasDeferredDraw());
+}
+
+TEST_CASE("An instanced vertex array draw is not drawn again by the next draw",
+          "[video_core][maxwell_fast_method]") {
+    // vertex_array_instance_first and _subsequent each draw at once, one instance of the array.
+    // Nothing is left to draw later: the next draw.begin (instance id First), or any method that
+    // ends an instance loop, must not draw that array again.
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    CAPTURE(fast);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    constexpr u32 triangles = 4;
+    constexpr u32 array = (triangles << 28) | (3U << 16); // three vertices from the first
+    call(MAXWELL3D_REG_INDEX(vertex_array_instance_first), array);
+    call(MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent), array);
+    REQUIRE(recorder.draws == std::vector<std::pair<bool, u32>>{{false, 1}, {false, 1}});
+    CHECK_FALSE(engine.draw_manager.HasDeferredDraw());
+    // A constant buffer upload ends an instance loop.
+    call(CbData, 7);
+    CHECK(recorder.draws.size() == 2);
+    // A plain draw draws once, one instance.
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+    call(DrawEnd, 0);
+    CHECK(recorder.draws ==
+          std::vector<std::pair<bool, u32>>{{false, 1}, {false, 1}, {false, 1}});
+}
+
+TEST_CASE("A split front sends the draw.end that follows an instanced vertex array draw",
+          "[video_core][maxwell_fast_method][gpu_split_dependencies]") {
+    // In an instance loop (draw.begin with instance id Subsequent) the back's draw.end draws
+    // nothing, so the front drops a draw.end that repeats the register's value. An instanced
+    // vertex array method draws at once and ends the loop on the back: the front must end it too,
+    // or the draw.end of the next draw (instance id Unchanged) is dropped and that draw is lost.
+    using Access = VideoCommon::GpuSplitTestAccess;
+    const auto fixture = std::make_unique<Fixture>(); // On the heap: fixture and split are large
+    Fixture& f = *fixture;
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>();
+    VideoCommon::GpuSplit& split = *split_owner;
+    Access::Start(split, f.system);
+    SCOPE_EXIT { split.Stop(); };
+    InvalidationRecorder recorder;
+    Maxwell3D& engine = f.fast;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.FrontCallMethod(f.system, split, method, argument, true);
+    };
+    constexpr u32 triangles = 4;
+    constexpr u32 subsequent = 1U << 26;
+    constexpr u32 unchanged = 2U << 26;
+    // A draw in an instance loop: its draw.end draws nothing yet.
+    call(DrawBegin, subsequent | triangles);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+    call(DrawEnd, 0);
+    // The array draws its instance (and the loop's deferred draw is issued before it).
+    call(MAXWELL3D_REG_INDEX(vertex_array_instance_first), (triangles << 28) | (3U << 16));
+    split.Drain(VideoCommon::DrainSite::Other);
+    const size_t before = recorder.draws.size();
+    // A plain draw with instance id Unchanged: draw.end repeats the register's value.
+    call(DrawBegin, unchanged | triangles);
+    call(DrawEnd, 0);
+    split.Drain(VideoCommon::DrainSite::Other);
+    CHECK(recorder.draws.size() == before + 1);
 }
 
 TEST_CASE("Maxwell3D constant buffer word runs match single CallMethod writes",

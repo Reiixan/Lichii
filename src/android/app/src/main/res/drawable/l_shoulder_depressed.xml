@@ -1,8 +1,10 @@
-<vector android:alpha="0.6" android:height="98.58dp"
-    android:viewportHeight="98.58" android:viewportWidth="244.91"
-    android:width="244.91dp" xmlns:android="http://schemas.android.com/apk/res/android">
-    <path android:fillAlpha="0.5" android:fillColor="#151515"
-        android:pathData="M33.05,0L211.86,0A33.05,33.05 0,0 1,244.91 33.05L244.91,65.53A33.05,33.05 0,0 1,211.86 98.58L33.05,98.58A33.05,33.05 0,0 1,0 65.53L0,33.05A33.05,33.05 0,0 1,33.05 0z" android:strokeAlpha="0.5"/>
-    <path android:fillAlpha="0.75" android:fillColor="#fff"
-        android:pathData="M106.15,20h7.57V72.24h25v6.35h-32.6Z" android:strokeAlpha="0.75"/>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="76dp" android:height="48dp"
+    android:viewportWidth="76" android:viewportHeight="48">
+    <path android:fillColor="@color/panorama_accent"
+        android:strokeColor="@color/panorama_text" android:strokeWidth="1.5"
+        android:pathData="M17,1H59Q75,1 75,17V31Q75,47 59,47H17Q1,47 1,31V17Q1,1 17,1Z" />
+    <path android:strokeColor="@color/panorama_on_accent" android:strokeWidth="2.3"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M35,18 V30 H42" />
 </vector>

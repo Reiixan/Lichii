@@ -45,7 +45,7 @@
     },
     "cubeb": {
         "find_args": "CONFIG",
-        "hash": "8a4bcb2f83ba590f52c66626e895304a73eb61928dbc57777e1822e55378e3568366f17f9da4b80036cc2ef4ea9723c32abf6e7d9bbe00fb03654f0991596ab0",
+        "hash": "df3958b82d6fc93527638ca7e0569e8e8bf96f121f736e98eb69aa265de4247b0f9d235ef4612556708db51de4f8536ab2a607cfc0f5ae8674b198f1da615688",
         "options": [
             "USE_SANITIZERS OFF",
             "BUILD_TESTS OFF",
@@ -53,7 +53,7 @@
             "BUNDLE_SPEEX ON"
         ],
         "repo": "mozilla/cubeb",
-        "version": "fa02160712"
+        "version": "dcd7cddafa"
     },
     "discord-rpc": {
         "find_args": "MODULE",
@@ -300,6 +300,12 @@
         "repo": "stachenov/quazip",
         "version": "2e95c9001b"
     },
+    "renhdrum": {
+        "bundled": true,
+        "hash": "1c1fc46870a9b28380bcaa00974eb83081112ed1a04ec4aa67b151d054d279948ea64f7cf5e4ac3bd9f31cd7aa34c4fa40c3ba7443fff61eef1170f970d8db58",
+        "repo": "trzz1214/RenHDrum",
+        "version": "493dfddc7967bd184423d16b84287882e0e363ec"
+    },
     "reshade": {
         "hash": "6fc9b39821ca6e2d91160f05846b3a42159fec759f5d6fba91d1a57801a1bdaf6047740578c136f0b1a60a9c29ad160d87dbfe0dbfbcdf6ea879a8a078377b8c",
         "patches": [
@@ -316,7 +322,10 @@
             "0001-use-parent-libusb.patch",
             "0002-switch2-sensor-counter-wrap.patch",
             "0003-switch2-sensor-enabled.patch",
-            "0004-no-static-export-without-install.patch"
+            "0004-no-static-export-without-install.patch",
+            "0005-switch2-raw-hd-rumble.patch",
+            "0006-hidapi-libusb-ignore-devices-early.patch",
+            "0007-hidapi-libusb-open-path-ignore-devices-early.patch"
         ],
         "repo": "libsdl-org/SDL",
         "version": "release-3.4.20"

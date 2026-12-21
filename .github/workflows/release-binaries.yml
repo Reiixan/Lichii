@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       nightly:
-        description: Build for the nightly channel; with publish_release, replace the rolling nightly pre-release (nx2 only)
+        description: Build for the nightly channel; with publish_release, update today's nightly pre-release or roll over on a new UTC day (nx2 only)
         type: boolean
         default: false
   push:
@@ -97,6 +97,8 @@ jobs:
       actions: read
     outputs:
       build: ${{ steps.nightly.outputs.build || 'true' }}
+      label: ${{ steps.version.outputs.label }}
+      built: ${{ steps.version.outputs.built }}
     steps:
       - name: Skip a nightly run for a commit nx2 already built
         id: nightly
@@ -125,6 +127,22 @@ jobs:
         run: |
           echo "Only nx2 publishes the nightly pre-release; run other branches with publish_release=false"
           exit 1
+
+      - name: Check out the build label script
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: tools/ci
+          persist-credentials: false
+
+      - name: Choose one display label for every package
+        id: version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ inputs.publish_release && github.ref == 'refs/heads/nx2' && github.token || '' }}
+          NIGHTLY: ${{ inputs.nightly }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: python3 -B tools/ci/build_label.py >> "$GITHUB_OUTPUT"
 
       - name: Prepare release tag
         if: (github.event_name == 'push' || inputs.publish_release) && !inputs.nightly
@@ -156,6 +174,7 @@ jobs:
       LICHII_USE_PENDING_RELEASE_NOTES: ${{ inputs.publish_release && inputs.include_whats_new && !inputs.nightly && 'ON' || 'OFF' }}
       # Baked into the binaries: the update checker compares release tags against it.
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
+      LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
@@ -221,12 +240,15 @@ jobs:
             autoconf g++ gcc git glslang-tools libglu1-mesa-dev libegl-dev \
             libdbus-1-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libpulse-dev libtool libudev-dev libxkbcommon-x11-0 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             mesa-common-dev mold nasm ninja-build pigz \
             libavfilter-dev libavcodec-dev libswscale-dev pkg-config zlib1g-dev \
             libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
             libopus-dev libasound2-dev ccache python3-zstandard \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
-            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
+            libdecor-0-dev libdrm-dev libgbm-dev libgles-dev libibus-1.0-dev \
+            libjack-jackd2-dev libpipewire-0.3-dev libsndio-dev libx11-xcb-dev
           cmake --version
 
       # Only install the Homebrew bottles macOS builds actually link: qtbase + qttools +
@@ -548,6 +570,7 @@ jobs:
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON
             -DENABLE_UPDATE_CHECKER=ON
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG"
+            "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL"
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES"
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }}
             -DUSE_DISCORD_PRESENCE=OFF
@@ -665,6 +688,7 @@ jobs:
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
+            "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=OFF \
@@ -707,6 +731,7 @@ jobs:
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
+            "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=OFF \
@@ -850,7 +875,11 @@ jobs:
             tools/ci/prune-caches.sh '^cpm-(${{ runner.os }}|${{ matrix.platform }})-v[0-9]+-' '${{ steps.cpm-cache.outputs.cache-primary-key }}'
           fi
           tools/ci/prune-caches.sh '^apt-${{ matrix.platform }}-v[0-9]+-' '${{ steps.apt-cache.outputs.cache-primary-key }}'
-          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-${{ matrix.platform }}-img-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          # Scope probe pruning to the current runner image version so two simultaneously rolling
+          # runner images (e.g. windows-2022 weekly rollouts) don't delete each other's ~15 KB probe
+          # caches and ping-pong into cold configures; retired image entries auto-expire in 7 days.
+          img_re=$(printf '%s' '${{ steps.runner-env.outputs.image_version }}' | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+          tools/ci/prune-caches.sh "^cmake-probes-v[0-9]+-${{ matrix.platform }}-img-${img_re}-" '${{ steps.probe-cache.outputs.cache-primary-key }}'
           if [[ '${{ matrix.platform }}' == windows* && '${{ matrix.pgo }}' != 'true' ]]; then
             tools/ci/prune-caches.sh '^llvm-win64-v[0-9]+-' '${{ steps.llvm-cache.outputs.cache-primary-key }}'
           fi
@@ -930,6 +959,10 @@ jobs:
           export OUTPUT="$LDAI_OUTPUT"
           export ARCH="$arch"
           mkdir -p AppDir/usr/bin AppDir/usr/share/licenses
+          if [ -f build/release/bin/librenhdrum.so ]; then
+            cp build/release/bin/librenhdrum.so AppDir/usr/bin/
+            cp -r build/release/bin/licenses/renhdrum AppDir/usr/share/licenses/
+          fi
           cp build/release/bin/nx2_switches.txt AppDir/usr/bin/
           # The emulator loads fsr4-vk from <exe dir>/../lib (FfxRuntime::PortLibrary).
           fsr4=amd_fidelityfx_upscaler_vk.so
@@ -1119,19 +1152,23 @@ jobs:
           codesign --verify --deep --strict "$app"
           # Build the zip and dmg in parallel.
           dmgdir=$(mktemp -d)
+          trap 'rm -rf "$dmgdir"' EXIT
           ditto -c -k --keepParent "$app" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" &
           zip_pid=$!
           ditto "$app" "$dmgdir/lichii.app"
           ln -s /Applications "$dmgdir/Applications"
-          hdiutil create -volname "Lichii" -srcfolder "$dmgdir" -ov -format UDZO \
+          tools/ci/create-dmg.sh "Lichii" "$dmgdir" \
             "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg" &
           dmg_pid=$!
           zip_status=0
           dmg_status=0
           wait "$zip_pid" || zip_status=$?
           wait "$dmg_pid" || dmg_status=$?
-          if [ "$zip_status" -ne 0 ] || [ "$dmg_status" -ne 0 ]; then
-            exit 1
+          if [ "$zip_status" -ne 0 ]; then
+            exit "$zip_status"
+          fi
+          if [ "$dmg_status" -ne 0 ]; then
+            exit "$dmg_status"
           fi
           ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg"
 
@@ -1183,15 +1220,19 @@ jobs:
 
   # Publishes every binary as a GitHub pre-release once every platform built: on pushes to
   # nx2-experimental, and on manual runs unless "Publish the binaries as a GitHub release" is
-  # unticked. A nightly run replaces the files and notes of the rolling "nightly" pre-release
-  # instead, and never makes a build-N tag or release.
+  # unticked. A nightly run updates today's "nightly" pre-release in place, or archives the
+  # previous UTC day under nightly-YYYY-MM-DD and publishes a new daily "nightly" pre-release, and
+  # never makes a build-N tag or release.
   release:
     name: Publish release
-    needs: build
+    needs: [prepare-release, build]
     if: github.event_name == 'push' || inputs.publish_release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
+      BUILT: ${{ needs.prepare-release.outputs.built }}
     steps:
       - name: Check out the nightly publish script
         if: inputs.nightly
@@ -1241,9 +1282,14 @@ jobs:
           set -euo pipefail
           if [ "$NIGHTLY" = true ]; then
             tag=nightly
-            intro="Nightly build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}, built $(date -u '+%Y-%m-%d %H:%M UTC').
+            if [[ -z "$BUILT" && "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
+              echo "::error::The build time of this rerun is unknown; start a new nightly run."
+              exit 1
+            fi
+            built="${BUILT:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+            intro="Nightly build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}, built ${built}.
 
-          **Untested.** A nightly can break games or settings. It is replaced whenever \`${GITHUB_REF_NAME}\` changes (checked every 4 hours); the numbered build-N releases are the stable channel. In Lichii, **Settings › General › General › Updates › Update channel** picks Stable or Nightly."
+          **Untested.** A nightly can break games or settings. Today's \`nightly\` release updates in place when \`${GITHUB_REF_NAME}\` changes (checked every 4 hours), and each UTC day publishes a new daily release while archiving the previous day under \`nightly-YYYY-MM-DD\`. The numbered build-N releases are the stable channel. In Lichii, **Settings › General › General › Updates › Update channel** picks Stable or Nightly."
           else
             tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/build-${GITHUB_RUN_NUMBER}" --jq '.object.sha')
             if [ "$tag_sha" != "$GITHUB_SHA" ]; then
@@ -1252,6 +1298,14 @@ jobs:
             fi
             tag="build-${GITHUB_RUN_NUMBER}"
             intro="Automatic build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}."
+            if [[ -n "$BUILD_LABEL" && "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
+              owner=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '.[] | select(.name == env.BUILD_LABEL) | .tag_name')
+              if [[ -n "$owner" && "$owner" != "$tag" ]]; then
+                echo "::error::$owner already uses $BUILD_LABEL. Start a new release run."
+                exit 1
+              fi
+            fi
           fi
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
 
@@ -1314,19 +1368,17 @@ jobs:
 
           if [ "$NIGHTLY" = true ]; then
             ci-src/tools/ci/publish-nightly.sh "$GITHUB_SHA" \
-              "Lichii nightly $(date -u +%Y-%m-%d) (${GITHUB_SHA::7})" notes.md dist/*
+              "${BUILD_LABEL:-Lichii nightly (${GITHUB_SHA::7})}" notes.md dist/*
             exit 0
           fi
           gh release create "${tag}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --prerelease \
-            --title "Lichii ${GITHUB_REF_NAME} build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})" \
+            --title "${BUILD_LABEL:-Lichii ${GITHUB_REF_NAME} build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})}" \
             --notes-file notes.md
 
-      # LICHII_BUILD_TAG is baked into every binary as build-<run number>, and the update checker
-      # compares release tags against it. A release whose tag or title names another run would be
-      # skipped or offered wrongly, so fail the run instead of leaving it published.
+      # The updater compares the baked-in build-N tag, not the display title.
       - name: Verify the release tag matches the run number
         if: ${{ !inputs.nightly }}
         shell: bash
@@ -1335,9 +1387,10 @@ jobs:
         run: |
           set -euo pipefail
           expected="build-${GITHUB_RUN_NUMBER}"
+          title="${BUILD_LABEL:-Lichii ${GITHUB_REF_NAME} build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})}"
           published_tag=$(gh release view "$expected" --repo "${GITHUB_REPOSITORY}" --json tagName --jq '.tagName')
           published_title=$(gh release view "$expected" --repo "${GITHUB_REPOSITORY}" --json name --jq '.name')
-          if [ "$published_tag" != "$expected" ] || [[ "$published_title" != *" build ${GITHUB_RUN_NUMBER} ("* ]]; then
-            echo "Release is tagged '$published_tag' and titled '$published_title', expected tag $expected and a title naming build ${GITHUB_RUN_NUMBER}"
+          if [ "$published_tag" != "$expected" ] || [ "$published_title" != "$title" ]; then
+            echo "Release is tagged '$published_tag' and titled '$published_title', expected '$expected' and '$title'"
             exit 1
           fi

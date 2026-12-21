@@ -39,16 +39,29 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0xd08:
     case 0x908:
     case 0x919:
+    case 0xa13:
+    case 0xc13:
+    case 0xd00:
+    case 0xd06:
+    case 0xd09:
+    case 0xa45:
+    case 0xc45:
         operand(16);
         break;
     case 0xa0c:
     case 0x804:
     case 0x80b:
     case 0x80c:
+    case 0x434:
+    case 0x634:
+    case 0xa0b:
+    case 0xc0b:
+    case 0xc0c:
         operand(24);
         break;
     case 0x20c:
     case 0x20b:
+    case 0x234:
         operand(24);
         operand(32);
         break;
@@ -63,6 +76,20 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x820:
     case 0xa20:
     case 0x421:
+    case 0x832:
+    case 0xa32:
+    case 0x430:
+    case 0x630:
+    case 0x840:
+    case 0x821:
+    case 0xa21:
+    case 0xe21:
+    case 0x809:
+    case 0xa09:
+    case 0xc09:
+    case 0x80a:
+    case 0xa0a:
+    case 0xc0a:
         operand(16);
         operand(24);
         break;
@@ -71,6 +98,10 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x220:
     case 0x221:
     case 0x209:
+    case 0x232:
+    case 0x240:
+    case 0x20a:
+    case 0x217:
         operand(16);
         operand(24);
         operand(32);
@@ -80,6 +111,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         break;
     case 0xc17:
     case 0x817:
+    case 0xa17:
         operand(16);
         operand(24);
         break;
@@ -145,15 +177,29 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x305:
     case 0x306:
     case 0x307:
+    case 0x213:
+    case 0x300:
+    case 0x301:
+    case 0x304:
+    case 0x309:
         operand(16);
         operand(32);
+        break;
+    case 0x23e:
+        operand(16);
+        operand(input.Bits(78, 1) ? 64 : 24);
+        operand(32);
+        break;
+    case 0xa3e:
+        operand(16);
+        operand(input.Bits(78, 1) ? 64 : 24);
         break;
     case 0xb05:
     case 0xd05:
         operand(16);
         break;
     case 0x59f:
-        operand(24, input.Bits(61, 3) == 1 ? 1 : input.Bits(61, 3) == 5 ? 3 : 2);
+        operand(24, input.Bits(61, 3) == 1 ? 1 : input.Bits(61, 3) >= 4 ? 3 : 2);
         operand(32);
         break;
     case 0x98e:
@@ -213,12 +259,20 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x831:
     case 0x424:
     case 0x624:
+    case 0x431:
+    case 0x631:
+    case 0xa31:
+    case 0xc23:
+    case 0xe23:
+    case 0x822:
+    case 0x816:
         operand(16);
         operand(24);
         operand(64);
         break;
     case 0x230:
     case 0x231:
+    case 0x226:
         operand(16);
         operand(24);
         operand(32);
@@ -241,6 +295,8 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(64);
         break;
     case 0xa11:
+    case 0x811:
+    case 0xc11:
         operand(16);
         operand(24);
         operand(64);

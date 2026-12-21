@@ -50,7 +50,7 @@ const std::array<int, 2> QtConfig::default_ringcon_analogs{{
 
 QtConfig::QtConfig(const std::string& config_name, const ConfigType config_type)
     : Config(config_type) {
-
+    desktop_global_only = true;
     Initialize(config_name);
     if (config_type != ConfigType::InputProfile) {
         ReadQtValues();
@@ -92,6 +92,14 @@ void QtConfig::SaveLastSeenRelease(u32 build) {
     UISettings::values.last_seen_release = build;
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
     WriteSettingGeneric(&UISettings::values.last_seen_release);
+    EndGroup();
+    WriteToIni();
+}
+
+void QtConfig::SaveShowFullscreenHint(bool show) {
+    UISettings::values.show_fullscreen_hint = show;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.show_fullscreen_hint);
     EndGroup();
     WriteToIni();
 }

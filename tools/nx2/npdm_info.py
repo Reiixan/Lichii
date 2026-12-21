@@ -7,8 +7,8 @@ d = open(sys.argv[1], "rb").read()
 assert d[:4] == b"META"
 flags = d[0xC]
 print(f"META flags=0x{flags:02x} is64={flags & 1} address_space_type={(flags >> 1) & 7} "
-      f"prio={d[0xE]} core={d[0xF]} sys_res=0x{struct.unpack_from('<I', d, 0x10)[0]:x} "
-      f"version=0x{struct.unpack_from('<I', d, 0x14)[0]:x} stack=0x{struct.unpack_from('<I', d, 0x1C)[0]:x} "
+      f"prio={d[0xE]} core={d[0xF]} sys_res=0x{struct.unpack_from('<I', d, 0x14)[0]:x} "
+      f"process_category=0x{struct.unpack_from('<I', d, 0x18)[0]:x} stack=0x{struct.unpack_from('<I', d, 0x1C)[0]:x} "
       f"name={d[0x20:0x30].rstrip(bytes(1)).decode(errors='replace')}")
 aci_off, aci_sz, acid_off, acid_sz = struct.unpack_from("<IIII", d, 0x70)
 print(f"ACI0 @0x{aci_off:x}+0x{aci_sz:x}  ACID @0x{acid_off:x}+0x{acid_sz:x}")

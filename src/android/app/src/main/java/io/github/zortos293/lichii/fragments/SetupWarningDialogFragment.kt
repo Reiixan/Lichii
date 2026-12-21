@@ -34,7 +34,7 @@ class SetupWarningDialogFragment : DialogFragment() {
     }
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
-        val builder = MaterialAlertDialogBuilder(requireContext())
+        val builder = MaterialAlertDialogBuilder(requireContext(), R.style.PanoramaDialog)
             .setPositiveButton(R.string.warning_skip) { _: DialogInterface?, _: Int ->
                 setupFragment.pageForward()
                 setupFragment.setPageWarned(page)
@@ -51,7 +51,7 @@ class SetupWarningDialogFragment : DialogFragment() {
             }
         }
 
-        builder.setTitle("Warning")
+        builder.setTitle(R.string.warning)
         builder.setMessage(messageBuilder.toString().trim())
 
         if (helpLinkIds.any { it != 0 }) {
@@ -63,7 +63,7 @@ class SetupWarningDialogFragment : DialogFragment() {
             }
         }
 
-        return builder.show()
+        return builder.create()
     }
 
     companion object {

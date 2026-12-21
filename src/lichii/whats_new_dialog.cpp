@@ -194,8 +194,9 @@ QList<WhatsNewDialog::Release> WhatsNewDialog::LoadReleases(quint32 build, QDate
 }
 
 WhatsNewDialog::WhatsNewDialog(quint32 build, QDate build_date, bool include_pending,
-                               QWidget* parent)
-    : Spotlight::Dialog(parent), releases(LoadReleases(build, build_date, include_pending)) {
+                               QWidget* parent, QString build_label)
+    : Spotlight::Dialog(parent), releases(LoadReleases(build, build_date, include_pending)),
+      current_label(build && releases.first().build == build ? std::move(build_label) : QString{}) {
     setObjectName(QStringLiteral("WhatsNewDialog"));
     setWindowTitle(tr("What's new in Lichii"));
     SetIcon(u"newspaper", Spotlight::Color::Accent());
@@ -299,7 +300,9 @@ void WhatsNewDialog::ShowRelease(qsizetype index) {
     }
     current_index = index;
     const auto& release = releases[index];
-    const auto build = release.build ? tr("Lichii build %1").arg(release.build) : tr("Lichii");
+    const auto build = index == 0 && !current_label.isEmpty() ? current_label
+                       : release.build ? tr("Lichii build %1").arg(release.build)
+                                       : tr("Lichii");
     metadata->setText(
         release.preview ? tr("Coming in the next release (preview)")
         : release.date.isValid()

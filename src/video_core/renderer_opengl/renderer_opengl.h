@@ -56,7 +56,7 @@ public:
 private:
     void AddTelemetryFields();
 
-    void RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
+    bool RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
                         const Layout::FramebufferLayout& layout, void* dst);
     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);

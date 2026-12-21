@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "common/container/unordered_map.h"
@@ -114,6 +115,16 @@ public:
     [[nodiscard]] virtual u32 ReadViewportTransformState() = 0;
 
     [[nodiscard]] virtual u32 TextureBoundBuffer() const = 0;
+
+    /// Whether TextureBoundBuffer() is the launch's bound-buffer register: false when a native
+    /// program's lowering named the bank instead, nullopt when the environment doesn't know. By
+    /// default a native program's environment doesn't know, and any other's is the register.
+    [[nodiscard]] virtual std::optional<bool> TextureBoundBufferIsRegister() const {
+        if (IsNativeProgram()) {
+            return std::nullopt;
+        }
+        return true;
+    }
 
     [[nodiscard]] virtual u32 LocalMemorySize() const = 0;
 

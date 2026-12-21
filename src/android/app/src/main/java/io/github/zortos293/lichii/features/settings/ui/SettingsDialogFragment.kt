@@ -38,6 +38,7 @@ import io.github.zortos293.lichii.features.settings.model.view.SliderSetting
 import io.github.zortos293.lichii.features.settings.model.view.SpinBoxSetting
 import io.github.zortos293.lichii.features.settings.model.view.StringInputSetting
 import io.github.zortos293.lichii.features.settings.model.view.StringSingleChoiceSetting
+import io.github.zortos293.lichii.utils.NativeConfig
 import io.github.zortos293.lichii.utils.ParamPackage
 import io.github.zortos293.lichii.utils.collect
 
@@ -109,8 +110,18 @@ class SettingsDialogFragment : DialogFragment(), DialogInterface.OnClickListener
                             }
 
                             else -> {
+                                if (settingsViewModel.game != null && NativeConfig.isPerGameConfigLoaded() &&
+                                    item.setting.key.isNotEmpty() && item.setting.isSwitchable
+                                ) {
+                                    item.setting.global = false
+                                }
                                 item.setting.reset()
                                 settingsViewModel.setAdapterItemChanged(position)
+                                settingsViewModel.setShouldReloadSettingsList(true)
+                                if (item.setting == IntSetting.APP_LANGUAGE) {
+                                    settingsViewModel.setShouldRecreateForLanguageChange(true)
+                                    requireActivity().recreate()
+                                }
                             }
                         }
                     }

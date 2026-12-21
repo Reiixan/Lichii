@@ -14,6 +14,7 @@
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
+#include "common/atomic_ref.h"
 #include "dynarmic/mcl/integer_of_size.hpp"
 #include "dynarmic/backend/x64/xbyak.h"
 
@@ -35,10 +36,10 @@ static void RecordFastmemFault(u64 jit_state, bool recompile) {
     const auto* state = std::bit_cast<const A64JitState*>(jit_state);
     const auto* config = std::bit_cast<const A64::UserConfig*>(state->user_config);
     if (auto* counters = config->counters) {
-        static_assert(std::atomic_ref<u64>::is_always_lock_free);
-        std::atomic_ref{counters->fastmem_faults}.fetch_add(1, std::memory_order_relaxed);
+        static_assert(::Common::AtomicRef<u64>::is_always_lock_free);
+        ::Common::AtomicRef<u64>{counters->fastmem_faults}.fetch_add(1, std::memory_order_relaxed);
         if (recompile) {
-            std::atomic_ref{counters->fastmem_recompiles}.fetch_add(1, std::memory_order_relaxed);
+            ::Common::AtomicRef<u64>{counters->fastmem_recompiles}.fetch_add(1, std::memory_order_relaxed);
         }
     }
 }
@@ -48,9 +49,9 @@ static void RecordInvalidatedBlocks(u64 jit_state, size_t count, size_t bytes) {
     const auto* state = std::bit_cast<const A64JitState*>(jit_state);
     const auto* config = std::bit_cast<const A64::UserConfig*>(state->user_config);
     if (auto* counters = config->counters; counters != nullptr && count != 0) {
-        static_assert(std::atomic_ref<u64>::is_always_lock_free);
-        std::atomic_ref{counters->blocks_invalidated}.fetch_add(count, std::memory_order_relaxed);
-        std::atomic_ref{counters->invalidated_bytes}.fetch_add(bytes, std::memory_order_relaxed);
+        static_assert(::Common::AtomicRef<u64>::is_always_lock_free);
+        ::Common::AtomicRef<u64>{counters->blocks_invalidated}.fetch_add(count, std::memory_order_relaxed);
+        ::Common::AtomicRef<u64>{counters->invalidated_bytes}.fetch_add(bytes, std::memory_order_relaxed);
     }
 }
 
@@ -482,7 +483,7 @@ bool AtomicFallback(const A64::UserConfig* conf, u64 vaddr, u64* value, const u3
     const bool use_monitor = conf->global_monitor != nullptr &&
                              !conf->HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
     const auto pending = [halt_reason](u32 mask) {
-        return (std::atomic_ref<const u32>{*halt_reason}.load(std::memory_order_relaxed) & mask) != 0;
+        return (::Common::AtomicRef<const u32>{*halt_reason}.load(std::memory_order_relaxed) & mask) != 0;
     };
     for (;;) {
         T old_val;

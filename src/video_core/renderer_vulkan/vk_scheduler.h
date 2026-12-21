@@ -220,6 +220,11 @@ public:
         return render_pass_has_stores;
     }
 
+    bool RenderPassUsedXfb() const {
+        JoinRecorders();
+        return render_pass_used_xfb;
+    }
+
     /// A dispatch was recorded: the next render pass must see what it wrote.
     void NoteComputeWrites() {
         JoinRecorders();

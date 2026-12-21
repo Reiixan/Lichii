@@ -35,6 +35,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_fast_draw.h"
@@ -1466,7 +1467,7 @@ void GpuSplit::FlushStateSlow() {
 
 void GpuSplit::FlushCbDataSlow() {
     const u32 count = std::exchange(cb_count, 0);
-    const u16 slot_mask = std::exchange(cb_slot_mask, 0);
+    const u16 slot_mask = std::exchange(cb_slot_mask, u16{0});
     auto* const engine = cb_engine;
     auto* const memory = cb_memory;
     const GPUVAddr start_addr = cb_start_addr;
@@ -1856,6 +1857,7 @@ void GpuSplit::RenderLoop() {
     }
     system->RegisterHostThread();
     on_render_thread = true;
+    VideoCore::AsyncReadback::t_plays_read_downloads = true;
     render_flush_active.store(true, std::memory_order_release);
     const auto run_flush = [](void* self_ptr) {
         auto* const self = static_cast<GpuSplit*>(self_ptr);

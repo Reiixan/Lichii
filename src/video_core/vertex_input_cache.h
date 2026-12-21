@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -82,5 +83,23 @@ private:
     };
     std::vector<Entry> entries;
 };
+
+/// Returns true when any active vertex stream's current stride differs from the last stride
+/// recorded via vkCmdSetVertexInputEXT. Dynamic vertex input pipelines omit
+/// VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT and vkCmdBindVertexBuffers2 does not pass
+/// strides for them, so vkCmdSetVertexInputEXT is always the only place the host gets strides
+/// (with or without extended dynamic state).
+template <typename GetStride>
+[[nodiscard]] bool VertexInputStrideChanged(
+    u32 active_streams, const std::array<u32, VertexInputKey::MaxEntries>& recorded_strides,
+    GetStride&& current_stride) noexcept {
+    for (u32 streams = active_streams; streams != 0; streams &= streams - 1) {
+        const u32 stream = static_cast<u32>(std::countr_zero(streams));
+        if (current_stride(stream) != recorded_strides[stream]) {
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace VideoCommon

@@ -7,6 +7,8 @@ package io.github.zortos293.lichii
 
 import android.content.DialogInterface
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.text.Html
 import android.text.method.LinkMovementMethod
 import android.view.Surface
@@ -48,6 +50,7 @@ object NativeLibrary {
 
     @JvmField
     var sEmulationActivity = WeakReference<EmulationActivity?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     init {
         try {
@@ -447,19 +450,19 @@ object NativeLibrary {
     @Keep
     @JvmStatic
     fun onEmulationStarted() {
-        sEmulationActivity.get()!!.onEmulationStarted()
+        mainHandler.post { sEmulationActivity.get()?.onEmulationStarted() }
     }
 
     @Keep
     @JvmStatic
     fun onEmulationStopped(status: Int) {
-        sEmulationActivity.get()!!.onEmulationStopped(status)
+        mainHandler.post { sEmulationActivity.get()?.onEmulationStopped(status) }
     }
 
     @Keep
     @JvmStatic
     fun onProgramChanged(programIndex: Int) {
-        sEmulationActivity.get()!!.onProgramChanged(programIndex)
+        mainHandler.post { sEmulationActivity.get()?.onProgramChanged(programIndex) }
     }
 
     /**

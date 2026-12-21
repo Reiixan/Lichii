@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,6 +32,7 @@
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
 #include "dynarmic/common/atomic.h"
+#include "dynarmic/frontend/A64/static_plan.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/ir/basic_block.h"
@@ -85,6 +87,13 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
         .vector_multiply_widen = true,
     };
 }
+
+struct StaticModule {
+    u64 base;
+    u64 end;
+    StaticStats stats;
+    std::vector<std::atomic<u8>> entered;
+};
 
 /// The code, block map and links of one or more Jits (UserConfig::shared_code_cache). Code runs
 /// while other Jits compile: lookups take `mutex` shared, emitting and invalidating take it
@@ -211,6 +220,9 @@ struct SharedCodeCache final {
     }
 
     void EvictLookupLocked(u64 location) noexcept {
+        if (auto* module = FindModuleLocked(location & LocationDescriptor::pc_mask)) {
+            ++module->stats.invalidations;
+        }
         SharedLookupSlot& slot = shared_lookup[SharedLookupIndex(location)];
         if (slot.location.load(std::memory_order_relaxed) != location ||
             slot.entrypoint.load(std::memory_order_relaxed) == 0) {
@@ -305,6 +317,16 @@ struct SharedCodeCache final {
         }
     }
 
+    StaticModule* FindModuleLocked(u64 pc) {
+        for (auto& module : static_modules) {
+            if (pc >= module.base && pc < module.end) {
+                return &module;
+            }
+        }
+        return nullptr;
+    }
+
+    std::deque<StaticModule> static_modules;
     std::shared_mutex mutex;
     std::optional<UserConfig> conf;
     std::optional<BlockOfCode> block_of_code;
@@ -333,6 +355,9 @@ private:
 
 public:
     void ClearLocked(UserConfig::Counters* counters) {
+        for (auto& module : static_modules) {
+            ++module.stats.cache_clears;
+        }
         const bool was_full = pending_full_clear.exchange(false);
         if (counters) {
             ++counters->cache_clears;
@@ -383,6 +408,86 @@ public:
 
     ~Impl() {
         cache->Detach(jit_state, running);
+    }
+
+    StaticStats CompileStatic(u64 base, std::span<const u32> text, size_t max_blocks) {
+        constexpr u64 address_limit = 1ULL << 48;
+        if (is_executing || base % 4 != 0 || base >= address_limit || text.empty() ||
+            text.size_bytes() > address_limit - base || max_blocks == 0) {
+            return {};
+        }
+        const u64 end = base + text.size_bytes();
+        const auto plan = PlanStaticBlocks(text, std::min({max_blocks, text.size(), size_t{65536}}));
+        std::unique_lock lock{cache->mutex};
+        if (cache->pending_clear.load() || std::any_of(cache->running_flags.begin(), cache->running_flags.end(),
+                                                      [](const auto* flag) { return flag->load(); })) {
+            return {};
+        }
+        for (const auto& module : cache->static_modules) {
+            if (base < module.end && module.base < end) {
+                return {};
+            }
+        }
+        cache->ApplyRangesLocked(nullptr, conf.counters);
+        auto& module = cache->static_modules.emplace_back(
+            StaticModule{base, end, {.planned = plan.size()}, std::vector<std::atomic<u8>>(plan.size())});
+        auto& stats = module.stats;
+        const u64 generation = cache->invalidations.load();
+        auto& code = *cache->block_of_code;
+        constexpr size_t reserve = 1024 * 1024;
+        const size_t remaining = code.SpaceRemaining();
+        const size_t floor = std::max(2 * reserve, remaining / 2);
+        for (const auto index : plan) {
+            if (index >= text.size() || code.SpaceRemaining() < floor) {
+                break;
+            }
+            const u64 start = base + u64{index} * 4;
+            const LocationDescriptor location{start, FP::FPCR{0}};
+            if (cache->emitter->GetBasicBlock(location)) {
+                continue;
+            }
+            lock.unlock();
+            const auto read = [&](u64 pc) -> std::optional<u32> {
+                if (pc >= end || pc - start >= 64 * sizeof(u32)) {
+                    return std::nullopt;
+                }
+                const auto instruction = conf.callbacks->MemoryReadCode(pc);
+                return instruction == text[(pc - base) / 4] ? instruction : std::nullopt;
+            };
+            TranslateBlock(location, read);
+            const bool exception = std::any_of(ir_block.instructions.begin(), ir_block.instructions.end(),
+                                               [](const IR::Inst& inst) { return inst.GetOpcode() == IR::Opcode::A64ExceptionRaised; });
+            if (!exception) {
+                Optimization::Optimize(ir_block, conf, cache->polyfill_options);
+            }
+            lock.lock();
+            if (generation != cache->invalidations.load() || cache->pending_clear.load()) {
+                break;
+            }
+            if (exception) {
+                continue;
+            }
+            code.EnsureMemoryCommitted(reserve);
+            const auto block = cache->emitter->Emit(ir_block, &module.entered[stats.compiled]);
+            cache->PublishLookupLocked(location.UniqueHash(), block.entrypoint);
+            ++stats.compiled;
+            stats.guest_instructions += ir_block.CycleCount();
+            stats.native_bytes += block.size;
+        }
+        return stats;
+    }
+
+    StaticStats GetStaticStats(u64 base) const {
+        std::shared_lock lock{cache->mutex};
+        const auto* module = cache->FindModuleLocked(base);
+        if (!module || module->base != base) {
+            return {};
+        }
+        auto stats = module->stats;
+        for (size_t i = 0; i < stats.compiled; ++i) {
+            stats.executed += module->entered[i].load(std::memory_order_relaxed);
+        }
+        return stats;
     }
 
     HaltReason Run() {
@@ -680,6 +785,11 @@ private:
 
     static constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
 
+    void TranslateBlock(LocationDescriptor location, MemoryReadCodeFuncType read) {
+        ir_block.Reset(location);
+        A64::Translate(ir_block, location, std::move(read), {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+    }
+
     CodePtr GetBlock(IR::LocationDescriptor descriptor) {
         if (const CodePtr ptr = cache->TryLookupLockFree(descriptor.Value())) {
             return ptr;
@@ -700,8 +810,7 @@ private:
             const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
             // LocationDescriptor ctor() does important ops (like tflags) do not skip
             auto const arch_descriptor = A64::LocationDescriptor{descriptor};
-            ir_block.Reset(arch_descriptor);
-            A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+            TranslateBlock(arch_descriptor, get_code);
             Optimization::Optimize(ir_block, conf, cache->polyfill_options);
 
             // Another core may have emitted this exact block while we translated; avoid taking
@@ -719,7 +828,12 @@ private:
             if (invalidations != cache->invalidations.load())
                 continue;
 
-            const bool space_low = cache->block_of_code->SpaceRemaining() < MINIMUM_REMAINING_CODESIZE;
+            auto& code = *cache->block_of_code;
+            // A full far region alone need not evict every core's blocks. Under the emit
+            // lock, fall back to inline stubs if the near region can still fit a whole block.
+            const bool space_low = code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE &&
+                                   !(conf.shared_code_cache && conf.compact_block_exits &&
+                                     code.TryInlineFarCode(MINIMUM_REMAINING_CODESIZE));
             if (cache->pending_clear.load() || space_low) {
                 if (cache->jit_states.size() > 1) {
                     // Other Jits may run the code: halt all, and clear once none runs.
@@ -736,10 +850,13 @@ private:
                 jit_state.ResetRSB();
                 ClearFastDispatchTable();
             }
-            cache->block_of_code->EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+            code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
 
             const auto bdesc = cache->emitter->Emit(ir_block);
             cache->PublishLookupLocked(descriptor.Value(), bdesc.entrypoint);
+            if (auto* module = cache->FindModuleLocked(arch_descriptor.PC())) {
+                ++module->stats.jit_compiled;
+            }
             if (conf.counters) {
                 ++conf.counters->blocks_compiled;
                 conf.counters->compile_ns += static_cast<std::uint64_t>(
@@ -838,6 +955,14 @@ Jit::Jit(UserConfig conf)
         : impl(std::make_unique<Jit::Impl>(this, conf)) {}
 
 Jit::~Jit() = default;
+
+StaticStats Jit::CompileStatic(u64 base, std::span<const u32> text, size_t max_blocks) {
+    return impl->CompileStatic(base, text, max_blocks);
+}
+
+StaticStats Jit::GetStaticStats(u64 base) const {
+    return impl->GetStaticStats(base);
+}
 
 HaltReason Jit::Run() {
     return impl->Run();

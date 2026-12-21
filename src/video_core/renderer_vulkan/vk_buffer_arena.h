@@ -288,6 +288,11 @@ private:
     const Device& device;
     Scheduler& scheduler;
     const bool enabled;
+    /// vkCmdBindVertexBuffers2 is given strides only when graphics pipelines take them from it
+    /// (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE). With dynamic vertex input they have
+    /// VK_DYNAMIC_STATE_VERTEX_INPUT_EXT instead and vkCmdSetVertexInputEXT sets the same strides:
+    /// strides given here too are state the pipeline has static (VUID-vkCmdDraw-None-08608).
+    const bool pass_strides;
     VideoCommon::CommandArena queued;
     VideoCommon::CommandArena play;
     VideoCommon::ArenaClock clock;

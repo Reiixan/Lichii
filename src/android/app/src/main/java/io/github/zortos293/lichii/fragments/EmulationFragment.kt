@@ -5,6 +5,7 @@
 
 package io.github.zortos293.lichii.fragments
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.AlertDialog
@@ -23,6 +24,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.transition.Fade
+import android.transition.TransitionManager
 import android.util.Rational
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -38,6 +41,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.appcompat.widget.PopupMenu
+import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -75,11 +79,11 @@ import io.github.zortos293.lichii.features.input.NativeInput
 import io.github.zortos293.lichii.features.settings.model.BooleanSetting
 import io.github.zortos293.lichii.features.settings.model.IntSetting
 import io.github.zortos293.lichii.features.settings.model.Settings
-import io.github.zortos293.lichii.features.settings.model.Settings.EmulationOrientation
 import io.github.zortos293.lichii.features.settings.model.Settings.EmulationVerticalAlignment
 import io.github.zortos293.lichii.features.settings.model.ShortSetting
 import io.github.zortos293.lichii.features.settings.utils.SettingsFile
 import io.github.zortos293.lichii.model.DriverViewModel
+import io.github.zortos293.lichii.model.EmulationSession
 import io.github.zortos293.lichii.model.EmulationViewModel
 import io.github.zortos293.lichii.model.Game
 import io.github.zortos293.lichii.overlay.model.OverlayControl
@@ -107,7 +111,7 @@ import kotlin.coroutines.suspendCoroutine
 import kotlin.or
 
 class EmulationFragment : Fragment(), SurfaceHolder.Callback {
-    private lateinit var emulationState: EmulationState
+    private lateinit var emulationState: EmulationSession
     private var emulationActivity: EmulationActivity? = null
 
     private var perfStatsUpdater: (() -> Unit)? = null
@@ -115,9 +119,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
     val handler = Handler(Looper.getMainLooper())
 
-    private var controllerInputReceived = false
     private var hasPhysicalControllerConnected = false
-    private var overlayHiddenByPhysicalController = false
 
     private var _binding: FragmentEmulationBinding? = null
 
@@ -131,7 +133,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     private val driverViewModel: DriverViewModel by activityViewModels()
 
     private var isInFoldableLayout = false
-    private var emulationStarted = false
+    private var surface: Surface? = null
 
     private lateinit var gpuModel: String
     private lateinit var fwVersion: String
@@ -139,7 +141,6 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     private lateinit var driverInUse: String
 
     private var intentGame: Game? = null
-    private var isCustomSettingsIntent = false
     private var isStoppingForRomSwap = false
     private var deferGameSetupUntilStopCompletes = false
 
@@ -148,12 +149,11 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     private var isAmiiboPickerOpen = false
     private var amiiboLoadJob: Job? = null
 
-    private var wasInputOverlayAutoHidden = false
     private var overlayTouchActive = false
     private var pausedFrameBitmap: Bitmap? = null
 
     var shouldUseCustom = false
-    private var isQuickSettingsMenuOpen = false
+    private var confirmingExit = false
     private val quickSettings = QuickSettings(this)
 
     private val loadAmiiboLauncher =
@@ -223,16 +223,21 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        updateOrientation()
 
         if (args.overlayGamelessEditMode) {
+            return
+        }
+
+        emulationViewModel.session?.let {
+            emulationState = it
+            game = it.game
+            shouldUseCustom = it.useCustom
             return
         }
 
         val intent = requireActivity().intent
         val intentUri: Uri? = intent.data
         intentGame = null
-        isCustomSettingsIntent = false
 
         if (intent.action == CustomSettingsHandler.CUSTOM_CONFIG_ACTION) {
             handleEmuReadyIntent(intent)
@@ -359,10 +364,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             Log.warning("[EmulationFragment] Failed to load Freedreno config: ${e.message}")
         }
 
-        emulationState = EmulationState(game!!.path) {
-            return@EmulationState driverViewModel.isInteractionAllowed.value &&
-                !isStoppingForRomSwap
-        }
+        emulationState = EmulationSession(game!!, shouldUseCustom)
+        emulationViewModel.session = emulationState
     }
 
     /**
@@ -441,7 +444,6 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                                     Toast.LENGTH_SHORT
                                 ).show()
                                 intentGame = foundGame
-                                isCustomSettingsIntent = false
                             } else {
                                 Log.info(
                                     "[EmulationFragment] User cancelled launch after custom settings failure"
@@ -454,8 +456,6 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                                 requireActivity().finish()
                                 return@launch
                             }
-                        } else {
-                            isCustomSettingsIntent = true
                         }
                     } else {
                         Log.info("[EmulationFragment] Launching game with default settings")
@@ -478,7 +478,6 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                             Toast.LENGTH_SHORT
                         ).show()
                         intentGame = foundGame
-                        isCustomSettingsIntent = false
                     }
 
                     if (intentGame != null) {
@@ -498,11 +497,10 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
                                     // For intent launches, check if surface is ready and start emulation
                                     binding.root.post {
-                                        if (binding.surfaceEmulation.holder.surface?.isValid == true && !emulationStarted) {
-                                            emulationStarted = true
-                                            emulationState.newSurface(
-                                                binding.surfaceEmulation.holder.surface
-                                            )
+                                        val current = _binding?.surfaceEmulation?.holder?.surface
+                                        if (current?.isValid == true && surface == null) {
+                                            surface = current
+                                            bindSurfaceIfReady()
                                         }
                                     }
                                 }
@@ -679,7 +677,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         buildId = buildVersion.split("-").getOrNull(0) ?: ""
         driverInUse = driverViewModel.selectedDriverVersion.value
 
-        updateQuickOverlayMenuEntry(BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean())
+        updateQuickOverlayMenuEntry(overlayVisible)
         onPhysicalControllerStateChanged(InputHandler.androidControllers.isNotEmpty())
 
         binding.surfaceEmulation.holder.addCallback(this)
@@ -687,33 +685,30 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
         binding.drawerLayout.addDrawerListener(object : DrawerListener {
             override fun onDrawerSlide(drawerView: View, slideOffset: Float) {
-                binding.surfaceInputOverlay.dispatchTouchEvent(
-                    MotionEvent.obtain(
-                        SystemClock.uptimeMillis(),
-                        SystemClock.uptimeMillis() + 100,
-                        MotionEvent.ACTION_UP,
-                        0f,
-                        0f,
-                        0
-                    )
-                )
+                cancelOverlayTouch()
             }
 
             override fun onDrawerOpened(drawerView: View) {
-                binding.drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED)
-                binding.inGameMenu.requestFocus()
-                emulationViewModel.setDrawerOpen(true)
-                updateQuickOverlayMenuEntry(BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean())
-                if (drawerView == binding.inGameMenu) {
-                    binding.drawerLayout.closeDrawer(binding.quickSettingsSheet)
-                } else if (drawerView == binding.quickSettingsSheet) {
-                    binding.drawerLayout.closeDrawer(binding.inGameMenu)
+                updateQuickOverlayMenuEntry(overlayVisible)
+                if (drawerView == binding.quickSettingsSheet) {
+                    if (shouldUseCustom) {
+                        SettingsFile.loadCustomConfig(game!!)
+                    }
+                    refreshPostProcessing()
+                    addQuickSettings()
+                    binding.panoramaPlayQuick.panoramaPlayBack.requestFocus()
+                } else {
+                    binding.inGameMenu.requestFocus()
                 }
+                updatePlayMenu()
             }
 
             override fun onDrawerClosed(drawerView: View) {
-                binding.drawerLayout.setDrawerLockMode(IntSetting.LOCK_DRAWER.getInt())
-                emulationViewModel.setDrawerOpen(false)
+                if (drawerView == binding.quickSettingsSheet) {
+                    binding.panoramaPlayQuick.quickSettingsContainer.removeAllViews()
+                    if (shouldUseCustom) NativeConfig.unloadPerGameConfig()
+                }
+                updatePlayMenu()
             }
 
             override fun onDrawerStateChanged(newState: Int) {
@@ -722,23 +717,9 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         })
         binding.drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED)
 
-        if (!BooleanSetting.ENABLE_QUICK_SETTINGS.getBoolean()) {
-            binding.drawerLayout.setDrawerLockMode(
-                DrawerLayout.LOCK_MODE_LOCKED_CLOSED,
-                binding.quickSettingsSheet
-            )
-        }
-
         updateGameTitle()
 
-        binding.inGameMenu.menu.findItem(R.id.menu_quick_settings)?.isVisible =
-            BooleanSetting.ENABLE_QUICK_SETTINGS.getBoolean()
-
-        binding.pausedIcon.setOnClickListener {
-            if (this::emulationState.isInitialized && emulationState.isPaused) {
-                resumeEmulationFromUi()
-            }
-        }
+        setupPlayMenu()
 
         binding.inGameMenu.menu.findItem(R.id.menu_lock_drawer).apply {
             val lockMode = IntSetting.LOCK_DRAWER.getInt()
@@ -769,14 +750,12 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                     } else {
                         pauseEmulationAndCaptureFrame()
                     }
-                    binding.inGameMenu.requestFocus()
+                    binding.drawerLayout.close()
                     true
                 }
 
                 R.id.menu_quick_overlay -> {
-                    val newState = !BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()
-                    toggleOverlay(newState)
-                    updateQuickOverlayMenuEntry(BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean())
+                    toggleOverlay(!overlayVisible)
                     NativeConfig.saveGlobalConfig()
                     true
                 }
@@ -792,15 +771,14 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                     true
                 }
 
-            if (BooleanSetting.ENABLE_QUICK_SETTINGS.getBoolean())
-                R.id.menu_quick_settings else 0 -> {
-                openQuickSettingsMenu()
-                true
-            }
+                R.id.menu_quick_settings -> {
+                    openQuickSettingsMenu()
+                    true
+                }
 
                 R.id.menu_settings_per_game -> {
                     val action = HomeNavigationDirections.actionGlobalSettingsActivity(
-                        args.game,
+                        game,
                         Settings.MenuTag.SECTION_ROOT
                     )
                     binding.inGameMenu.requestFocus()
@@ -858,12 +836,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 }
 
                 R.id.menu_exit -> {
-                    clearPausedFrame()
-                    emulationState.stop()
-                    NativeConfig.reloadGlobalConfig()
-                    emulationViewModel.setIsEmulationStopping(true)
-                    binding.drawerLayout.close()
-                    binding.inGameMenu.requestFocus()
+                    binding.drawerLayout.closeDrawer(binding.inGameMenu, false)
+                    requestExit()
                     true
                 }
 
@@ -871,48 +845,25 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             }
         }
 
-        addQuickSettings()
-
-        binding.drawerLayout.addDrawerListener(object : DrawerListener {
-            override fun onDrawerSlide(drawerView: View, slideOffset: Float) {
-                // no op
-            }
-
-            override fun onDrawerOpened(drawerView: View) {
-                if (drawerView == binding.quickSettingsSheet) {
-                    isQuickSettingsMenuOpen = true
-                    if (shouldUseCustom) {
-                        SettingsFile.loadCustomConfig(game!!)
-                    }
-                    refreshPostProcessing()
-                    addQuickSettings()
-                }
-            }
-
-            override fun onDrawerClosed(drawerView: View) {
-                if (drawerView == binding.quickSettingsSheet) {
-                    isQuickSettingsMenuOpen = false
-                    if (shouldUseCustom) {
-                        NativeConfig.unloadPerGameConfig()
-                    }
-                }
-            }
-
-            override fun onDrawerStateChanged(newState: Int) {
-                // No op
-            }
-        })
-
         setInsets()
 
         requireActivity().onBackPressedDispatcher.addCallback(
-            requireActivity(),
+            viewLifecycleOwner,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (!NativeLibrary.isRunning()) {
-                        return
+                    when {
+                        binding.drawerLayout.isDrawerVisible(binding.quickSettingsSheet) ->
+                            closeQuickSettingsMenu()
+                        binding.drawerLayout.isDrawerVisible(binding.inGameMenu) ->
+                            binding.drawerLayout.closeDrawer(binding.inGameMenu, animateMenus)
+                        binding.doneControlConfig.visibility == View.VISIBLE -> stopConfiguringControls()
+                        confirmingExit -> cancelExit()
+                        emulationState.isPaused -> resumeEmulationFromUi()
+                        emulationState.isRunning && emulationViewModel.emulationStarted.value -> {
+                            animatePlayMenu()
+                            pauseEmulationAndCaptureFrame()
+                        }
                     }
-                    emulationViewModel.setDrawerOpen(!binding.drawerLayout.isOpen)
                 }
             }
         )
@@ -928,7 +879,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
         WindowInfoTracker.getOrCreate(requireContext())
             .windowLayoutInfo(requireActivity()).collect(viewLifecycleOwner) {
-                updateFoldableLayout(requireActivity() as EmulationActivity, it)
+                updateFoldableLayout(it)
             }
         emulationViewModel.shaderProgress.collect(viewLifecycleOwner) {
             if (it > 0 && it != emulationViewModel.totalShaders.value) {
@@ -954,12 +905,13 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         }
 
         emulationViewModel.emulationStarted.collect(viewLifecycleOwner) {
+            emulationActivity?.buildPictureInPictureParams()
             if (it) {
-                binding.drawerLayout.setDrawerLockMode(IntSetting.LOCK_DRAWER.getInt())
+                updatePlayMenu()
                 ViewUtils.showView(binding.surfaceInputOverlay)
                 ViewUtils.hideView(binding.loadingIndicator)
 
-                emulationState.updateSurface()
+                updateSurface()
 
                 updateShowStatsOverlay()
                 updateSocOverlay()
@@ -986,6 +938,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         }
         emulationViewModel.isEmulationStopping.collect(viewLifecycleOwner) {
             if (it) {
+                emulationActivity?.buildPictureInPictureParams()
+                updatePlayMenu()
                 binding.loadingText.setText(R.string.shutting_down)
                 ViewUtils.showView(binding.loadingIndicator)
                 ViewUtils.hideView(binding.inputContainer)
@@ -998,16 +952,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 finishGameSetup()
             }
         }
-        emulationViewModel.drawerOpen.collect(viewLifecycleOwner) {
-            if (it) {
-                binding.drawerLayout.open()
-                binding.inGameMenu.requestFocus()
-            } else {
-                binding.drawerLayout.close()
-            }
-        }
         emulationViewModel.programChanged.collect(viewLifecycleOwner) {
-            if (it != 0) {
+            if (it != -1) {
                 emulationViewModel.setEmulationStarted(false)
                 binding.drawerLayout.close()
                 binding.drawerLayout
@@ -1028,26 +974,27 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 emulationState.changeProgram(emulationViewModel.programChanged.value)
                 emulationViewModel.setProgramChanged(-1)
                 emulationViewModel.setEmulationStopped(false)
+                bindSurfaceIfReady()
+                updatePlayMenu()
             }
         }
 
         driverViewModel.isInteractionAllowed.collect(viewLifecycleOwner) {
-            if (it &&
-                !isStoppingForRomSwap &&
-                !NativeLibrary.isRunning() &&
-                !NativeLibrary.isPaused()
-            ) {
+            if (it && canStartEmulation()) {
                 if (!DirectoryInitialization.areDirectoriesReady) {
                     DirectoryInitialization.start()
                 }
 
                 updateScreenLayout()
-
-                emulationState.run(emulationActivity!!.isActivityRecreated)
+                if (emulationState.worker == null || emulationState.hasPendingProgram) {
+                    bindSurfaceIfReady()
+                }
             }
         }
 
-        driverViewModel.onLaunchGame()
+        if (this::emulationState.isInitialized && emulationState.worker == null) {
+            driverViewModel.onLaunchGame()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1055,30 +1002,14 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         val b = _binding ?: return
 
         updateScreenLayout()
-        val showInputOverlay = BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()
         if (emulationActivity?.isInPictureInPictureMode == true) {
-            if (b.drawerLayout.isOpen) {
-                b.drawerLayout.close()
-            }
-            if (showInputOverlay) {
-                b.surfaceInputOverlay.setVisible(visible = false, gone = false)
-            }
+            b.drawerLayout.closeDrawers()
+            b.surfaceInputOverlay.setVisible(visible = false, gone = false)
         } else {
-            val shouldShowOverlay = if (args.overlayGamelessEditMode) {
-                true
-            } else {
-                showInputOverlay && emulationViewModel.emulationStarted.value &&
-                    !hasPhysicalControllerConnected
-            }
-            b.surfaceInputOverlay.setVisible(shouldShowOverlay)
-            if (!isInFoldableLayout) {
-                if (newConfig.orientation == Configuration.ORIENTATION_PORTRAIT) {
-                    b.surfaceInputOverlay.layout = OverlayLayout.Portrait
-                } else {
-                    b.surfaceInputOverlay.layout = OverlayLayout.Landscape
-                }
-            }
+            b.surfaceInputOverlay.setVisible(args.overlayGamelessEditMode || emulationViewModel.emulationStarted.value)
+            if (!isInFoldableLayout) b.surfaceInputOverlay.layout = OverlayLayout.Landscape
         }
+        updatePlayMenu()
     }
 
     private fun updateGameTitle() {
@@ -1087,6 +1018,146 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 val titleView = findViewById<TextView>(R.id.text_game_title)
                 titleView.text = it.title
             }
+        }
+    }
+
+    private fun setupPlayMenu() {
+        val menu = binding.panoramaPlayMenu
+        val quick = binding.panoramaPlayQuick
+        game?.let {
+            menu.panoramaPlayTitle.text = it.title
+            menu.panoramaPlayExitTitle.text = getString(R.string.panorama_play_exit_title, it.title)
+            GameIconUtils.loadGameIcon(it, menu.panoramaPlayIcon)
+            GameIconUtils.loadGameIcon(it, menu.panoramaPlayExitIcon)
+            GameIconUtils.loadGameIcon(it, quick.panoramaPlayIcon)
+        }
+        binding.panoramaPlayPause.setOnClickListener {
+            animatePlayMenu()
+            pauseEmulationAndCaptureFrame()
+        }
+        menu.panoramaPlayClose.setOnClickListener { resumeEmulationFromUi() }
+        menu.panoramaPlayResume.setOnClickListener { resumeEmulationFromUi() }
+        menu.panoramaPlayExit.setOnClickListener { requestExit() }
+        menu.panoramaPlayCancel.setOnClickListener { cancelExit() }
+        menu.panoramaPlayConfirm.setOnClickListener {
+            confirmingExit = false
+            clearPausedFrame()
+            val betweenPrograms = emulationState.hasPendingProgram
+            emulationState.stop()
+            NativeConfig.reloadGlobalConfig()
+            emulationViewModel.setIsEmulationStopping(true)
+            if (betweenPrograms) requireActivity().finish()
+            updatePlayMenu()
+        }
+        menu.panoramaPlayMore.setOnClickListener {
+            binding.drawerLayout.openDrawer(binding.inGameMenu, animateMenus)
+        }
+        menu.panoramaPlaySettings.setOnClickListener { openQuickSettingsMenu() }
+        quick.panoramaPlayBack.setOnClickListener { closeQuickSettingsMenu() }
+        quick.panoramaPlayDone.setOnClickListener { closeQuickSettingsMenu() }
+        fun View.runDrawerAction(id: Int) {
+            setOnClickListener { binding.inGameMenu.menu.performIdentifierAction(id, 0) }
+        }
+        menu.panoramaPlayTouch.runDrawerAction(R.id.menu_quick_overlay)
+        menu.panoramaPlayControls.runDrawerAction(R.id.menu_controls)
+        menu.panoramaPlayApp.runDrawerAction(R.id.menu_settings)
+        menu.panoramaPlayPerGame.setOnClickListener {
+            val action = HomeNavigationDirections.actionGlobalSettingsActivity(
+                game,
+                Settings.MenuTag.SECTION_RENDERER
+            )
+            binding.root.findNavController().navigate(action)
+        }
+    }
+
+    private val animateMenus: Boolean
+        get() = Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled()
+
+    private fun animatePlayMenu() {
+        if (!animateMenus) return
+        val menu = binding.panoramaPlayMenu
+        val transition = Fade().apply {
+            duration = 160
+            addTarget(menu.root)
+            addTarget(menu.panoramaPlayPanel)
+            addTarget(menu.panoramaPlayConfirmation)
+        }
+        TransitionManager.beginDelayedTransition(menu.root.parent as ViewGroup, transition)
+    }
+
+    private fun requestExit() {
+        animatePlayMenu()
+        confirmingExit = true
+        if (emulationState.isRunning) pauseEmulationAndCaptureFrame() else updatePlayMenu()
+    }
+
+    private fun cancelExit() {
+        animatePlayMenu()
+        confirmingExit = false
+        updatePlayMenu()
+    }
+
+    private fun updatePlayMenu() {
+        val b = _binding ?: return
+        if (!this::emulationState.isInitialized) return
+        val menu = b.panoramaPlayMenu
+        val drawer = b.drawerLayout
+        val quickVisible = drawer.isDrawerVisible(b.quickSettingsSheet)
+        val drawerVisible = drawer.isDrawerVisible(b.inGameMenu) || quickVisible
+        val editing = b.doneControlConfig.visibility == View.VISIBLE
+        val active = (emulationViewModel.emulationStarted.value || emulationState.hasPendingProgram) &&
+            !emulationViewModel.isEmulationStopping.value && !isStoppingForRomSwap
+        val paused = active && emulationState.isPaused && !editing
+        val showMenu = paused && !drawerVisible && emulationActivity?.isInPictureInPictureMode != true
+        val quickEnabled = BooleanSetting.ENABLE_QUICK_SETTINGS.getBoolean()
+        b.inGameMenu.menu.findItem(R.id.menu_quick_settings)?.isVisible = quickEnabled
+        if (!drawerVisible) {
+            val lock = if (active && !confirmingExit && !editing) {
+                IntSetting.LOCK_DRAWER.getInt()
+            } else {
+                DrawerLayout.LOCK_MODE_LOCKED_CLOSED
+            }
+            drawer.setDrawerLockMode(lock, b.inGameMenu)
+            drawer.setDrawerLockMode(
+                if (quickEnabled) lock else DrawerLayout.LOCK_MODE_LOCKED_CLOSED,
+                b.quickSettingsSheet
+            )
+        }
+        emulationViewModel.setDrawerOpen(drawerVisible || showMenu)
+        b.panoramaPlayPause.setVisible(
+            active && emulationState.isRunning && !editing && !drawerVisible &&
+                emulationActivity?.isInPictureInPictureMode != true
+        )
+        if (active) b.inputContainer.setVisible(!paused, gone = false)
+        b.overlayContainer.setVisible(!paused)
+        val tablet = resources.getBoolean(R.bool.panorama_play_show_hints)
+        val hints = tablet && hasPhysicalControllerConnected && (quickVisible || confirmingExit)
+        menu.root.setVisible(showMenu || (tablet && quickVisible))
+        menu.panoramaPlayBadge.setVisible(tablet && quickVisible && paused)
+        menu.panoramaPlayHints.setVisible(hints)
+        if (hints) {
+            val inverted = BooleanSetting.INVERT_CONFIRM_BACK_CONTROLLER_BUTTONS.getBoolean()
+            val keyA = R.string.panorama_play_key_a
+            val keyB = R.string.panorama_play_key_b
+            menu.panoramaPlayBackKey.setText(if (inverted) keyA else keyB)
+            menu.panoramaPlaySelectKey.setText(if (inverted) keyB else keyA)
+            menu.panoramaPlayBackHint.setText(if (confirmingExit) R.string.cancel else R.string.back)
+            menu.panoramaPlayHints.updateLayoutParams<ConstraintLayout.LayoutParams> {
+                horizontalBias = if (confirmingExit) 0.5f else 0f
+            }
+        }
+        menu.panoramaPlayPanel.setVisible(showMenu && !confirmingExit)
+        menu.panoramaPlayConfirmation.setVisible(showMenu && confirmingExit)
+        if (quickVisible) menu.root.setBackgroundResource(0)
+        if (!showMenu) return
+        menu.panoramaPlaySettings.setVisible(quickEnabled)
+        menu.panoramaPlayTouch.isChecked = overlayVisible
+        if (confirmingExit) {
+            menu.root.setBackgroundColor(0xAA060811.toInt())
+            if (!menu.panoramaPlayConfirmation.hasFocus()) menu.panoramaPlayCancel.requestFocus()
+        } else {
+            menu.root.setBackgroundResource(R.drawable.panorama_play_scrim)
+            if (!menu.panoramaPlayPanel.hasFocus()) menu.panoramaPlayResume.requestFocus()
         }
     }
 
@@ -1120,7 +1191,12 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
     private fun addQuickSettings() {
         binding.quickSettingsSheet.apply {
-            val container = binding.quickSettingsSheet.findViewById<ViewGroup>(R.id.quick_settings_container)
+            val container = binding.panoramaPlayQuick.quickSettingsContainer
+            fun section(@StringRes name: Int) {
+                val header = layoutInflater.inflate(R.layout.panorama_play_section, container, false) as TextView
+                header.setText(name)
+                container.addView(header)
+            }
             val isSharpnessFilterSelected = isSharpnessScalingFilterSelected()
 
             container.removeAllViews()
@@ -1132,28 +1208,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             lateinit var slowSpeed: MaterialSwitch
             lateinit var turboSpeed: MaterialSwitch
 
-            turboSpeed = quickSettings.addCustomToggle(
-                R.string.turbo_speed_limit,
-                NativeLibrary.isTurboMode(),
-                BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
-                container
-            ) { enabled ->
-                if (enabled)
-                    slowSpeed.isChecked = false
-                NativeLibrary.setTurboSpeedLimit(enabled)
-            }!!
-
-            slowSpeed = quickSettings.addCustomToggle(
-                R.string.slow_speed_limit,
-                NativeLibrary.isSlowMode(),
-                BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
-                container
-            ) { enabled ->
-                if (enabled)
-                    turboSpeed.isChecked = false
-                NativeLibrary.setSlowSpeedLimit(enabled)
-            }!!
-
+            section(R.string.panorama_play_speed)
             quickSettings.addCustomToggle(
                 R.string.frame_limit_enable,
                 BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
@@ -1168,30 +1223,25 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 turboSpeed.isEnabled = enabled
                 slowSpeed.isEnabled = enabled
 
+                if (shouldUseCustom) BooleanSetting.RENDERER_USE_SPEED_LIMIT.global = false
                 NativeLibrary.setStandardSpeedLimit(enabled)
-            }!!
+            }
 
             quickSettings.addSliderSetting(
                 R.string.frame_limit_slider,
                 container,
                 ShortSetting.RENDERER_SPEED_LIMIT,
-                minValue = 0,
+                minValue = 1,
                 maxValue = 400,
                 units = "%",
             )
 
+            section(R.string.preferences_graphics)
             quickSettings.addBooleanSetting(
                 R.string.use_docked_mode,
                 container,
                 BooleanSetting.USE_DOCKED_MODE,
             )
-
-            quickSettings.addDivider(container)
-
-            if (LosslessScalingHelper.isInstalled() && LosslessScalingHelper.isSupportedByGpu()) {
-                quickSettings.addFrameGen(container)
-                quickSettings.addDivider(container)
-            }
 
             quickSettings.addIntSetting(
                 R.string.renderer_accuracy,
@@ -1203,7 +1253,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
 
             quickSettings.addIntSetting(
-                R.string.renderer_scaling_filter,
+                R.string.panorama_play_scaling,
                 container,
                 IntSetting.RENDERER_SCALING_FILTER,
                 R.array.rendererScalingFilterNames,
@@ -1224,12 +1274,40 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             }
 
             quickSettings.addIntSetting(
-                R.string.renderer_anti_aliasing,
+                R.string.panorama_play_aa,
                 container,
                 IntSetting.RENDERER_ANTI_ALIASING,
                 R.array.rendererAntiAliasingNames,
                 R.array.rendererAntiAliasingValues
             )
+
+            quickSettings.addDivider(container)
+            turboSpeed = quickSettings.addCustomToggle(
+                R.string.turbo_speed_limit,
+                NativeLibrary.isTurboMode(),
+                BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
+                container
+            ) { enabled ->
+                if (enabled)
+                    slowSpeed.isChecked = false
+                NativeLibrary.setTurboSpeedLimit(enabled)
+            }
+
+            slowSpeed = quickSettings.addCustomToggle(
+                R.string.slow_speed_limit,
+                NativeLibrary.isSlowMode(),
+                BooleanSetting.RENDERER_USE_SPEED_LIMIT.getBoolean(false),
+                container
+            ) { enabled ->
+                if (enabled)
+                    turboSpeed.isChecked = false
+                NativeLibrary.setSlowSpeedLimit(enabled)
+            }
+
+            if (LosslessScalingHelper.isInstalled() && LosslessScalingHelper.isSupportedByGpu()) {
+                quickSettings.addFrameGen(container)
+                quickSettings.addDivider(container)
+            }
 
             quickSettings.addPostProcessing(container) {
                 addQuickSettings()
@@ -1259,12 +1337,17 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     }
 
     private fun openQuickSettingsMenu() {
-        binding.drawerLayout.closeDrawer(binding.inGameMenu)
-        binding.drawerLayout.openDrawer(binding.quickSettingsSheet)
+        binding.drawerLayout.closeDrawer(binding.inGameMenu, false)
+        binding.drawerLayout.openDrawer(binding.quickSettingsSheet, animateMenus)
+    }
+
+    private fun closeQuickSettingsMenu() {
+        binding.drawerLayout.closeDrawer(binding.quickSettingsSheet, animateMenus)
     }
 
     private fun updateQuickOverlayMenuEntry(isVisible: Boolean) {
         val b = _binding ?: return
+        b.panoramaPlayMenu.panoramaPlayTouch.isChecked = isVisible
         val item = b.inGameMenu.menu.findItem(R.id.menu_quick_overlay) ?: return
 
         if (isVisible) {
@@ -1286,6 +1369,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
     private fun updatePauseMenuEntry(isPaused: Boolean) {
         val b = _binding ?: return
+        emulationActivity?.buildPictureInPictureParams()
         val pauseItem = b.inGameMenu.menu.findItem(R.id.menu_pause_emulation) ?: return
         if (isPaused) {
             pauseItem.title = getString(R.string.emulation_unpause)
@@ -1304,7 +1388,28 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         }
     }
 
+    private fun cancelOverlayTouch() {
+        if (!overlayTouchActive) return
+        val now = SystemClock.uptimeMillis()
+        val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        binding.surfaceInputOverlay.dispatchTouchEvent(cancel)
+        cancel.recycle()
+    }
+
+    fun setPictureInPicturePaused(paused: Boolean) {
+        if (_binding == null || !this::emulationState.isInitialized || isStoppingForRomSwap ||
+            emulationViewModel.isEmulationStopping.value
+        ) return
+        if (paused && emulationState.isRunning) {
+            pauseEmulationAndCaptureFrame()
+        } else if (!paused && emulationState.isPaused) {
+            confirmingExit = false
+            resumeEmulationFromUi()
+        }
+    }
+
     private fun pauseEmulationAndCaptureFrame() {
+        cancelOverlayTouch()
         emulationState.pause()
         updatePauseMenuEntry(true)
         capturePausedFrameFromCore()
@@ -1312,7 +1417,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     }
 
     private fun capturePausedFrameFromCore() {
-        lifecycleScope.launch(Dispatchers.Default) {
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Default) {
             val frameData = NativeLibrary.getAppletCaptureBuffer()
             val width = NativeLibrary.getAppletCaptureWidth()
             val height = NativeLibrary.getAppletCaptureHeight()
@@ -1337,6 +1442,10 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frameData, 0, expectedSize))
 
             withContext(Dispatchers.Main) {
+                if (!emulationState.isPaused) {
+                    bitmap.recycle()
+                    return@withContext
+                }
                 pausedFrameBitmap?.recycle()
                 pausedFrameBitmap = bitmap
                 updatePausedFrameVisibility()
@@ -1347,7 +1456,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     private fun updatePausedFrameVisibility() {
         val b = _binding ?: return
         val showPausedUi = this::emulationState.isInitialized && emulationState.isPaused
-        b.pausedIcon.setVisible(showPausedUi)
+        updatePlayMenu()
 
         val bitmap = if (showPausedUi) pausedFrameBitmap else null
         b.pausedFrameImage.setImageBitmap(bitmap)
@@ -1355,8 +1464,13 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     }
 
     private fun resumeEmulationFromUi() {
-        clearPausedFrame()
-        emulationState.resume()
+        val current = surface ?: return
+        if (!current.isValid || !canStartEmulation()) return
+        emulationState.resume { NativeLibrary.surfaceChanged(current) }
+        if (!emulationState.isPaused) {
+            animatePlayMenu()
+            clearPausedFrame()
+        }
         updatePauseMenuEntry(emulationState.isPaused)
         updatePausedFrameVisibility()
     }
@@ -1492,6 +1606,12 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        val orientation = Settings.EmulationOrientation.from(IntSetting.RENDERER_SCREEN_LAYOUT.getInt())
+        requireActivity().requestedOrientation = when (orientation) {
+            Settings.EmulationOrientation.SensorLandscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            Settings.EmulationOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            Settings.EmulationOrientation.ReverseLandscape -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        }
         NativeLibrary.refreshThreadPolicies()
         val b = _binding ?: return
         updateStatsPosition(IntSetting.PERF_OVERLAY_POSITION.getInt())
@@ -1509,7 +1629,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         // we need to reinitialize the auto-hide timer
         initializeOverlayAutoHide()
 
-        addQuickSettings()
+        if (binding.drawerLayout.isDrawerOpen(binding.quickSettingsSheet)) addQuickSettings()
     }
 
     private fun resetInputOverlay() {
@@ -1802,30 +1922,6 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         }
     }
 
-    @SuppressLint("SourceLockedOrientationActivity")
-    private fun updateOrientation() {
-        emulationActivity?.let {
-            val orientationSetting =
-                EmulationOrientation.from(IntSetting.RENDERER_SCREEN_LAYOUT.getInt())
-            it.requestedOrientation = when (orientationSetting) {
-                EmulationOrientation.Unspecified -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                EmulationOrientation.SensorLandscape ->
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-
-                EmulationOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                EmulationOrientation.ReverseLandscape ->
-                    ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
-
-                EmulationOrientation.SensorPortrait ->
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-
-                EmulationOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                EmulationOrientation.ReversePortrait ->
-                    ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
-            }
-        }
-    }
-
     private fun updateScreenLayout() {
         val b = _binding ?: return
         val verticalAlignment =
@@ -1835,6 +1931,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             1 -> Rational(4, 3)
             2 -> Rational(21, 9)
             3 -> Rational(16, 10)
+            5 -> Rational(32, 9)
             else -> null // Best fit
         }
         when (verticalAlignment) {
@@ -1867,22 +1964,16 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 b.surfaceEmulation.layoutParams = params
             }
         }
-        if (this::emulationState.isInitialized) {
-            emulationState.updateSurface()
-        }
+        updateSurface()
         emulationActivity?.buildPictureInPictureParams()
-        updateOrientation()
     }
 
     private fun updateFoldableLayout(
-        emulationActivity: EmulationActivity,
         newLayoutInfo: WindowLayoutInfo
     ) {
         val isFolding =
             (newLayoutInfo.displayFeatures.find { it is FoldingFeature } as? FoldingFeature)?.let {
                 if (it.isSeparating) {
-                    emulationActivity.requestedOrientation =
-                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     if (it.orientation == FoldingFeature.Orientation.HORIZONTAL) {
                         // Restrict emulation and overlays to the top of the screen
                         binding.emulationContainer.layoutParams.height = it.bounds.top
@@ -1901,7 +1992,6 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             binding.inputContainer.layoutParams.height = ViewGroup.LayoutParams.MATCH_PARENT
             binding.inGameMenu.layoutParams.height = ViewGroup.LayoutParams.MATCH_PARENT
             isInFoldableLayout = false
-            updateOrientation()
             onConfigurationChanged(resources.configuration)
         }
         binding.emulationContainer.requestLayout()
@@ -1916,39 +2006,34 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         Log.debug("[EmulationFragment] Surface changed. Resolution: " + width + "x" + height)
-        if (!emulationStarted) {
-            emulationStarted = true
-
-            // For intent launches, wait for driver initialization to complete
-            if (isCustomSettingsIntent || intentGame != null) {
-                if (!driverViewModel.isInteractionAllowed.value) {
-                    Log.info("[EmulationFragment] Intent launch: waiting for driver initialization")
-                    // Driver is still initializing, wait for it
-                    lifecycleScope.launch {
-                        driverViewModel.isInteractionAllowed.collect { allowed ->
-                            if (allowed && holder.surface.isValid) {
-                                emulationState.newSurface(holder.surface)
-                            }
-                        }
-                    }
-                    return
-                }
-            }
-
-            emulationState.newSurface(holder.surface)
-        } else {
-            // Surface changed due to rotation/config change
-            // Only update surface reference, don't trigger state changes
-            emulationState.updateSurfaceReference(holder.surface)
-        }
+        surface = holder.surface
+        bindSurfaceIfReady()
         updatePausedFrameVisibility()
     }
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (this::emulationState.isInitialized && !hasNewerEmulationFragment()) {
-            emulationState.clearSurface()
+    private fun canStartEmulation() = this::emulationState.isInitialized &&
+        driverViewModel.isInteractionAllowed.value && !isStoppingForRomSwap &&
+        !emulationViewModel.isEmulationStopping.value
+
+    private fun bindSurfaceIfReady() {
+        val current = surface ?: return
+        if (current.isValid && canStartEmulation()) {
+            emulationState.onSurfaceReady { NativeLibrary.surfaceChanged(current) }
         }
-        emulationStarted = false
+    }
+
+    private fun updateSurface() {
+        if (this::emulationState.isInitialized && emulationState.isRunning) {
+            surface?.let { NativeLibrary.surfaceChanged(it) }
+        }
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (surface != null && this::emulationState.isInitialized && !hasNewerEmulationFragment()) {
+            emulationState.pause()
+            NativeLibrary.surfaceDestroyed()
+        }
+        surface = null
     }
 
     private fun hasNewerEmulationFragment(): Boolean {
@@ -1964,26 +2049,6 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         } catch (_: Exception) {
             false
         }
-    }
-
-    // xbzk: called from EmulationActivity when a new game is loaded while this fragment is still active,
-    // to wait for the emulation thread to stop before allowing the ROM swap to proceed
-    fun notifyWhenEmulationThreadStops(onStopped: () -> Unit) {
-        if (!this::emulationState.isInitialized) {
-            onStopped()
-            return
-        }
-        val emuThread = runCatching { emulationState.emulationThread }.getOrNull()
-        if (emuThread == null || !emuThread.isAlive) {
-            onStopped()
-            return
-        }
-        Thread({
-            runCatching { emuThread.join() }
-            Handler(Looper.getMainLooper()).post {
-                onStopped()
-            }
-        }, "RomSwapWait").start()
     }
 
     // xbzk: called from EmulationActivity when a new game is loaded while this
@@ -2155,32 +2220,16 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         popup.show()
     }
 
-    @SuppressLint("SourceLockedOrientationActivity")
     private fun startConfiguringControls() {
-        // Lock the current orientation to prevent editing inconsistencies
-        if (IntSetting.RENDERER_SCREEN_LAYOUT.getInt() == EmulationOrientation.Unspecified.int) {
-            emulationActivity?.let {
-                it.requestedOrientation =
-                    if (resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT) {
-                        ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
-                    }
-            }
-        }
         binding.doneControlConfig.setVisible(true)
         binding.surfaceInputOverlay.setIsInEditMode(true)
+        updatePlayMenu()
     }
 
     private fun stopConfiguringControls() {
         binding.doneControlConfig.setVisible(false)
         binding.surfaceInputOverlay.setIsInEditMode(false)
-        // Unlock the orientation if it was locked for editing
-        if (IntSetting.RENDERER_SCREEN_LAYOUT.getInt() == EmulationOrientation.Unspecified.int) {
-            emulationActivity?.let {
-                it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            }
-        }
+        updatePlayMenu()
         NativeConfig.saveGlobalConfig()
     }
 
@@ -2250,207 +2299,12 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             windowInsets
         }
 
-        ViewCompat.setOnApplyWindowInsetsListener(binding.quickSettingsSheet) { v, insets ->
-            val systemBarsInsets: Insets = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-           if (v.layoutDirection == View.LAYOUT_DIRECTION_LTR) {
-                v.setPadding(
-                    systemBarsInsets.left,
-                    systemBarsInsets.top,
-                    0,
-                    systemBarsInsets.bottom
-                )
-            } else {
-                v.setPadding(
-                    0,
-                    systemBarsInsets.top,
-                    systemBarsInsets.right,
-                    systemBarsInsets.bottom
-                )
+        listOf(binding.quickSettingsSheet, binding.panoramaPlayMenu.root).forEach { sheet ->
+            ViewCompat.setOnApplyWindowInsetsListener(sheet) { view, insets ->
+                val safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                insets
             }
-            insets
-        }
-    }
-
-    private class EmulationState(
-        private val gamePath: String,
-        private val emulationCanStart: () -> Boolean
-    ) {
-        private var state: State
-        private var surface: Surface? = null
-        lateinit var emulationThread: Thread
-
-        init {
-            state = State.STOPPED
-        }
-
-        @get:Synchronized
-        val isStopped: Boolean
-            get() = state == State.STOPPED
-
-        @get:Synchronized
-        val isPaused: Boolean
-            get() = state == State.PAUSED
-
-        @get:Synchronized
-        val isRunning: Boolean
-            get() = state == State.RUNNING
-
-        @Synchronized
-        fun stop() {
-            if (state != State.STOPPED) {
-                Log.debug("[EmulationFragment] Stopping emulation.")
-                NativeLibrary.stopEmulation()
-                state = State.STOPPED
-            } else {
-                Log.warning("[EmulationFragment] Stop called while already stopped.")
-                NativeLibrary.stopEmulation()
-            }
-        }
-
-        @Synchronized
-        fun pause() {
-            if (state != State.PAUSED) {
-                Log.debug("[EmulationFragment] Pausing emulation.")
-
-                NativeLibrary.pauseEmulation()
-                NativeLibrary.playTimeManagerStop()
-
-                state = State.PAUSED
-            } else {
-                Log.warning("[EmulationFragment] Pause called while already paused.")
-            }
-        }
-
-        @Synchronized
-        fun run(isActivityRecreated: Boolean, programIndex: Int = 0) {
-            if (isActivityRecreated) {
-                if (NativeLibrary.isRunning()) {
-                    state = State.PAUSED
-                }
-            } else {
-                Log.debug("[EmulationFragment] activity resumed or fresh start")
-            }
-
-            // If the surface is set, run now. Otherwise, wait for it to get set.
-            if (surface != null) {
-                runWithValidSurface(programIndex)
-            }
-        }
-
-        @Synchronized
-        fun resume() {
-            if (state != State.PAUSED) {
-                Log.warning("[EmulationFragment] Resume called while emulation is not paused.")
-                return
-            }
-            if (!emulationCanStart.invoke()) {
-                Log.warning("[EmulationFragment] Resume blocked by emulationCanStart check.")
-                return
-            }
-            val currentSurface = surface
-            if (currentSurface == null || !currentSurface.isValid) {
-                Log.debug("[EmulationFragment] Resume requested with invalid surface.")
-                return
-            }
-
-            NativeLibrary.surfaceChanged(currentSurface)
-            Log.debug("[EmulationFragment] Resuming emulation.")
-            NativeLibrary.unpauseEmulation()
-            NativeLibrary.playTimeManagerStart()
-            state = State.RUNNING
-        }
-
-        @Synchronized
-        fun changeProgram(programIndex: Int) {
-            emulationThread.join()
-            emulationThread = Thread({
-                Log.debug("[EmulationFragment] Starting emulation thread.")
-                NativeLibrary.run(gamePath, programIndex, false)
-            }, "NativeEmulation")
-            emulationThread.start()
-        }
-
-        // Surface callbacks
-        @Synchronized
-        fun newSurface(surface: Surface?) {
-            this.surface = surface
-            if (this.surface != null) {
-                runWithValidSurface()
-            }
-        }
-
-        @Synchronized
-        fun updateSurface() {
-            if (surface != null && state == State.RUNNING) {
-                NativeLibrary.surfaceChanged(surface)
-            }
-        }
-
-        @Synchronized
-        fun updateSurfaceReference(surface: Surface?) {
-            this.surface = surface
-            if (this.surface != null && state == State.RUNNING) {
-                NativeLibrary.surfaceChanged(this.surface)
-            }
-        }
-
-        @Synchronized
-        fun clearSurface() {
-            if (surface == null) {
-                Log.debug("[EmulationFragment] clearSurface called, but surface already null.")
-            } else {
-                if (state == State.RUNNING) {
-                    pause()
-                }
-                NativeLibrary.surfaceDestroyed()
-                surface = null
-                Log.debug("[EmulationFragment] Surface destroyed.")
-                when (state) {
-                    State.PAUSED -> Log.debug(
-                        "[EmulationFragment] Surface cleared while emulation paused."
-                    )
-
-                    else -> Log.debug(
-                        "[EmulationFragment] Surface cleared while emulation stopped."
-                    )
-                }
-            }
-        }
-
-        private fun runWithValidSurface(programIndex: Int = 0) {
-            if (!emulationCanStart.invoke()) {
-                return
-            }
-            val currentSurface = surface
-            if (currentSurface == null || !currentSurface.isValid) {
-                Log.debug("[EmulationFragment] runWithValidSurface called with invalid surface.")
-                return
-            }
-
-            when (state) {
-                State.STOPPED -> {
-                    NativeLibrary.surfaceChanged(currentSurface)
-                    emulationThread = Thread({
-                        Log.debug("[EmulationFragment] Starting emulation thread.")
-                        NativeLibrary.run(gamePath, programIndex, true)
-                    }, "NativeEmulation")
-                    emulationThread.start()
-                    state = State.RUNNING
-                }
-
-                State.PAUSED -> {
-                    Log.debug(
-                        "[EmulationFragment] Surface restored while emulation paused; " +
-                            "waiting for explicit resume."
-                    )
-                }
-
-                else -> Log.debug("[EmulationFragment] Bug, run called while already running.")
-            }
-        }
-
-        private enum class State {
-            STOPPED, RUNNING, PAUSED
         }
     }
 
@@ -2492,10 +2346,10 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
         handler.postDelayed({
             if (showInputOverlay && isAdded && _binding != null) {
-                if (overlayTouchActive) {
+                if (overlayTouchActive || emulationViewModel.drawerOpen.value) {
                     startOverlayAutoHideTimer(seconds)
                 } else {
-                    autoHideOverlay()
+                    binding.surfaceInputOverlay.temporarilyHidden = true
                 }
             }
         }, seconds * 1000L)
@@ -2505,17 +2359,10 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         if (!isAdded || _binding == null) return
         if (binding.surfaceInputOverlay.isGamelessMode()) return
         if (!BooleanSetting.ENABLE_INPUT_OVERLAY_AUTO_HIDE.getBoolean()) return
-        // failsafe
+        if (!BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()) return
         val autoHideSeconds = IntSetting.INPUT_OVERLAY_AUTO_HIDE.getInt()
-        if (autoHideSeconds == 0) {
-            toggleOverlay(true)
-        } else {
-            val showInputOverlay = BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()
-            if (!showInputOverlay && !isLongTap && wasInputOverlayAutoHidden) {
-                toggleOverlay(true)
-            }
-            startOverlayAutoHideTimer(autoHideSeconds)
-        }
+        if (!isLongTap) revealOverlay()
+        if (autoHideSeconds > 0) startOverlayAutoHideTimer(autoHideSeconds)
     }
 
     private fun initializeOverlayAutoHide() {
@@ -2525,9 +2372,11 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         val autoHideSeconds = IntSetting.INPUT_OVERLAY_AUTO_HIDE.getInt()
         val autoHideEnabled = BooleanSetting.ENABLE_INPUT_OVERLAY_AUTO_HIDE.getBoolean()
         val showInputOverlay = BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()
-        if (autoHideEnabled && showInputOverlay) {
-            toggleOverlay(true)
+        if (autoHideEnabled && showInputOverlay && autoHideSeconds > 0) {
             startOverlayAutoHideTimer(autoHideSeconds)
+        } else {
+            handler.removeCallbacksAndMessages(null)
+            revealOverlay()
         }
 
         binding.surfaceInputOverlay.touchEventListener = { event ->
@@ -2551,33 +2400,26 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         }
     }
 
-    private fun autoHideOverlay() {
-        toggleOverlay(false)
-        wasInputOverlayAutoHidden = true
+    private val overlayVisible: Boolean
+        get() = BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean() &&
+            !binding.surfaceInputOverlay.temporarilyHidden
+
+    fun revealOverlay() {
+        if (hasPhysicalControllerConnected && BooleanSetting.HIDE_OVERLAY_ON_CONTROLLER_INPUT.getBoolean()) return
+        _binding?.surfaceInputOverlay?.temporarilyHidden = false
     }
 
-    fun toggleOverlay(enable: Boolean) {
-        if (!isAdded || _binding == null) return
-        if (enable == !BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()) {
-            // Reset controller input flag so controller can hide overlay again
-            if (!enable) {
-                controllerInputReceived = false
-            }
-            if (enable) {
-                wasInputOverlayAutoHidden = false
-            }
-            BooleanSetting.SHOW_INPUT_OVERLAY.setBoolean(enable)
-            updateQuickOverlayMenuEntry(enable)
-            binding.surfaceInputOverlay.refreshControls()
-        }
+    private fun toggleOverlay(enable: Boolean) {
+        BooleanSetting.SHOW_INPUT_OVERLAY.setBoolean(enable)
+        val overlay = binding.surfaceInputOverlay
+        if (overlay.temporarilyHidden) overlay.temporarilyHidden = false else overlay.refreshControls()
+        updateQuickOverlayMenuEntry(enable)
     }
 
     fun onControllerInputDetected() {
         if (!BooleanSetting.HIDE_OVERLAY_ON_CONTROLLER_INPUT.getBoolean()) return
         if (!BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean()) return
-        if (controllerInputReceived) return
-        controllerInputReceived = true
-        autoHideOverlay()
+        _binding?.surfaceInputOverlay?.temporarilyHidden = true
     }
 
     fun onControllerConnected() {
@@ -2590,22 +2432,15 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
 
     fun onPhysicalControllerStateChanged(hasConnectedControllers: Boolean) {
         hasPhysicalControllerConnected = hasConnectedControllers
-        controllerInputReceived = false
         if (!isAdded || _binding == null) return
-        if (binding.surfaceInputOverlay.isGamelessMode()) return
+        val overlay = binding.surfaceInputOverlay
+        if (overlay.isGamelessMode()) return
 
-        if (hasConnectedControllers) {
-            if (BooleanSetting.SHOW_INPUT_OVERLAY.getBoolean() &&
-                BooleanSetting.HIDE_OVERLAY_ON_CONTROLLER_INPUT.getBoolean()) {
-                overlayHiddenByPhysicalController = true
-                toggleOverlay(false)
-            }
-            return
-        }
-
-        if (overlayHiddenByPhysicalController) {
-            overlayHiddenByPhysicalController = false
-            toggleOverlay(true)
-        }
+        val wasHidden = overlay.temporarilyHidden
+        overlay.temporarilyHidden =
+            hasConnectedControllers && BooleanSetting.HIDE_OVERLAY_ON_CONTROLLER_INPUT.getBoolean()
+        if (wasHidden && !overlay.temporarilyHidden) initializeOverlayAutoHide()
+        updateQuickOverlayMenuEntry(overlayVisible)
+        updatePlayMenu()
     }
 }

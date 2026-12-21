@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -149,6 +150,7 @@ public:
         GuestDescriptorQueue& guest_descriptor_queue,
         DescriptorBufferRing& descriptor_buffer_ring, const PipelineBuildQueue& build_queue,
         Common::ThreadWorker* fragment_workers,
+        GraphicsPipelineLibraryCache* library_cache,
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
         const GraphicsPipelineCacheKey& key, std::array<std::vector<u32>, NUM_STAGES> stages,
         const std::array<const Shader::Info*, NUM_STAGES>& infos,
@@ -160,6 +162,8 @@ public:
     static std::pair<u64, u64> TakeTextureMemoCounts() noexcept;
 
     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
+
+    [[nodiscard]] const Framebuffer* DrawFramebuffer() const;
     /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
     void CheckVertexReads() const;
     u64 DynamicAttributeTypes() const noexcept { return key.state.attribute_types; }
@@ -416,6 +420,10 @@ public:
         mapped_pointers = std::move(slots);
     }
 
+    void SetDepthFeedback(VideoCommon::DepthFeedback feedback) noexcept {
+        depth_feedback = feedback;
+    }
+
     /// Moves out the SPIR-V kept after the build, with the stage infos: for a built pipeline being
     /// evicted
     [[nodiscard]] KeptGraphicsStages TakeKeptStages();
@@ -542,6 +550,12 @@ private:
 
     void KeepImageDescriptors(size_t stage, size_t first_entry);
 
+    bool CheckDepthFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
+                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry,
+                                bool views_retired, bool& resolved_depth_feedback,
+                                std::span<const std::vector<VideoCommon::ImageViewInOut>* const>
+                                    fragment_arrays = {});
+
     bool CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
                                 const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry,
                                 bool views_retired,
@@ -569,6 +583,7 @@ private:
     void Validate();
 
     const GraphicsPipelineCacheKey key;
+    u8 color_slots{};
     Tegra::Engines::Maxwell3D* maxwell3d;
     Tegra::MemoryManager* gpu_memory;
     const Device& device;
@@ -598,6 +613,7 @@ private:
     std::array<std::vector<u8>, NUM_STAGES> kept_spirv; ///< zstd, after the build
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
+    VideoCommon::DepthFeedback depth_feedback{VideoCommon::DepthFeedback::None};
     std::array<u32, NUM_STAGES> handle_cbufs{};
     std::array<std::array<std::pair<u32, u32>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
                NUM_STAGES>
@@ -684,6 +700,9 @@ private:
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};
     bool fragment_has_color0_output{};
+    /// The guest scissors that can bound a draw: those a pass without attachments is cut to where
+    /// the texture cache cuts them (CutsAttachmentlessRenderArea).
+    u32 bounding_scissors{};
     bool on_far_plane{};
     u32 color_output_mask{};
     /// Generic attributes the vertex stage loads, and with static vertex input the vertex
@@ -771,7 +790,10 @@ private:
     DescriptorAllocator descriptor_allocator;
     VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
     vk::DescriptorUpdateTemplate descriptor_update_template;
-    std::array<vk::Pipeline, 4> linked_libraries;
+    GraphicsPipelineLibraryCache* const library_cache;
+    std::array<u128, NUM_STAGES> spirv_hashes{};
+    std::array<vk::Pipeline, 2> interface_libraries;
+    std::array<std::shared_ptr<const GplLibrary>, 2> shader_libraries;
     vk::Pipeline pipeline;
 
     DescriptorBufferLayout descriptor_buffer_layout;

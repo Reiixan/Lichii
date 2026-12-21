@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/adpf.h"
 #include "common/nx2_sampler.h"
 #include "common/alignment.h"
 #include "common/display_hdr.h"
@@ -133,6 +134,12 @@ inline void TipcReplyWords(HLERequestContext& ctx, std::span<const u32> words) {
 
 inline void TipcReplyWords(HLERequestContext& ctx, std::initializer_list<u32> words) {
     TipcReplyWords(ctx, std::span<const u32>{words.begin(), words.size()});
+}
+
+// Replies to a TIPC request with a failure result and no data.
+inline void TipcReplyResult(HLERequestContext& ctx, Result result) {
+    IPC::ResponseBuilder rb{ctx, 2};
+    rb.PushRaw<u32>(result.raw);
 }
 
 // TIPC 0(u64 token) on the Switch 2 sessions: a handshake newer SDKs send first; the reply echoes
@@ -834,12 +841,16 @@ private:
         }
         if (last > first) {
             if (const auto region = m_sparse_regions.find(first); region != m_sparse_regions.end()) {
-                m_tile_bytes -= Core::Memory::LICHII_PAGESIZE *
-                                static_cast<u64>(std::count(region->second.tile_pages.begin(),
-                                                            region->second.tile_pages.end(), true));
+                auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
+                const auto& pages = region->second.tile_pages;
+                const auto mapped = static_cast<u64>(std::count(pages.begin(), pages.end(), true));
+                if (region->second.gpu_only && mapped != 0) {
+                    registry.MapSparseTile(first, 0, region->second.size, true);
+                }
+                m_tile_bytes -= Core::Memory::LICHII_PAGESIZE * mapped;
                 m_sparse_regions.erase(region);
                 Tegra::Nx2SparseRegionDestroyed(first);
-                Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DestroySparse(first, last - first + 1);
+                registry.DestroySparse(first, last - first + 1);
             } else {
                 Nvidia::Devices::Nx2GpuMemoryRegistry::Get().Unmap(first, last - first + 1);
             }
@@ -1328,6 +1339,17 @@ private:
     u64 m_destroy_leftovers{}; ///< GPU ranges 102 unmapped besides the memory's own address
     u64 m_tile_bytes{}; ///< Sparse region pages a tile maps right now
 
+    bool IsWorldMapStaging(const SparseRegion& region, const SparseMapRequest& request) const {
+        if (!region.gpu_only || request.memory_handle == 0 || request.no_write ||
+            !request.cacheable || request.kind == request.fallback_kind ||
+            request.size != region.size || request.size % Tegra::Nx2SparseTileSize != 0 ||
+            region.blocks.size() != 1 || region.blocks.front() != BlockEmpty) {
+            return false;
+        }
+        const auto* const process = system.ApplicationProcess();
+        return process && process->GetProgramId() == Settings::MarioKartWorldProgramId;
+    }
+
     void ApplySparseMapRequest(const SparseMapRequest& request) {
         ++m_tile_requests;
         if (request.size == 0) {
@@ -1351,7 +1373,9 @@ private:
                 region = &it->second;
             }
         }
-        if (const auto gpu_only = GpuOnlyRegionOf(gpu_address, size)) {
+        const bool publish = region && region->gpu_only && region->tiles;
+        if (const auto gpu_only = GpuOnlyRegionOf(gpu_address, size);
+            gpu_only && !publish && (!region || !IsWorldMapStaging(*region, request))) {
             ApplyGpuOnlyRequest(*gpu_only, request);
             return;
         }
@@ -1360,7 +1384,7 @@ private:
             LOG_DEBUG(Service, "nx2:gpu 216 unmap [{:#x}, +{:#x}]", gpu_address, size);
             if (region != nullptr) {
                 Tegra::Nx2SparseTilesMapped(start, gpu_address - start, size, false);
-                registry.MapSparseTile(gpu_address, 0, size);
+                registry.MapSparseTile(gpu_address, 0, size, publish);
                 MarkTiles(*region, gpu_address - start, size, false);
             } else {
                 registry.Unmap(gpu_address, size);
@@ -1397,7 +1421,7 @@ private:
             Tegra::Nx2SparseBlockWritten(start, block);
         }
         Tegra::Nx2SparseTilesMapped(start, gpu_address - start, size, true);
-        registry.MapSparseTile(gpu_address, cpu_address, size);
+        registry.MapSparseTile(gpu_address, cpu_address, size, publish);
         MarkTiles(*region, gpu_address - start, size, true);
     }
 
@@ -1778,6 +1802,8 @@ struct Nx2NativeObjects {
     struct Memory {
         u64 size{};
         u64 address{}; // CPU (== GPU) address once bound by 114/423
+        u64 bound_size{}; // the range 114/423 bound, once `bound`
+        bool bound{};
         u32 parent{};
         u64 parent_offset{};
     };
@@ -1786,27 +1812,125 @@ struct Nx2NativeObjects {
         std::array<u32, 16> preference{};
         u64 size{};
         u32 count{1}; // images in the pool; handle id + i is image i
-        u64 offset{}; // into its memory (images of a decoder pool share one)
+        u64 offset{}; // into the pool's memory
         bool window_pool{};
         bool decoder{}; // a video decoder output image (gsv 911)
         // A decoder image the client reads on the GPU (gsv 428/426): written block-linear.
         bool gpu_read{};
         bool pitch_frame{}; // holds a frame written before gpu_read was set
-        std::shared_ptr<std::mutex> decoder_mutex;
-        u32 gpu_maps{};        // outstanding 426 maps
-        bool mapped_here{};    // 426 added its primary GPU mapping (no other mapping covered it)
+        std::shared_ptr<std::mutex> decoder_mutex; // serializes 426/427/428 and writes (911/1211)
         bool owns_backing{};   // 426 owns the SMMU backing for this image (release when unmapped)
-        bool primary_mapped{}; // primary GPU VA (cpu_address) is currently held by a 426 map
+        enum class Primary { None, Borrowed, Owned };
+        Primary primary{};
         std::vector<u64> alias_gpu_vas; // extra GPU VAs when 426 maps the image simultaneously
     };
     std::mutex mutex;
     std::map<u32, Memory> memories;
     std::map<u32, Image> images;
-    u64 next_decoder_alias_va{0xB000000000ULL};
-    u32 active_decoder_aliases{};
+    static constexpr u64 FirstAliasVa = 0xB000000000ULL;
+    u64 next_alias_va{FirstAliasVa};
+    u32 active_aliases{};
     std::optional<VideoTrace> last_video_write;
     u32 next_memory{1};
     u32 next_image{1};
+
+    // Takes a memory id, or none once ids would wrap onto a live memory. Call with `mutex` held.
+    std::optional<u32> TakeMemoryId() {
+        if (next_memory == ~u32{0}) {
+            return std::nullopt;
+        }
+        return next_memory++;
+    }
+
+    // Takes `count` (at least 1) consecutive image ids, or none once ids would wrap (the client
+    // names image i of a pool id + i, so a wrapped id would land on a live image). Call with
+    // `mutex` held.
+    std::optional<u32> TakeImageIds(u32 count) {
+        if (count == 0 || count > ~u32{0} - next_image) {
+            return std::nullopt;
+        }
+        const u32 first = next_image;
+        next_image += count;
+        return first;
+    }
+
+    enum class Backing { None, Identity, Other };
+    struct ImageMapping {
+        u64 address;
+        bool map;
+    };
+
+    std::optional<ImageMapping> ReserveImageMapping(Image& image, u64 address, Backing backing) {
+        const bool owns_backing = image.owns_backing || backing == Backing::None;
+        if (image.primary == Image::Primary::None &&
+            (owns_backing || backing == Backing::Identity)) {
+            image.primary = owns_backing ? Image::Primary::Owned : Image::Primary::Borrowed;
+            image.owns_backing = owns_backing;
+            return ImageMapping{address, owns_backing};
+        }
+        const u64 aligned_size = Common::AlignUp(image.size, u64{0x10000});
+        if (aligned_size > Tegra::Nx2GpuVaEnd - next_alias_va) {
+            return std::nullopt;
+        }
+        const u64 alias = next_alias_va;
+        next_alias_va += aligned_size;
+        image.owns_backing = owns_backing;
+        image.alias_gpu_vas.push_back(alias);
+        ++active_aliases;
+        return ImageMapping{alias, true};
+    }
+
+    void ReleaseAliases(u32 count) {
+        active_aliases -= count;
+        if (active_aliases == 0) {
+            next_alias_va = FirstAliasVa;
+        }
+    }
+
+    // Logs once that an image does not fit the memory backing it (WriteImage, 426/428).
+    static void WarnOutsideMemory(const char* where, u32 image, u64 offset, u64 size,
+                                  u64 memory_size) {
+        static std::atomic<bool> warned{};
+        if (!warned.exchange(true, std::memory_order_relaxed)) {
+            LOG_WARNING(Service,
+                        "nx2:gsv {} native image {} at {:#x}+{:#x} outside its memory of {:#x}: "
+                        "skipped",
+                        where, image, offset, size, memory_size);
+        }
+    }
+
+    // The bytes `memory` holds: the size 111 declared (or 114/423's when 111 gave none) and, once
+    // bound, no more than the range 114/423 bound.
+    static u64 Limit(const Memory& memory) {
+        return memory.bound ? std::min(memory.size, memory.bound_size) : memory.size;
+    }
+    // Whether `size` bytes at `offset` lie within Limit(memory), without wrapping.
+    static bool Holds(const Memory& memory, u64 offset, u64 size) {
+        const u64 limit = Limit(memory);
+        return offset <= limit && size <= limit - offset;
+    }
+
+    // The image `id` names: its own entry, or the pool it belongs to. A pool made by one call (a
+    // native image pool, 429) has one entry, at its first id, for `count` ids; decoder and
+    // camera pools (911/1211) have one per image. Call with `mutex` held.
+    const Image* FindImage(u32 id) const {
+        auto it = images.upper_bound(id);
+        if (it == images.begin()) {
+            return nullptr;
+        }
+        --it;
+        return id - it->first < it->second.count ? &it->second : nullptr;
+    }
+
+    // An image that exists and is not a decoder output image (911), the only kind a decoded
+    // frame is written into. The images of a native pool other than its first count too (they
+    // have no entry of their own). A missing id is not refused: a released id is never reused,
+    // and one not yet made, which could become another kind, is checked again in WriteImage.
+    bool IsOtherImage(u32 id) {
+        std::scoped_lock lk{mutex};
+        const Image* const image = FindImage(id);
+        return image != nullptr && !(image->decoder && image->decoder_mutex);
+    }
 
     std::shared_ptr<std::mutex> DecoderMutex(u32 id) {
         std::scoped_lock lk{mutex};
@@ -1969,6 +2093,38 @@ inline Nx2DecoderImageLayout Nx2CalculateDecoderImageLayout(const u32* preferenc
     return layout;
 }
 
+// Limits on a decoder image pool (991, 911), chosen far above any video's (no real service's are
+// known): a frame of up to 8192 rows of 8192 pixels, so at most 256 MiB an image, 64 images, 2 GiB
+// in all. Without them the guest's preference sizes an image's layout at up to 16 GiB (RGBA; 6 GiB
+// NV12), which the decode thread's frame buffers and the relayout allocate, and any number of
+// images.
+inline constexpr u32 Nx2MaxDecoderImageDimension = 8192;
+inline constexpr u32 Nx2MaxDecoderImages = 64;
+inline constexpr u64 Nx2MaxDecoderPoolSize = u64{2} << 30;
+// Native images one 429-family command reserves ids for, chosen: no real count is known, and this
+// keeps one command from taking the id space.
+inline constexpr u32 Nx2MaxNativeImages = 65536;
+
+// `count` images of `size` bytes, or none if the product does not fit in 64 bits (435, 1291).
+inline std::optional<u64> Nx2ImagesSize(u64 size, u32 count) {
+    if (size != 0 && count > ~u64{0} / size) {
+        return std::nullopt;
+    }
+    return size * count;
+}
+
+// The pool's layout if its preference and count are within the limits above.
+inline std::optional<Nx2DecoderImageLayout> Nx2CheckedDecoderPool(const u32* preference,
+                                                                  u32 count) {
+    const auto layout = Nx2CalculateDecoderImageLayout(preference);
+    if (layout.width > Nx2MaxDecoderImageDimension ||
+        layout.height > Nx2MaxDecoderImageDimension || count > Nx2MaxDecoderImages ||
+        layout.size * count > Nx2MaxDecoderPoolSize) {
+        return std::nullopt;
+    }
+    return layout;
+}
+
 // Rewrites a decoder image holding a pitch-linear frame in the layout GPU reads use (RGBA,
 // native block-linear, 16-GOB blocks). For frames decoded before the client's first 428/426.
 inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
@@ -2074,7 +2230,7 @@ public:
             {232, &INx2Vi2Session::StubReplyZeroed, "Unknown232"},
             {251, &INx2Vi2Session::StubReplyZeroed, "Unknown251"},
             {252, &INx2Vi2Session::StubReplyZeroed, "Unknown252"},
-            {301, &INx2Vi2Session::StubReplyZeroed, "Unknown301"},
+            {301, &INx2Vi2Session::SetDisplayModeCapability, "SetDisplayModeCapability"},
             {302, &INx2Vi2Session::StubReplyZeroed, "Unknown302"},
             {351, &INx2Vi2Session::StubReplyZeroed, "Unknown351"},
             {352, &INx2Vi2Session::StubReplyZeroed, "Unknown352"},
@@ -2275,13 +2431,23 @@ private:
                 ++m_stats.ran_ahead;
             }
             if (m_stats.last_present != std::chrono::steady_clock::time_point{}) {
-                const long long frame = to_us(entered - m_stats.last_present);
+                const auto elapsed = entered - m_stats.last_present;
+                if (pacing && !pacing->capped) {
+                    Common::ADPF::ReportFrameInterval(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed),
+                        pacing->interval);
+                }
+                const long long frame = to_us(elapsed);
                 m_stats.frame_us += frame;
                 m_stats.max_frame_us = (std::max)(m_stats.max_frame_us, frame);
                 m_stats.hitches += frame > 100'000 ? 1 : 0;
-                // Vblanks the game asked for (its steps where it times by them, as Mario Kart
-                // World's dynamic mode does): against the frame time, its speed vs real time.
-                m_stats.vblanks += std::clamp<u32>(w[12] >> 16, 1, 4);
+                // Requested guest duration per present (handling mixed-rate and mid-window
+                // transitions): against actual frame time, its speed vs real time.
+                const u32 asked_vblanks = std::clamp<u32>(w[12] >> 16, 1, 4);
+                const u32 asked_refresh =
+                    (w[12] & 0xffff) >= 30 && (w[12] & 0xffff) <= 240 ? (w[12] & 0xffff) : 60U;
+                m_stats.vblanks += asked_vblanks;
+                m_stats.requested_us += Nx2RequestedFrameDurationUs(asked_vblanks, asked_refresh);
             }
             m_stats.last_present = entered;
             if (++m_stats.presents == 600) {
@@ -2289,13 +2455,12 @@ private:
                          "nx2:vi2 last 600 presents: frame {} us (max {}, {} over 100 ms), "
                          "blocked on the GPU fence {} us (max {}), composite {} us, vblank "
                          "pacing {} us, {} ran a frame ahead, {} vblanks asked ({}% of real "
-                         "time at 60 Hz)",
+                         "time, display {} Hz)",
                          m_stats.frame_us / 599, m_stats.max_frame_us, m_stats.hitches,
                          m_stats.fence_us / 600, m_stats.max_fence_us, m_stats.composite_us / 600,
                          m_stats.pace_us / 600, m_stats.ran_ahead, m_stats.vblanks,
-                         m_stats.frame_us > 0 ? m_stats.vblanks * 1'000'000 / 60 * 100 /
-                                                    m_stats.frame_us
-                                              : 0);
+                         Nx2RealTimeSpeedPercent(m_stats.requested_us, m_stats.frame_us),
+                         m_active_display_hz);
                 m_stats = {.last_present = entered};
             }
         }
@@ -2377,7 +2542,7 @@ private:
     u32 m_wait_timeouts{};
     struct PresentStats {
         long long frame_us{}, fence_us{}, composite_us{}, pace_us{}, max_fence_us{};
-        long long max_frame_us{}, hitches{}, vblanks{};
+        long long max_frame_us{}, hitches{}, vblanks{}, requested_us{};
         u32 presents{}, ran_ahead{};
         std::chrono::steady_clock::time_point last_present{};
     } m_stats{};
@@ -2390,7 +2555,7 @@ private:
     Nx2PresentPacer m_present_pacer;
     bool m_present_online_locked{};
     bool m_unpaced_cap_logged{};
-    u32 m_swap_word{};
+    u64 m_swap_word{};
 
     // Mario Kart World's 60 FPS mode with the 30 FPS fallback (loader/nso.cpp): the game reads its
     // frame mode from `address` each frame. Three frames in a row over 19 ms at 60 switch it to 30
@@ -2683,19 +2848,18 @@ private:
         if (forced_interval != 0 && !online_locked) {
             swap_interval = forced_interval;
         }
-        const u32 refresh_rate = (timing & 0xffff) >= 30 && (timing & 0xffff) <= 240 ? timing & 0xffff : 60;
+        const u32 configured_fps_limit = ConfiguredFpsLimit();
+        const u32 fps_limit = online_locked ? Settings::OnlineFrameRate : configured_fps_limit;
+        UpdateDisplayRefreshRate(fps_limit, online_locked);
+        const u32 requested_refresh =
+            (timing & 0xffff) >= 30 && (timing & 0xffff) <= 240 ? timing & 0xffff : 60;
+        const u32 effective_rate =
+            (std::min)(requested_refresh / swap_interval, m_active_display_hz);
         if (trace) {
             m_frame_trace.interval = swap_interval;
-            m_frame_trace.refresh = refresh_rate;
+            m_frame_trace.refresh = requested_refresh;
             m_frame_trace.forced = online_locked ? 0 : forced_interval;
         }
-        static const u32 forced_fps_limit = [] {
-            const char* value = std::getenv("EDEN_NX2_FPS_LIMIT");
-            return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0U;
-        }();
-        const u32 configured_fps_limit =
-            forced_fps_limit != 0 ? forced_fps_limit : Settings::values.fps_limit.GetValue();
-        const u32 fps_limit = online_locked ? Settings::OnlineFrameRate : configured_fps_limit;
         // The display starts this session's frames (HostVsync) only for a game whose frame rate
         // is unlocked, no faster than the FPS limit. A locked game counts vsync events to time
         // itself, so it keeps the timer's fixed rate.
@@ -2724,17 +2888,20 @@ private:
             Tegra::g_nx2_guest_frame_interval_ns.store(0, std::memory_order_relaxed);
             return std::nullopt;
         }
-        if (timing != std::exchange(m_swap_word, timing)) {
+        const u64 swap_key = (u64{m_active_display_hz} << 32) | timing;
+        if (swap_key != std::exchange(m_swap_word, swap_key)) {
             LOG_INFO(Service,
-                     "nx2:vi2 present #{} swap interval {} at {} Hz, FPS limit {} (word 12 = {:#x})",
-                     m_presents, swap_interval, refresh_rate, fps_limit, timing);
+                     "nx2:vi2 present #{} swap interval {} at {} Hz (display {} Hz, target {} fps), "
+                     "FPS limit {} (word 12 = {:#x})",
+                     m_presents, swap_interval, requested_refresh, m_active_display_hz,
+                     effective_rate, fps_limit, timing);
         }
         const auto vblank_interval =
             event_rate    ? std::chrono::nanoseconds{1'000'000'000LL / Nx2VsyncRateHz(online_locked)}
             : timer_paced ? std::chrono::nanoseconds{0}
-                          : std::chrono::nanoseconds{100'000'000'000LL * swap_interval /
-                                                   refresh_rate /
-                                                   (speed_limited ? speed : 100)};
+                          : Nx2PacedVblankInterval(swap_interval, requested_refresh,
+                                                   m_active_display_hz,
+                                                   speed_limited ? speed : 100);
         const auto interval = unpaced_cap != 0
                                   ? std::chrono::nanoseconds{1'000'000'000LL / unpaced_cap}
                                   : PacedInterval(vblank_interval, fps_limit);
@@ -3115,12 +3282,74 @@ private:
                              static_cast<u32>(AvailableSlots >> 32), 0, 0, 0, 0});
     }
 
-    // nn::vi2::QueryDisplayRefreshRate(display name): u32 refresh rate in Hz, then a bool (a u64
-    // in all). nn::vi::detail::DefaultDisplay::QueryRefreshRate takes only -1, 60 or 120 and fails
-    // on anything else; Minecraft polls it and never draws while it fails. A one-word reply left
-    // the bool to whatever the message buffer held.
+    static constexpr u64 DefaultDisplayName = 0x00746c7561666564ULL; // "default"
+
+    static bool Allow120HzDisplay() {
+        static const bool allow = [] {
+            const char* value = std::getenv("EDEN_NX2_DISPLAY_120");
+            return value == nullptr || value[0] != '0';
+        }();
+        return allow;
+    }
+
+    static u32 ConfiguredFpsLimit() {
+        static const u32 forced_fps_limit = [] {
+            const char* value = std::getenv("EDEN_NX2_FPS_LIMIT");
+            return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0U;
+        }();
+        return forced_fps_limit != 0 ? forced_fps_limit : Settings::values.fps_limit.GetValue();
+    }
+
+    u32 ComputeDisplayRefreshRateHz(u32 fps_limit, bool online_locked) const {
+        const bool cap_120hz = (m_display_capabilities & Nx2DisplayCapability120Hz) != 0;
+        return Nx2DisplayRefreshRateHz(cap_120hz, Allow120HzDisplay(), online_locked, fps_limit,
+                                       Settings::HostFrameRateCap(true),
+                                       Nx2VsyncRateHz(online_locked));
+    }
+
+    void UpdateDisplayRefreshRate(u32 fps_limit, bool online_locked) {
+        const u32 hz = ComputeDisplayRefreshRateHz(fps_limit, online_locked);
+        if (hz == m_active_display_hz) {
+            return;
+        }
+        const u32 previous = std::exchange(m_active_display_hz, hz);
+        m_vsync->display_refresh_hz.store(hz, std::memory_order_relaxed);
+        LOG_INFO(Service, "nx2:vi2 display refresh rate {} -> {} Hz (120 Hz capability: {})",
+                 previous, hz, (m_display_capabilities & Nx2DisplayCapability120Hz) != 0);
+        for (u32 index = 0; index < m_native_events.size(); ++index) {
+            if (((m_refresh_rate_slots >> index) & 1U) != 0 && m_native_events[index]) {
+                m_native_events[index]->Signal(system.Kernel());
+            }
+        }
+    }
+
+    void UpdateDisplayRefreshRate() {
+        const bool online_locked = Settings::OnlineSpeedLocked();
+        const u32 fps_limit =
+            online_locked ? Settings::OnlineFrameRate : ConfiguredFpsLimit();
+        UpdateDisplayRefreshRate(fps_limit, online_locked);
+    }
+
+    // 301(u64 display name, u64 value, u64 mask): updates display mode capability bits (bit 1 =
+    // 120 Hz capability, bit 63 = VRR). Signals bound refresh-rate events when the active rate
+    // changes between 60 and 120 Hz.
+    void SetDisplayModeCapability(HLERequestContext& ctx) {
+        const auto* w = ctx.CommandBuffer();
+        const u64 name = u64{w[2]} | (u64{w[3]} << 32);
+        const u64 value = u64{w[4]} | (u64{w[5]} << 32);
+        const u64 mask = u64{w[6]} | (u64{w[7]} << 32);
+        if (name == DefaultDisplayName) {
+            m_display_capabilities = (m_display_capabilities & ~mask) | (value & mask);
+            UpdateDisplayRefreshRate();
+        }
+        TipcReplyWords(ctx, {});
+    }
+
+    // nn::vi2::QueryDisplayRefreshRate(display name): u64 mode bit (1 = 60 Hz, 2 = 120 Hz,
+    // 1ULL << 63 = VRR). The SDK decodes 1 -> 60 Hz, 2 -> 120 Hz, (1 << 63) -> -1.
     void QueryDisplayRefreshRate(HLERequestContext& ctx) {
-        TipcReplyWords(ctx, {60, 0});
+        UpdateDisplayRefreshRate();
+        TipcReplyWords(ctx, {Nx2DisplayRefreshRateWireMode(m_active_display_hz), 0});
     }
 
     // The HDR output the guest is told about: the HDR settings combined with the state of the
@@ -3322,6 +3551,7 @@ private:
         LOG_INFO(Service, "nx2:vi2 261 native event {} -> vsync", index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, true);
+            m_refresh_rate_slots &= ~(1U << index);
             m_hdr_status_slots &= ~(1U << index);
             m_hdr_paper_white_slots &= ~(1U << index);
         }
@@ -3341,6 +3571,7 @@ private:
             SetVsyncSlot(index, false);
             const u32 command = ctx.GetCommand();
             const u32 bit = 1U << index;
+            m_refresh_rate_slots = (m_refresh_rate_slots & ~bit) | (command == 263 ? bit : 0);
             m_hdr_status_slots = (m_hdr_status_slots & ~bit) | (command == 265 ? bit : 0);
             m_hdr_paper_white_slots = (m_hdr_paper_white_slots & ~bit) | (command == 267 ? bit : 0);
             m_native_events[index]->Signal(system.Kernel());
@@ -3354,6 +3585,7 @@ private:
         LOG_INFO(Service, "nx2:vi2 {} native event {} unbound", ctx.GetCommand(), index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, false);
+            m_refresh_rate_slots &= ~(1U << index);
             m_hdr_status_slots &= ~(1U << index);
             m_hdr_paper_white_slots &= ~(1U << index);
         }
@@ -3388,7 +3620,10 @@ private:
     void StartVsyncTimer() {
         if (!m_vsync_timer) {
             // The game starts frames on this event, so its rate is the frame rate limit.
-            const u32 vsync_hz = Nx2VsyncRateHz(Settings::OnlineSpeedLocked());
+            const bool online_locked = Settings::OnlineSpeedLocked();
+            const u32 vsync_hz = Nx2EffectiveVsyncRateHz(
+                Nx2VsyncRateHz(online_locked),
+                m_vsync->display_refresh_hz.load(std::memory_order_relaxed), online_locked);
             const std::chrono::nanoseconds VblankInterval{1'000'000'000LL / vsync_hz};
             LOG_INFO(Service, "nx2:vi2 vsync rate: {} Hz", vsync_hz);
             m_vsync_timer = Core::Timing::CreateEvent(
@@ -3396,8 +3631,11 @@ private:
                 [vsync_state = m_vsync, &kernel = system.Kernel(), previous_interval = VblankInterval](
                     s64 scheduled,
                     std::chrono::nanoseconds late) mutable -> std::optional<std::chrono::nanoseconds> {
-                    const std::chrono::nanoseconds interval{
-                        1'000'000'000LL / Nx2VsyncRateHz(Settings::OnlineSpeedLocked())};
+                    const bool locked = Settings::OnlineSpeedLocked();
+                    const u32 rate_hz = Nx2EffectiveVsyncRateHz(
+                        Nx2VsyncRateHz(locked),
+                        vsync_state->display_refresh_hz.load(std::memory_order_relaxed), locked);
+                    const std::chrono::nanoseconds interval{1'000'000'000LL / rate_hz};
                     if (interval != std::exchange(previous_interval, interval)) {
                         return interval + late;
                     }
@@ -3417,7 +3655,7 @@ private:
                         vsync_state->trace_late_callbacks +=
                             late >= interval;
                         vsync_state->trace_max_late =
-                            (std::max)(vsync_state->trace_max_late, late.count());
+                            (std::max)(vsync_state->trace_max_late, static_cast<s64>(late.count()));
                         if (vsync_state->trace_last_callback) {
                             const s64 gap = observed - *vsync_state->trace_last_callback;
                             vsync_state->trace_min_gap = vsync_state->trace_min_gap
@@ -3470,6 +3708,7 @@ private:
         s64 trace_max_late{};
         u64 trace_callbacks{}, trace_late_callbacks{};
         std::atomic<u64> trace_present{};
+        std::atomic<u32> display_refresh_hz{60};
     };
     std::shared_ptr<VsyncState> m_vsync = std::make_shared<VsyncState>();
     std::shared_ptr<Core::Timing::EventType> m_vsync_timer;
@@ -3478,6 +3717,9 @@ private:
     u64 m_shown_layout{}; // image and crop size last logged
     u64 m_logged_hdr_output{~u64{}}; // HDR status last logged
     u64 m_hdr_generation{}; // DisplayHdrMonitor generation NotifyHdrChange last saw
+    u64 m_display_capabilities{};
+    u32 m_active_display_hz{60};
+    u32 m_refresh_rate_slots{};
     u32 m_hdr_status_slots{};
     u32 m_hdr_paper_white_slots{};
     Nx2HdrNotifications m_hdr_notifications;
@@ -3787,8 +4029,24 @@ private:
         return {~m_syncpoint, 0, value, 0};
     }
 
+    // 311 and 314 queue the image the guest names for decoded frames. An image of another kind
+    // is refused. A missing one (a release after 912, say) is queued as before, and WriteImage
+    // skips it.
+    bool RefuseNonDecoderImage(HLERequestContext& ctx, u32 image) {
+        if (!m_objects->IsOtherImage(image)) {
+            return false;
+        }
+        LOG_WARNING(Service, "{} {} refused: image {} is not a decoder image", GetServiceName(),
+                    ctx.GetCommand(), image);
+        TipcReplyResult(ctx, Kernel::ResultInvalidHandle);
+        return true;
+    }
+
     void RegisterBuffer(HLERequestContext& ctx) {
         Log(ctx, "register output");
+        if (RefuseNonDecoderImage(ctx, ctx.CommandBuffer()[2])) {
+            return;
+        }
         const auto handle = HandOut(ctx.CommandBuffer()[2], std::nullopt);
         TipcReplyWords(ctx, {handle[0], handle[1], handle[2], handle[3]});
     }
@@ -3796,6 +4054,9 @@ private:
     void ReleaseBuffer(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         Log(ctx, "release output");
+        if (RefuseNonDecoderImage(ctx, w[2])) {
+            return;
+        }
         {
             std::scoped_lock lk{m_mutex};
             // The image given back may be that frame's own: Xenoblade Chronicles 3's movie player
@@ -4242,11 +4503,30 @@ private:
     // Writes a decoded frame into an output image; returns the size the frame reports.
     std::pair<u32, u32> WriteImage(Tegra::Host1x::Nx2VideoDecoder* decoder, u32 image_id,
                                    const Decoded& frame, std::vector<u8>& bytes) {
+        // Only a decoder image (911) takes a frame. The guest names the image (311/314), and a
+        // missing image, a window or native image (429, 1211, 1611) or one
+        // replaced since the mutex was read is skipped, never written unlocked.
         const auto image_mutex = m_objects->DecoderMutex(image_id);
-        std::unique_lock<std::mutex> image_lock;
-        if (image_mutex) {
-            image_lock = std::unique_lock{*image_mutex};
+        const auto skip = [&](const char* why) -> std::pair<u32, u32> {
+            if (Nx2VideoTraceEnabled()) {
+                LOG_INFO(Service, "nx2:vdec trace write skipped syncpoint={} image={} {}",
+                         m_syncpoint, image_id, why);
+            }
+            return {m_width, m_height};
+        };
+        if (!image_mutex) {
+            // A missing image (released after 912) is skipped quietly, as a destroyed one is.
+            if (!m_objects->IsOtherImage(image_id)) {
+                return skip("destroyed");
+            }
+            static std::atomic<bool> warned{};
+            if (!warned.exchange(true, std::memory_order_relaxed)) {
+                LOG_WARNING(Service, "nx2:vdec frame for image {}, not a decoder image: skipped",
+                            image_id);
+            }
+            return skip("not a decoder image");
         }
+        std::unique_lock image_lock{*image_mutex};
         u64 address{};
         u32 parent{};
         u64 parent_offset{};
@@ -4255,18 +4535,20 @@ private:
         {
             std::scoped_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(image_id);
-            if (image == m_objects->images.end() || image->second.decoder_mutex != image_mutex) {
-                if (Nx2VideoTraceEnabled()) {
-                    LOG_INFO(Service, "nx2:vdec trace write skipped syncpoint={} image={} destroyed",
-                             m_syncpoint, image_id);
-                }
-                return {m_width, m_height};
+            if (image == m_objects->images.end() || !image->second.decoder ||
+                image->second.decoder_mutex != image_mutex) {
+                return skip("destroyed");
             }
             layout = Nx2CalculateDecoderImageLayout(image->second.preference.data());
             block_linear = image->second.gpu_read &&
                            layout.format != Tegra::Host1x::Nx2PictureFormat::Nv12;
             const auto memory = m_objects->memories.find(image->second.memory);
-            if (memory != m_objects->memories.end() && memory->second.address != 0) {
+            if (memory != m_objects->memories.end() && memory->second.address != 0 &&
+                !Nx2NativeObjects::Holds(memory->second, image->second.offset, layout.size)) {
+                Nx2NativeObjects::WarnOutsideMemory("write", image_id, image->second.offset,
+                                                    layout.size,
+                                                    Nx2NativeObjects::Limit(memory->second));
+            } else if (memory != m_objects->memories.end() && memory->second.address != 0) {
                 address = memory->second.address + image->second.offset;
                 parent = memory->second.parent;
                 parent_offset = memory->second.parent_offset + image->second.offset;
@@ -4858,8 +5140,16 @@ private:
     // bytes per pixel for the other codes; nothing is decoded into them yet.
     void CalculateDecoderImagePoolBuffer(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
-        const auto layout = Nx2CalculateDecoderImageLayout(w + 2);
         const u32 count = std::max<u32>(w[18], 1);
+        const auto checked = Nx2CheckedDecoderPool(w + 2, count);
+        if (!checked) {
+            const auto asked = Nx2CalculateDecoderImageLayout(w + 2);
+            LOG_WARNING(Service, "nx2:gsv 991 decoder image pool refused: code={} {}x{} count={}",
+                        asked.code, asked.width, asked.height, count);
+            TipcReplyResult(ctx, Kernel::ResultOutOfMemory);
+            return;
+        }
+        const auto& layout = *checked;
         const u64 size = layout.size * count;
         const u64 alignment = 64 * 128;
         LOG_INFO(Service, "nx2:gsv 991 decoder image pool code={} {}x{} count={} -> size={:#x}",
@@ -4871,7 +5161,14 @@ private:
     // 435(preference[16], u32 count): result, u64 size of a GPU native image.
     void CalculateNativeImageSize(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
-        const u64 size = Nx2CalculateImageLayout(w + 2).size * std::max<u32>(w[18], 1);
+        const auto total =
+            Nx2ImagesSize(Nx2CalculateImageLayout(w + 2).size, std::max<u32>(w[18], 1));
+        if (!total) {
+            LOG_WARNING(Service, "nx2:gsv 435 refused: count={} overflows the size", w[18]);
+            TipcReplyResult(ctx, Kernel::ResultInvalidSize);
+            return;
+        }
+        const u64 size = *total;
         LOG_DEBUG(Service, "nx2:gsv 435 count={} -> size={:#x}", w[18], size);
         TipcReplyWords(ctx, {static_cast<u32>(size), static_cast<u32>(size >> 32)});
     }
@@ -4885,7 +5182,13 @@ private:
         const auto* w = ctx.CommandBuffer();
         const u64 size = Pair(w, 3);
         std::scoped_lock lk{m_objects->mutex};
-        const u32 id = m_objects->next_memory++;
+        const auto taken = m_objects->TakeMemoryId();
+        if (!taken) {
+            LOG_WARNING(Service, "nx2:gsv 111 CreateNativeMemory refused: no memory ids left");
+            TipcReplyResult(ctx, Kernel::ResultOutOfResource);
+            return;
+        }
+        const u32 id = *taken;
         m_objects->memories[id] = {size, 0};
         LOG_INFO(Service, "nx2:gsv 111 CreateNativeMemory mode={} size={:#x} -> id {}", w[2] & 0xFF,
                  size, id);
@@ -4894,17 +5197,40 @@ private:
 
     void DestroyNativeMemory(HLERequestContext& ctx) {
         const u32 id = ctx.CommandBuffer()[2];
+        // The decode thread writes a frame into a decoder image holding only that image's mutex,
+        // after it read the image's memory address under m_objects->mutex. Hold the mutexes of
+        // the images this memory backs before it goes, taken before m_objects->mutex as
+        // WriteImage, 426/428 and 912 take them: a write in flight finishes first, and a later
+        // one finds the memory gone and skips its frame.
+        std::vector<std::shared_ptr<std::mutex>> image_mutexes;
+        {
+            std::scoped_lock lk{m_objects->mutex};
+            for (const auto& [image_id, image] : m_objects->images) {
+                if (image.memory == id && image.decoder_mutex) {
+                    image_mutexes.push_back(image.decoder_mutex);
+                }
+            }
+        }
+        std::vector<std::unique_lock<std::mutex>> image_locks;
+        image_locks.reserve(image_mutexes.size());
+        for (const auto& image_mutex : image_mutexes) {
+            image_locks.emplace_back(*image_mutex);
+        }
         std::vector<DecoderMappingDrop> drops;
         {
             std::scoped_lock lk{m_objects->mutex};
             for (auto& [image_id, image] : m_objects->images) {
                 if (image.memory == id &&
-                    (image.mapped_here || image.owns_backing || !image.alias_gpu_vas.empty())) {
+                    (image.primary != Nx2NativeObjects::Image::Primary::None ||
+                     !image.alias_gpu_vas.empty())) {
                     drops.push_back(TakeDecoderMapping(image));
                 }
             }
             m_objects->memories.erase(id);
         }
+        // A write that comes now finds the memory gone. Unmapping can wait for the GPU thread,
+        // and the decode threads need not wait for it.
+        image_locks.clear();
         for (const auto& drop : drops) {
             DropDecoderMapping(drop);
         }
@@ -4916,7 +5242,10 @@ private:
     // memory.
     void BindNativeMemory(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
-        BindMemory(w[2], Pair(w, 3), Pair(w, 5), "114");
+        if (!BindMemory(w[2], Pair(w, 3), Pair(w, 5), "114")) {
+            TipcReplyResult(ctx, Kernel::ResultInvalidHandle);
+            return;
+        }
         TipcReplyWords(ctx, {});
     }
 
@@ -4925,36 +5254,69 @@ private:
     void BindNativeGpuMemory(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         LOG_DEBUG(Service, "nx2:gsv 423 parent={} offset={:#x}", w[7], Pair(w, 8));
-        BindMemory(w[2], Pair(w, 3), Pair(w, 5), "423", w[7], Pair(w, 8));
+        if (!BindMemory(w[2], Pair(w, 3), Pair(w, 5), "423", w[7], Pair(w, 8))) {
+            TipcReplyResult(ctx, Kernel::ResultInvalidHandle);
+            return;
+        }
         TipcReplyWords(ctx, {});
     }
 
-    void BindMemory(u32 id, u64 address, u64 size, const char* command, u32 parent = 0,
+    // Binds a memory 111 created; an id 111 never returned is refused, not created.
+    bool BindMemory(u32 id, u64 address, u64 size, const char* command, u32 parent = 0,
                     u64 parent_offset = 0) {
         std::scoped_lock lk{m_objects->mutex};
-        auto& memory = m_objects->memories[id];
+        const auto found = m_objects->memories.find(id);
+        if (found == m_objects->memories.end()) {
+            LOG_WARNING(Service, "nx2:gsv {} refused: no native memory {}", command, id);
+            return false;
+        }
+        auto& memory = found->second;
         memory.address = address;
         memory.parent = parent;
         memory.parent_offset = parent_offset;
+        memory.bound_size = size;
+        memory.bound = true;
         if (memory.size == 0) {
             memory.size = size;
         }
         LOG_INFO(Service, "nx2:gsv {} bind native memory {} at {:#x}+{:#x}", command, id, address,
                  size);
+        return true;
     }
 
     // 429(preference[16], u32 count, u32 memory id): result, u32 native image id.
     void CreateNativeImage(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         std::scoped_lock lk{m_objects->mutex};
-        const u32 id = m_objects->next_image;
-        auto& image = m_objects->images[id];
-        image.count = std::max<u32>(w[18], 1);
+        const u32 count = std::max<u32>(w[18], 1);
+        const bool chat = ctx.GetCommand() == 1211;
+        const auto layout = Nx2CalculateImageLayout(w + 2);
+        if (chat && (layout.size > ~u32{0} || layout.size * (count - 1) > ~u32{0})) {
+            TipcReplyResult(ctx, Kernel::ResultInvalidSize);
+            return;
+        }
         // nn::gs::sdk::CalculateNativeImageHandle(pool, i) is pool + i, so keep those free.
-        m_objects->next_image += image.count;
-        image.memory = w[19];
-        std::copy_n(w + 2, image.preference.size(), image.preference.begin());
-        image.size = Nx2CalculateImageLayout(w + 2).size;
+        const auto taken =
+            count <= Nx2MaxNativeImages ? m_objects->TakeImageIds(count) : std::nullopt;
+        if (!taken) {
+            LOG_WARNING(Service, "nx2:gsv {} native image refused: count={}", ctx.GetCommand(),
+                        count);
+            TipcReplyResult(ctx, Kernel::ResultOutOfResource);
+            return;
+        }
+        const u32 id = *taken;
+        for (u32 i = 0; i < (chat ? count : 1); ++i) {
+            auto& member = m_objects->images[id + i];
+            member.memory = w[19];
+            std::copy_n(w + 2, member.preference.size(), member.preference.begin());
+            member.size = layout.size;
+            member.offset = layout.size * i;
+            if (chat) {
+                member.decoder_mutex = std::make_shared<std::mutex>();
+            }
+        }
+        auto& image = m_objects->images[id];
+        image.count = count;
         LOG_INFO(Service,
                  "nx2:gsv {} CreateNativeImage memory={} count={} size={:#x} format={} "
                  "word7={:#x} -> id {}",
@@ -4971,7 +5333,14 @@ private:
     void CalculateChatImagePoolSize(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         const auto layout = Nx2CalculateImageLayout(w + 2);
-        const u64 size = layout.size * std::max<u32>(w[18], 1);
+        const auto total = Nx2ImagesSize(layout.size, std::max<u32>(w[18], 1));
+        if (!total) {
+            LOG_WARNING(Service, "nx2:gsv {} refused: {}x{} count={} overflows the size",
+                        ctx.GetCommand(), layout.width, layout.height, w[18]);
+            TipcReplyResult(ctx, Kernel::ResultInvalidSize);
+            return;
+        }
+        const u64 size = *total;
         LOG_DEBUG(Service, "nx2:gsv 1291 {}x{} count={} -> size={:#x}", layout.width,
                   layout.height, w[18], size);
         TipcReplyWords(ctx, {static_cast<u32>(size), static_cast<u32>(size >> 32),
@@ -4981,7 +5350,7 @@ private:
 
     // 428(u32 native image handle) nn::gpu::sdk::QueryNativeImage and 426(u32 handle, u32, u32
     // address space, u8 permission) nn::gpu::sdk::MapNativeImage, used by NVN for images another
-    // server created (GameChat's camera pool from 1211). Reply words 3-4 the GPU address of the
+    // server created. For pools other than 911 and 1211, reply words 3-4 the GPU address of the
     // image (426 only; GPU == CPU address, see Nx2NativeObjects::Memory), 5-6 the u64 offset of
     // the image in its memory, 7-38 a GpuOunceUserImageDescriptor and 39 the flags. The SDK
     // requires descriptor byte 0x00 == 1, byte 0x20 == 1 and a non-zero size at 0x2c (offset at
@@ -4990,7 +5359,7 @@ private:
     // the 429 preference words (0x10, 0x14), a guess.
     void QueryNativeImage(HLERequestContext& ctx) {
         const u32 handle = ctx.CommandBuffer()[2];
-        if (QueryDecoderImage(ctx, handle)) {
+        if (QueryMappedImage(ctx, handle)) {
             return;
         }
         std::array<u32, 16> preference{};
@@ -5037,13 +5406,9 @@ private:
         }
     }
 
-    // 428/426 for a decoder output image (Fire Emblem: Fortune's Weave's movie player blits each
-    // one, block-linear RGBA, format 0xd5, block height 16 GOBs, into a texture of its own). The
-    // reply follows our Eden tree, where the movies play: words 3-4 the GPU address, 5-6 the last
-    // byte's address, then the descriptor {1, 0, dimensions, .., 0x01000001, 1, offset, size}
-    // (offset 0 once mapped). 426 maps the image at its own address for the GPU: decoder pool
-    // memory is process memory (114) that no GPU mapping covers, and the blit read zeros.
-    bool QueryDecoderImage(HLERequestContext& ctx, u32 handle) {
+    // 428 returns the camera pool's base and the image offset in the descriptor. 426 returns
+    // the image's GPU address and inclusive last byte, with the offset already applied.
+    bool QueryMappedImage(HLERequestContext& ctx, u32 handle) {
         const auto image_mutex = m_objects->DecoderMutex(handle);
         if (!image_mutex) {
             return false;
@@ -5052,66 +5417,85 @@ private:
         const bool map = ctx.GetCommand() == 426;
         u64 cpu_address{};
         u64 gpu_address{};
+        u64 query_base{};
         u64 size{};
         u64 offset{};
         u32 dimensions{};
         bool register_mapping = false;
+        bool image_alias = false;
         u64 relayout_address{};
         Nx2DecoderImageLayout relayout_layout{};
         {
-            std::scoped_lock lk{m_objects->mutex};
+            std::unique_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(handle);
             if (image == m_objects->images.end() || image->second.decoder_mutex != image_mutex) {
                 return false;
             }
             const auto memory = m_objects->memories.find(image->second.memory);
             if (memory == m_objects->memories.end() || memory->second.address == 0) {
+                if (!image->second.decoder) {
+                    lk.unlock();
+                    TipcReplyResult(ctx, Kernel::ResultInvalidHandle);
+                    return true;
+                }
                 return false;
             }
-            image->second.gpu_read = true;
-            if (std::exchange(image->second.pitch_frame, false)) {
-                relayout_address = memory->second.address + image->second.offset;
-                relayout_layout = Nx2CalculateDecoderImageLayout(image->second.preference.data());
+            if (!Nx2NativeObjects::Holds(memory->second, image->second.offset,
+                                         image->second.size)) {
+                Nx2NativeObjects::WarnOutsideMemory("query", handle, image->second.offset,
+                                                    image->second.size,
+                                                    Nx2NativeObjects::Limit(memory->second));
+                // An error, not the native-image reply, which would answer success with the
+                // memory's address and a layout past the bound.
+                lk.unlock();
+                TipcReplyResult(ctx, Kernel::ResultInvalidSize);
+                return true;
+            }
+            if (image->second.decoder) {
+                image->second.gpu_read = true;
+                if (std::exchange(image->second.pitch_frame, false)) {
+                    relayout_address = memory->second.address + image->second.offset;
+                    relayout_layout =
+                        Nx2CalculateDecoderImageLayout(image->second.preference.data());
+                }
+            } else {
+                query_base = memory->second.address;
             }
             offset = image->second.offset;
             size = image->second.size;
             dimensions = image->second.preference[2];
             if (map) {
                 cpu_address = memory->second.address + offset;
-                if (!image->second.primary_mapped) {
-                    gpu_address = cpu_address;
-                    image->second.primary_mapped = true;
-                    // If 426 already owns the backing (e.g. primary was unmapped while an alias
-                    // remained live), the primary GMMU mapping was dropped and must be restored.
-                    register_mapping =
-                        image->second.owns_backing ||
-                        !Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(cpu_address);
-                    image->second.mapped_here |= register_mapping;
-                    image->second.owns_backing |= register_mapping;
-                } else {
-                    // Simultaneous 426 maps of the same image (e.g. different permission flags)
-                    // need distinct GPU VAs or nnSdk's address-space mapping tree aborts on collision.
-                    const u64 aligned_size = Common::AlignUp(size, u64{0x10000});
-                    gpu_address = m_objects->next_decoder_alias_va;
-                    m_objects->next_decoder_alias_va += aligned_size;
-                    image->second.alias_gpu_vas.push_back(gpu_address);
-                    ++m_objects->active_decoder_aliases;
-                    register_mapping = true;
-                    if (!Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(cpu_address)) {
-                        image->second.owns_backing = true;
-                    }
+                auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
+                const auto device = registry.DeviceAddressOf(cpu_address);
+                using Backing = Nx2NativeObjects::Backing;
+                Backing backing = Backing::None;
+                if (device) {
+                    const bool identity =
+                        image->second.decoder || registry.HasImageIdentity(cpu_address, size);
+                    backing = identity ? Backing::Identity : Backing::Other;
                 }
-                ++image->second.gpu_maps;
+                const auto mapping =
+                    m_objects->ReserveImageMapping(image->second, cpu_address, backing);
+                if (!mapping) {
+                    lk.unlock();
+                    TipcReplyResult(ctx, Kernel::ResultOutOfResource);
+                    return true;
+                }
+                gpu_address = mapping->address;
+                register_mapping = mapping->map;
+                image_alias = !image->second.decoder && !image->second.owns_backing;
             }
         }
         if (register_mapping) {
-            Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MapAt(gpu_address, cpu_address, size);
+            Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MapAt(gpu_address, cpu_address, size,
+                                                               image_alias);
         }
         // Frames decoded before the first 428/426 were written pitch-linear.
         if (relayout_address != 0) {
             Nx2RelayoutDecoderImage(system, relayout_address, relayout_layout);
         }
-        LOG_INFO(Service, "nx2:gsv {} decoder image {} at {:#x}+{:#x}{}", ctx.GetCommand(), handle,
+        LOG_INFO(Service, "nx2:gsv {} native image {} at {:#x}+{:#x}{}", ctx.GetCommand(), handle,
                  gpu_address, size, register_mapping ? ", mapped for the GPU" : "");
         std::array<u32, 37> words{};
         if (map) {
@@ -5120,6 +5504,9 @@ private:
             words[1] = static_cast<u32>(gpu_address >> 32);
             words[2] = static_cast<u32>(last);
             words[3] = static_cast<u32>(last >> 32);
+        } else {
+            words[2] = static_cast<u32>(query_base);
+            words[3] = static_cast<u32>(query_base >> 32);
         }
         u32* const desc = words.data() + 4;
         desc[0] = 1;
@@ -5128,22 +5515,20 @@ private:
         desc[9] = 1;
         desc[10] = map ? 0 : static_cast<u32>(offset);
         desc[11] = static_cast<u32>(size);
-        IPC::ResponseBuilder rb{ctx, static_cast<u32>(2 + words.size())};
-        rb.PushRaw<u32>(ResultSuccess.raw);
-        for (const u32 w : words) {
-            rb.Push<u32>(w);
-        }
+        TipcReplyWords(ctx, words);
         return true;
     }
 
     struct DecoderMappingDrop {
         std::vector<std::pair<u64, u64>> unmaps;
         std::optional<std::pair<u64, u64>> release;
+        u32 aliases{};
     };
 
     // 427(u32 handle, u32 address space, u64 address, u64 last address): undoes a 426. The last
     // unmap of a decoder image drops the GPU mapping 426 made.
     void UnmapNativeImage(HLERequestContext& ctx) {
+        using Primary = Nx2NativeObjects::Image::Primary;
         const auto* w = ctx.CommandBuffer();
         const u32 handle = w[2];
         const u64 unmap_va = Pair(w, 4);
@@ -5156,34 +5541,27 @@ private:
         {
             std::scoped_lock lk{m_objects->mutex};
             if (const auto image = m_objects->images.find(handle);
-                image != m_objects->images.end() && image->second.gpu_maps != 0) {
+                image != m_objects->images.end()) {
                 auto& img = image->second;
-                --img.gpu_maps;
                 auto alias_it = std::ranges::find(img.alias_gpu_vas, unmap_va);
                 if (alias_it != img.alias_gpu_vas.end()) {
                     img.alias_gpu_vas.erase(alias_it);
-                    if (m_objects->active_decoder_aliases > 0 &&
-                        --m_objects->active_decoder_aliases == 0) {
-                        m_objects->next_decoder_alias_va = 0xB000000000ULL;
-                    }
+                    drop.aliases = 1;
                     drop.unmaps.emplace_back(unmap_va, img.size);
-                } else if (img.primary_mapped) {
+                } else if (img.primary != Primary::None) {
                     const auto memory = m_objects->memories.find(img.memory);
                     const u64 cpu_addr = memory != m_objects->memories.end() && memory->second.address != 0
                                              ? memory->second.address + img.offset
                                              : 0;
                     if (unmap_va == 0 || unmap_va == cpu_addr) {
-                        img.primary_mapped = false;
-                        if (img.gpu_maps != 0 && std::exchange(img.mapped_here, false) && cpu_addr != 0) {
+                        if (img.primary == Primary::Owned && cpu_addr != 0) {
                             drop.unmaps.emplace_back(cpu_addr, img.size);
                         }
+                        img.primary = Primary::None;
                     }
                 }
-                if (img.gpu_maps == 0) {
-                    auto final_drop = TakeDecoderMapping(img);
-                    drop.unmaps.insert(drop.unmaps.end(), final_drop.unmaps.begin(),
-                                       final_drop.unmaps.end());
-                    drop.release = final_drop.release;
+                if (img.primary == Primary::None && img.alias_gpu_vas.empty() && img.owns_backing) {
+                    drop.release = TakeDecoderMapping(img).release;
                 }
             }
         }
@@ -5195,38 +5573,26 @@ private:
     // The ranges 426 mapped for an image, if it did; called with m_objects->mutex held.
     DecoderMappingDrop TakeDecoderMapping(Nx2NativeObjects::Image& image) {
         DecoderMappingDrop drop;
-        image.gpu_maps = 0;
-        image.primary_mapped = false;
-        const u32 alias_count = static_cast<u32>(image.alias_gpu_vas.size());
+        using Primary = Nx2NativeObjects::Image::Primary;
+        const auto primary = std::exchange(image.primary, Primary::None);
+        drop.aliases = static_cast<u32>(image.alias_gpu_vas.size());
         for (const u64 alias_va : image.alias_gpu_vas) {
             drop.unmaps.emplace_back(alias_va, image.size);
         }
         image.alias_gpu_vas.clear();
-        if (alias_count > 0) {
-            m_objects->active_decoder_aliases =
-                alias_count >= m_objects->active_decoder_aliases
-                    ? 0
-                    : m_objects->active_decoder_aliases - alias_count;
-            if (m_objects->active_decoder_aliases == 0) {
-                m_objects->next_decoder_alias_va = 0xB000000000ULL;
-            }
-        }
-        const bool had_primary = std::exchange(image.mapped_here, false);
         const bool had_backing = std::exchange(image.owns_backing, false);
         const auto memory = m_objects->memories.find(image.memory);
-        if (memory != m_objects->memories.end() && memory->second.address != 0) {
+        if (had_backing && memory != m_objects->memories.end() && memory->second.address != 0) {
             const u64 cpu_address = memory->second.address + image.offset;
-            if (had_primary) {
+            if (primary == Primary::Owned) {
                 drop.unmaps.emplace_back(cpu_address, image.size);
             }
-            if (had_primary || had_backing) {
-                drop.release = std::pair{cpu_address, image.size};
-            }
+            drop.release = std::pair{cpu_address, image.size};
         }
         return drop;
     }
 
-    static void DropDecoderMapping(const DecoderMappingDrop& drop) {
+    void DropDecoderMapping(const DecoderMappingDrop& drop) {
         if (drop.unmaps.empty() && !drop.release) {
             return;
         }
@@ -5237,6 +5603,10 @@ private:
         if (drop.release) {
             registry.ReleaseBacking(drop.release->first, drop.release->second);
         }
+        if (drop.aliases != 0) {
+            std::scoped_lock lk{m_objects->mutex};
+            m_objects->ReleaseAliases(drop.aliases);
+        }
     }
 
     // 911(preference[16], u32 count, u32 memory id) (nn::codec::InitializeDecoderImagePool):
@@ -5245,10 +5615,34 @@ private:
     void CreateDecoderImage(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         const u32 count = std::max<u32>(w[18], 1);
-        const auto layout = Nx2CalculateDecoderImageLayout(w + 2);
+        const auto checked = Nx2CheckedDecoderPool(w + 2, count);
+        if (!checked) {
+            const auto asked = Nx2CalculateDecoderImageLayout(w + 2);
+            LOG_WARNING(Service, "nx2:gsv 911 decoder images refused: code={} {}x{} count={}",
+                        asked.code, asked.width, asked.height, count);
+            TipcReplyResult(ctx, Kernel::ResultOutOfMemory);
+            return;
+        }
+        const auto& layout = *checked;
         std::scoped_lock lk{m_objects->mutex};
-        const u32 first = m_objects->next_image;
-        m_objects->next_image += count;
+        // The client sizes the pool's memory from 991's answer, so the pool must fit in it.
+        const auto memory = m_objects->memories.find(w[19]);
+        if (memory == m_objects->memories.end() ||
+            !Nx2NativeObjects::Holds(memory->second, 0, layout.size * count)) {
+            LOG_WARNING(Service,
+                        "nx2:gsv 911 decoder images refused: code={} {}x{} count={} do not fit "
+                        "memory {}",
+                        layout.code, layout.width, layout.height, count, w[19]);
+            TipcReplyResult(ctx, Kernel::ResultInvalidSize);
+            return;
+        }
+        const auto taken = m_objects->TakeImageIds(count);
+        if (!taken) {
+            LOG_WARNING(Service, "nx2:gsv 911 decoder images refused: no image ids left");
+            TipcReplyResult(ctx, Kernel::ResultOutOfResource);
+            return;
+        }
+        const u32 first = *taken;
         for (u32 i = 0; i < count; ++i) {
             auto& image = m_objects->images[first + i];
             image.memory = w[19];
@@ -5301,6 +5695,22 @@ private:
         if (Nx2VideoTraceEnabled()) {
             LOG_INFO(Service, "nx2:vdec trace destroy image={} command={}", id, ctx.GetCommand());
         }
+        u32 count = 1;
+        if (ctx.GetCommand() == 1212) {
+            std::scoped_lock lk{m_objects->mutex};
+            const auto pool = m_objects->images.find(id);
+            if (pool != m_objects->images.end() && !pool->second.decoder &&
+                pool->second.decoder_mutex) {
+                count = pool->second.count;
+            }
+        }
+        for (u32 i = 0; i < count; ++i) {
+            DestroyImage(id + i);
+        }
+        TipcReplyWords(ctx, {});
+    }
+
+    void DestroyImage(u32 id) {
         const auto image_mutex = m_objects->DecoderMutex(id);
         std::unique_lock<std::mutex> image_lock;
         if (image_mutex) {
@@ -5315,7 +5725,6 @@ private:
             }
         }
         DropDecoderMapping(drop);
-        TipcReplyWords(ctx, {});
     }
 
     // 315(u32 image, u32 count) / 314(u32 image): add/remove a window alias image pool.

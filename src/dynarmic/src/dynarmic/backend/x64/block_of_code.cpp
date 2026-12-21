@@ -223,6 +223,7 @@ void BlockOfCode::ClearCache() {
     ASSERT(!in_far_code);
     SetCodePtr(code_begin);
     far_code_ptr = far_code_begin;
+    far_code_full = false;
 }
 
 void BlockOfCode::EnableFarCode([[maybe_unused]] size_t far_size) {
@@ -236,8 +237,19 @@ void BlockOfCode::EnableFarCode([[maybe_unused]] size_t far_size) {
 #endif
 }
 
+bool BlockOfCode::TryInlineFarCode(size_t reserve) {
+    ASSERT(prelude_complete && !in_far_code);
+    const u8* const current = getCurr<const u8*>();
+    if (!HasFarCode() || current >= far_code_begin || size_t(far_code_begin - current) < reserve) {
+        return false;
+    }
+    // Keep far_code_begin as the hard limit for near code. Nothing already emitted moves.
+    far_code_full = true;
+    return true;
+}
+
 void BlockOfCode::SwitchToFarCode() {
-    ASSERT(far_code_begin && !in_far_code);
+    ASSERT(HasFarCode() && !in_far_code);
     near_code_ptr = getCurr<const u8*>();
     in_far_code = true;
     SetCodePtr(far_code_ptr);
@@ -264,7 +276,8 @@ size_t BlockOfCode::NearSpaceRemaining() const {
 }
 
 size_t BlockOfCode::FarSpaceRemaining() const {
-    if (!far_code_begin) {
+    if (!HasFarCode()) {
+        // No far region, or it is full and slow paths go inline (TryInlineFarCode).
         return NearSpaceRemaining();
     }
     const u8* const far_ptr = in_far_code ? getCurr<const u8*>() : far_code_ptr;
@@ -281,7 +294,7 @@ size_t BlockOfCode::FarCodeUsed() const {
 
 void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
 #ifdef _WIN32
-    if (far_code_begin) {
+    if (HasFarCode()) {
         // The far region has its own commit front.
         const size_t far_begin = far_code_begin - top_;
         const size_t far_need = (in_far_code ? size_ : size_t(far_code_ptr - top_)) + codesize;

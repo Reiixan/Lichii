@@ -65,8 +65,12 @@ public:
 
     void FreeAppletResourceId(u64 aruid);
 
-    // When the controller is requesting an update for the shared memory
-    void OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing);
+    // When the controller is requesting an update for the shared memory. step_status false (the
+    // debug server's npad sync on the present path) writes the current state without the turbo
+    // and forced-motion step. It leaves connection and style changes and the mouse samplers to
+    // the timer: those signal or release kernel objects, and keep the timer's schedule.
+    void OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing,
+                  bool step_status = true);
 
     Result SetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet supported_style_set);
     Result GetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet& out_supported_style_set) const;
@@ -195,7 +199,8 @@ private:
 
     void ControllerUpdate(Kernel::KernelCore& kernel, Core::HID::ControllerTriggerType type, std::size_t controller_idx);
     void InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadIdType npad_id);
-    void RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadIdType npad_id);
+    void RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadIdType npad_id,
+                               bool step_status);
     void WriteEmptyEntry(NpadInternalState* npad);
 
     NpadControllerData& GetControllerFromHandle(
@@ -227,5 +232,7 @@ private:
 
     std::atomic<u64> press_state{};
     std::array<std::array<NpadControllerData, MaxSupportedNpadIdTypes>, AruidIndexMax> controller_data{};
+    /// The mouse buttons of each applet's last timer update, for the present-path update.
+    std::array<Core::HID::NpadButton, AruidIndexMax> timer_mouse_buttons{};
 };
 } // namespace Service::HID

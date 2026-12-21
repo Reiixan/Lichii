@@ -215,6 +215,15 @@ public:
 
     /// Sets the NpadStyleIndex for this controller
     void SetNpadStyleIndex(NpadStyleIndex npad_type_);
+    void CommitNpadStyleIndex(NpadStyleIndex style);
+    void SetInputReconnectBlocked(bool blocked);
+    /// Disconnects the controller on purpose for a JoyCon2Link Direct Join (P2 leaves the joined
+    /// layout). While reconnects are blocked, a deferred supported-style reconnect replayed on
+    /// unblock then does not reconnect it through the supported fallback.
+    void DisconnectForDirectJoin();
+    /// Connects in the current style, or in the style the supported-style fallback picks when the
+    /// game does not support the current one (JoyCon2Link Direct Join/Split rollback).
+    void ConnectWithSupportedFallback();
 
     /**
      * Gets the NpadStyleIndex for this controller
@@ -397,7 +406,8 @@ public:
      * Sends a specific vibration to the output device
      * @return true if vibration had no errors
      */
-    bool SetVibration(DeviceIndex device_index, const VibrationValue& vibration);
+    bool SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
+                      bool nx2_mode2 = false);
 
     /**
      * @return The last sent vibration
@@ -521,7 +531,7 @@ private:
 
     /// Sends a vibration to the output device for the given side of the controller
     bool SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
-                      Common::Input::VibrationSide side);
+                      Common::Input::VibrationSide side, bool nx2_mode2 = false);
 
     /**
      * @param use_temporary_value If true tmp_npad_type will be used
@@ -535,6 +545,14 @@ private:
      * @return true if the controller is supported
      */
     bool IsControllerSupported(bool use_temporary_value = false) const;
+
+    /// Connects a disconnected controller in the supported fallback style for its current style.
+    /// Returns false when there is none.
+    bool ConnectFallbackStyle();
+
+    /// Reconnects the controller in a style the current supported_style_tag allows (the part of
+    /// SetSupportedNpadStyleTag that runs after the styles are stored).
+    void ReconnectForSupportedStyles();
 
     /**
      * Updates the button status of the controller
@@ -623,6 +641,14 @@ private:
     std::array<VibrationValue, 2> last_vibration_value{DEFAULT_VIBRATION_VALUE,
                                                        DEFAULT_VIBRATION_VALUE};
     std::array<std::chrono::steady_clock::time_point, 2> last_vibration_timepoint{};
+    std::array<bool, 2> last_vibration_streamed{};
+    // [output][side: 0 = left, 1 = right] True while that side of the output device last got a
+    // non-zero vibration from here (a Both vibration sets both sides). Used to cancel a vibration
+    // that a driver may keep (and refresh) after vibration gets disabled.
+    std::array<std::array<bool, 2>, 2> vibration_on_device{};
+    // Set when a request came in while vibration was disabled. What the device last got no longer
+    // counts as delivered, so the next enabled request is sent even if it equals last_vibration_value.
+    std::array<bool, 2> vibration_cache_stale{};
 
     // Atomically synched values
     std::atomic<HID::NpadStyleIndex> npad_type{HID::NpadStyleIndex::None};
@@ -654,6 +680,13 @@ private:
     /// before any other lock of the controller or of an input engine. A controller callback must
     /// not load input: it would wait on this lock while its own loader holds it.
     std::mutex load_mutex;
+    std::mutex input_reconnect_mutex;
+    bool input_reconnect_blocked{};
+    // A supported-style update skipped its reconnect while input_reconnect_blocked was set.
+    bool style_reconnect_skipped{};
+    // A JoyCon2Link Direct Join disconnected this controller on purpose while reconnects were
+    // blocked (see DisconnectForDirectJoin).
+    bool direct_join_disconnected{};
     /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
     /// the threads that call them. Never held while a device is called or destroyed.
     mutable std::mutex device_mutex;

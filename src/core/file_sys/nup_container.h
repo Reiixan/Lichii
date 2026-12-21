@@ -18,9 +18,24 @@
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/loader/loader.h"
 
+struct ZSTD_DCtx_s;
+
 namespace FileSys {
 
 struct NupDecompressCache;
+
+/// The largest zstd window a NUP member's frame may ask for: 128 MiB. It is zstd's own default for
+/// streaming decoders, which spilled members always used, and as much as any zstd compression
+/// level writes (the NUP writer sets only the level). Where zstd would reserve the window (the
+/// header probe, spilled members), a frame asking for more is refused rather than given up to
+/// 2 GiB. The in-memory decoder writes into the member's own buffer and reserves no window, so
+/// there the cap only keeps every NUP decoder alike: zstd still decodes a whole frame that fits
+/// in one pass without checking it.
+constexpr int NupZstdWindowLogMax = 27;
+
+/// A zstd decoder for NUP members, which refuses a frame whose window is over
+/// NupZstdWindowLogMax. Null when it cannot be made; free it with ZSTD_freeDCtx.
+[[nodiscard]] ZSTD_DCtx_s* CreateNupZstdDecoder();
 
 /**
  * NUP (NX Package) container: stores loose ExeFS/RomFS trees for a base program,
@@ -48,6 +63,9 @@ public:
         Addon = 2,
     };
 
+    enum class MetadataLayout { Standard, Shifted, ShiftedWithStandardControl };
+    static MetadataLayout DetectMetadataLayout(std::span<const u8> block);
+    static u16 MetadataTag(u16 stored, std::span<const u8> value, MetadataLayout layout);
 
     struct PackageInfo {
         u64 title_id{};
@@ -62,6 +80,7 @@ public:
 
         std::vector<u8> npdm;
         std::vector<u8> nacp;
+        std::optional<std::array<u8, 32>> legacy_build_id;
         std::string title_name;
         std::string publisher;
         std::string source_dump;
@@ -69,6 +88,8 @@ public:
         std::vector<u8> icon;
         std::vector<std::pair<std::string, std::vector<u8>>> localized_icons;
         std::string display_version;
+
+        std::string DisplayVersion() const;
     };
 
     struct ProgramSelection {
@@ -90,8 +111,35 @@ public:
     /// Recursively merges overlay into a copy of base; overlay paths win.
     static VirtualDir MergeShadowDirs(const VirtualDir& base, const VirtualDir& overlay);
 
+    /// How many bytes the spilled members of one container of `container_size` bytes may take on
+    /// disk in all (each container has its own, even over the same file): SpillBudgetRatio times the container plus SpillBudgetFloor. A member's table
+    /// entry gives its decoded size, which a crafted container can make far larger than its
+    /// stored bytes (a zstd frame decodes up to 32768 times its size, and members may share one
+    /// extent), so without a budget one container could fill the disk.
+    static constexpr u64 SpillBudgetRatio = 16;
+    static constexpr u64 SpillBudgetFloor = u64{2} << 30;
+    [[nodiscard]] static constexpr u64 SpillBudget(u64 container_size) {
+        constexpr u64 max = ~u64{0};
+        const u64 scaled = container_size > (max - SpillBudgetFloor) / SpillBudgetRatio
+                               ? max - SpillBudgetFloor
+                               : container_size * SpillBudgetRatio;
+        return scaled + SpillBudgetFloor;
+    }
+
+    /// What a spilled member leaves free on the spill directory's disk: one that would leave less
+    /// fails to read.
+    static constexpr u64 SpillFreeSpaceMargin = u64{1} << 30;
+
+    /// The bytes free to the process at a directory, or nothing when it cannot be told (then
+    /// only the budget applies). std::filesystem::space by default.
+    using FreeSpaceProvider = std::optional<u64> (*)(const std::filesystem::path& dir);
+    /// Tests only: replaces the provider for every container; null restores the default.
+    static void SetFreeSpaceProviderForTest(FreeSpaceProvider provider);
+
     /// Zstd members larger than half of `memory_cache_cap` are decompressed to a temporary file
-    /// in `spill_dir` (the cache directory by default) instead of being held in memory.
+    /// in `spill_dir` (the cache directory by default) instead of being held in memory. Each takes
+    /// its decoded size from the container's spill budget when it starts, and one that would go
+    /// past it, or leave less than SpillFreeSpaceMargin free on the disk, fails to read.
     explicit NupContainer(VirtualFile file_, std::size_t memory_cache_cap = DefaultCacheCap,
                           std::filesystem::path spill_dir_ = {});
     ~NupContainer();

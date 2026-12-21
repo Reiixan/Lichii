@@ -101,6 +101,16 @@ public:
         checks.clear();
     }
 
+    /// Resets every per-session table when a new emulation session starts.
+    void Reset() {
+        Lose();
+        scheduler.Clear();
+        releases.clear();
+        attempt_reads.clear();
+        checked_reads.clear();
+        uploads_count = 0;
+    }
+
     [[nodiscard]] bool Synced() const {
         return synced;
     }

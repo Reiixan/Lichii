@@ -214,12 +214,14 @@ void SoftwareKeyboard::InitializeForeground() {
         break;
     case SwkbdAppletVersion::Version1310736:
         // The common and 8.0.0 parts keep their layout; the 0x68 bytes after them are unknown.
-        // This revision exchanges UTF-8 text: the game's text check replies are UTF-8, and a
-        // UTF-16 result reached it as its first character only.
+        // Text-check replies are UTF-8. The output encoding is the caller's, except for the
+        // 0x530-byte config, which exchanges UTF-8 (SwkbdConfig140010ExchangesUtf8).
         ASSERT(swkbd_config_data.size() >= sizeof(SwkbdConfigCommon) + sizeof(SwkbdConfigNew));
         std::memcpy(&swkbd_config_new, swkbd_config_data.data() + sizeof(SwkbdConfigCommon),
                     sizeof(SwkbdConfigNew));
-        swkbd_config_common.use_utf8 = true;
+        config_140010_exchanges_utf8 = SwkbdConfig140010ExchangesUtf8(swkbd_config_data.size());
+        swkbd_config_common.use_utf8 =
+            SwkbdConfig140010UsesUtf8(swkbd_config_data.size(), swkbd_config_common.use_utf8);
         break;
     case SwkbdAppletVersion::Version1441810: {
         // Fire Emblem: Fortune's Weave asks for UTF-8 and keeps the reply up to the first NUL, so the
@@ -248,11 +250,26 @@ void SoftwareKeyboard::InitializeForeground() {
 
     const auto& work_buffer = work_buffer_storage->GetData();
 
-    std::vector<char16_t> initial_string(swkbd_config_common.initial_string_length);
+    const auto initial_string_offset =
+        static_cast<std::size_t>(swkbd_config_common.initial_string_offset);
+    const auto initial_string_length =
+        static_cast<std::size_t>(swkbd_config_common.initial_string_length);
 
-    std::memcpy(initial_string.data(),
-                work_buffer.data() + swkbd_config_common.initial_string_offset,
-                swkbd_config_common.initial_string_length * sizeof(char16_t));
+    if (initial_string_offset > work_buffer.size() ||
+        initial_string_length >
+            (work_buffer.size() - initial_string_offset) / sizeof(char16_t)) {
+        LOG_ERROR(Service_AM,
+                  "Invalid UTF-16 software keyboard initial string bounds: offset={}, "
+                  "length={}, buffer_size={}",
+                  initial_string_offset, initial_string_length, work_buffer.size());
+        initial_text.clear();
+        InitializeFrontendNormalKeyboard();
+        return;
+    }
+
+    std::vector<char16_t> initial_string(initial_string_length);
+    std::memcpy(initial_string.data(), work_buffer.data() + initial_string_offset,
+                initial_string_length * sizeof(char16_t));
 
     initial_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(initial_string.data(),
                                                                     initial_string.size());
@@ -294,10 +311,14 @@ void SoftwareKeyboard::ProcessTextCheck() {
 
     std::memcpy(&swkbd_text_check, text_check_data.data(), sizeof(SwkbdTextCheck));
 
-    std::u16string text_check_message = [this, &swkbd_text_check]() -> std::u16string {
+    const bool text_check_message_uses_utf8 =
+        swkbd_config_common.use_utf8 ||
+        swkbd_applet_version == SwkbdAppletVersion::Version1310736;
+    std::u16string text_check_message = [&swkbd_text_check,
+                                         text_check_message_uses_utf8]() -> std::u16string {
         if (swkbd_text_check.text_check_result == SwkbdTextCheckResult::Failure ||
             swkbd_text_check.text_check_result == SwkbdTextCheckResult::Confirm) {
-            return swkbd_config_common.use_utf8
+            return text_check_message_uses_utf8
                        ? Common::UTF8ToUTF16(Common::StringFromFixedZeroTerminatedBuffer(
                              reinterpret_cast<const char*>(
                                  swkbd_text_check.text_check_message.data()),
@@ -404,7 +425,11 @@ void SoftwareKeyboard::SubmitForTextCheck(std::u16string submitted_text) {
 
     std::vector<u8> out_data(sizeof(u64) + STRING_BUFFER_SIZE);
 
-    if (swkbd_config_common.use_utf8) {
+    // Revision 0x140010 uses UTF-8 for the final result and the game's text-check response,
+    // but its text-check request remains a UTF-16 string, except for the 0x530-byte config.
+    if (swkbd_config_common.use_utf8 &&
+        (swkbd_applet_version != SwkbdAppletVersion::Version1310736 ||
+         config_140010_exchanges_utf8)) {
         std::string utf8_submitted_text = Common::UTF16ToUTF8(current_text);
         // Include the null terminator in the buffer size.
         const u64 buffer_size = utf8_submitted_text.size() + 1;

@@ -4,16 +4,19 @@
 // SPDX-FileCopyrightText: 2026 Three-Dola
 // SPDX-License-Identifier: MIT
 
-// Synthesis adapted from RenHDrum src/dualsense/haptics.rs: https://github.com/trzz1214/RenHDrum
+// Synthesis and Bluetooth report 0x32 layout adapted from RenHDrum
+// (src/dualsense/haptics.rs, src/dualsense/bt_haptics.rs): https://github.com/trzz1214/RenHDrum
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <numbers>
+#include <optional>
 #include <string>
 
 #include "common/logging.h"
 #include "common/sdl_audio_mutex.h"
+#include "common/thread.h"
 #include "input_common/helpers/dualsense_haptics.h"
 
 namespace InputCommon {
@@ -42,6 +45,13 @@ constexpr f32 DefaultHighFrequency = 320.0f;
 
 // Matches the duration SDL rumble requests are sent with
 constexpr u64 VibrationTimeoutMs = 2000;
+
+constexpr std::size_t BtDspFrames =
+    DualSenseHaptics::BtFramesPerReport * DualSenseHaptics::BtDecimation;
+constexpr u64 BtPeriodNs = 1'000'000'000ULL * DualSenseHaptics::BtFramesPerReport / 3000ULL;
+constexpr u8 BtBufferLengthDefault = 0xFF;
+constexpr std::size_t BtPcmOffset = 13;
+constexpr std::size_t BtCrcOffset = DualSenseHaptics::BtReportSize - 4;
 
 // Only one controller can own the audio device
 std::atomic<bool> device_in_use{false};
@@ -85,11 +95,11 @@ bool AcquireAudio() {
 }
 } // Anonymous namespace
 
-DualSenseHaptics::~DualSenseHaptics() {
+DualSenseAudioStream::~DualSenseAudioStream() {
     Close();
 }
 
-bool DualSenseHaptics::Open() {
+bool DualSenseAudioStream::Open(SDL_AudioStreamCallback callback, void* userdata) {
     if (stream != nullptr) {
         return true;
     }
@@ -144,7 +154,7 @@ bool DualSenseHaptics::Open() {
         .channels = Channels,
         .freq = SampleRate,
     };
-    stream = SDL_OpenAudioDeviceStream(haptics_device, &spec, AudioCallback, this);
+    stream = SDL_OpenAudioDeviceStream(haptics_device, &spec, callback, userdata);
     if (stream == nullptr) {
         LOG_ERROR(Input, "Failed to open DualSense haptics stream: {}", SDL_GetError());
         device_in_use = false;
@@ -160,7 +170,7 @@ bool DualSenseHaptics::Open() {
     return true;
 }
 
-void DualSenseHaptics::Close() {
+void DualSenseAudioStream::Close() {
     if (stream == nullptr) {
         return;
     }
@@ -168,6 +178,166 @@ void DualSenseHaptics::Close() {
     stream = nullptr;
     device = 0;
     device_in_use = false;
+}
+
+DualSenseHaptics::~DualSenseHaptics() {
+    Close();
+}
+
+bool DualSenseHaptics::Open() {
+    if (audio.IsOpen()) {
+        return true;
+    }
+    Close();
+    ResetSynthState();
+    return audio.Open(AudioCallback, this);
+}
+
+bool DualSenseHaptics::OpenBluetooth(const std::string& hid_path) {
+    if (bt_running.load()) {
+        return true;
+    }
+    Close();
+    if (hid_path.empty()) {
+        LOG_DEBUG(Input, "DualSense on Bluetooth has no HID path, using standard rumble");
+        return false;
+    }
+
+    SDL_hid_device* hid = SDL_hid_open_path(hid_path.c_str());
+    if (hid == nullptr) {
+        LOG_WARNING(Input,
+                    "Failed to open DualSense Bluetooth HID path ({}), using standard rumble",
+                    SDL_GetError());
+        return false;
+    }
+
+    ResetSynthState();
+    bt_hid = hid;
+    bt_running.store(true);
+    bt_thread = std::thread([this] { BluetoothLoop(); });
+    LOG_INFO(Input, "Using Bluetooth HID report 0x32 for DualSense haptics");
+    return true;
+}
+
+void DualSenseHaptics::Close() {
+    bt_running.store(false);
+    if (bt_thread.joinable()) {
+        bt_thread.join();
+    }
+    if (bt_hid != nullptr) {
+        SDL_hid_close(bt_hid);
+        bt_hid = nullptr;
+    }
+    audio.Close();
+}
+
+void DualSenseHaptics::ResetSynthState() {
+    actuators = {};
+    frames_until_update = 0;
+    bt_seq = 0;
+    bt_counter = 0;
+}
+
+u32 DualSenseHaptics::ComputeBluetoothCrc32(const u8* data, std::size_t size) {
+    constexpr u32 Poly = 0xEDB88320U;
+    const auto update = [](u32 crc, u8 byte) -> u32 {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((crc & 1U) != 0 ? Poly : 0U);
+        }
+        return crc;
+    };
+    u32 crc = update(0xFFFFFFFFU, 0xA2);
+    for (std::size_t i = 0; i < size; ++i) {
+        crc = update(crc, data[i]);
+    }
+    return ~crc;
+}
+
+bool DualSenseHaptics::BuildBluetoothReport(std::array<u8, BtReportSize>& out, u64 now_ms) {
+    Render(static_cast<int>(BtDspFrames), now_ms);
+
+    out.fill(0);
+    out[0] = BtReportId;
+    out[1] = static_cast<u8>(bt_seq << 4);
+    out[2] = 0x11 | 0x80; // packet 0x11, sized
+    out[3] = 7;
+    out[4] = 0xFE; // haptics path on, microphone session closed
+    out[9] = BtBufferLengthDefault;
+    out[10] = bt_counter;
+    out[11] = 0x12 | 0x80; // packet 0x12, sized
+    out[12] = static_cast<u8>(BtFramesPerReport * 2);
+
+    bool has_signal = false;
+    for (std::size_t frame = 0; frame < BtFramesPerReport; ++frame) {
+        for (std::size_t side = 0; side < 2; ++side) {
+            f32 sum = 0.0f;
+            for (std::size_t sub = 0; sub < BtDecimation; ++sub) {
+                const std::size_t idx = (frame * BtDecimation + sub) * Channels;
+                sum += buffer[idx + FirstActuatorChannel + side];
+            }
+            const f32 mean = sum / static_cast<f32>(BtDecimation);
+            const auto sample =
+                static_cast<s8>(std::clamp(std::round(mean * 127.0f), -128.0f, 127.0f));
+            out[BtPcmOffset + frame * 2 + side] = static_cast<u8>(sample);
+            has_signal |= sample != 0;
+        }
+    }
+
+    const u32 crc = ComputeBluetoothCrc32(out.data(), BtCrcOffset);
+    out[BtCrcOffset + 0] = static_cast<u8>(crc & 0xFFU);
+    out[BtCrcOffset + 1] = static_cast<u8>((crc >> 8) & 0xFFU);
+    out[BtCrcOffset + 2] = static_cast<u8>((crc >> 16) & 0xFFU);
+    out[BtCrcOffset + 3] = static_cast<u8>((crc >> 24) & 0xFFU);
+
+    bt_seq = static_cast<u8>((bt_seq + 1) & 0x0F);
+    ++bt_counter;
+    return has_signal;
+}
+
+void DualSenseHaptics::BluetoothLoop() {
+    Common::SetCurrentThreadName("DualSenseBTHaptics");
+    constexpr u64 KeepSendingNs = 2'000'000'000ULL;
+    constexpr u64 ResyncNs = 100'000'000ULL;
+    constexpr u64 FailureBudgetNs = 500'000'000ULL;
+
+    std::array<u8, BtReportSize> report{};
+    u64 next = SDL_GetTicksNS();
+    u64 last_signal = 0;
+    std::optional<u64> first_fail_ns;
+
+    while (bt_running.load()) {
+        next += BtPeriodNs;
+        const bool has_signal = BuildBluetoothReport(report, SDL_GetTicks());
+        const u64 now = SDL_GetTicksNS();
+        if (has_signal) {
+            last_signal = now;
+        }
+        if (last_signal != 0 && now - last_signal < KeepSendingNs) {
+            if (SDL_hid_write(bt_hid, report.data(), report.size()) < 0) {
+                const u64 fail_end = SDL_GetTicksNS();
+                if (!first_fail_ns) {
+                    first_fail_ns = now;
+                }
+                if (fail_end - *first_fail_ns >= FailureBudgetNs) {
+                    LOG_WARNING(
+                        Input,
+                        "DualSense Bluetooth haptics writes failing ({}), using standard rumble",
+                        SDL_GetError());
+                    break;
+                }
+            } else {
+                first_fail_ns.reset();
+            }
+        }
+        const u64 after_write = SDL_GetTicksNS();
+        if (next > after_write) {
+            SDL_DelayPrecise(next - after_write);
+        } else if (after_write - next > ResyncNs) {
+            next = after_write;
+        }
+    }
+    bt_running.store(false);
 }
 
 void DualSenseHaptics::SetVibration(const Common::Input::VibrationStatus& vibration) {
@@ -205,7 +375,7 @@ void SDLCALL DualSenseHaptics::AudioCallback(void* userdata, SDL_AudioStream* st
     }
     auto* haptics = static_cast<DualSenseHaptics*>(userdata);
     const int frames = additional_amount / static_cast<int>(sizeof(f32) * Channels);
-    haptics->Render(frames);
+    haptics->Render(frames, SDL_GetTicks());
     SDL_PutAudioStreamData(stream, haptics->buffer.data(),
                            static_cast<int>(haptics->buffer.size() * sizeof(f32)));
 }
@@ -219,9 +389,10 @@ void DualSenseHaptics::Advance(Band& band, const Band& target) {
     }
 }
 
-void DualSenseHaptics::UpdateTargets() {
+void DualSenseHaptics::UpdateTargets(u64 now_ms) {
     // Both sides fade out together once neither has been updated for a while
-    const bool timed_out = SDL_GetTicks() - last_update_ms.load() > VibrationTimeoutMs;
+    const u64 last = last_update_ms.load();
+    const bool timed_out = now_ms >= last && now_ms - last > VibrationTimeoutMs;
     for (std::size_t i = 0; i < actuators.size(); ++i) {
         const Target& target = targets[i];
         Actuator& actuator = actuators[i];
@@ -233,13 +404,13 @@ void DualSenseHaptics::UpdateTargets() {
     frames_until_update = UpdateFrames;
 }
 
-void DualSenseHaptics::Render(int frames) {
+void DualSenseHaptics::Render(int frames, u64 now_ms) {
     constexpr f64 TwoPi = 2.0 * std::numbers::pi;
     buffer.assign(static_cast<std::size_t>(frames) * Channels, 0.0f);
 
     for (int i = 0; i < frames; ++i) {
         if (frames_until_update == 0) {
-            UpdateTargets();
+            UpdateTargets(now_ms);
         }
         --frames_until_update;
 

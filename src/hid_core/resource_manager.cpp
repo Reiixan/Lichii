@@ -467,7 +467,7 @@ Result ResourceManager::GetVibrationDeviceInfo(Core::HID::VibrationDeviceInfo& d
 
 Result ResourceManager::SendVibrationValue(u64 aruid,
                                            const Core::HID::VibrationDeviceHandle& handle,
-                                           const Core::HID::VibrationValue& value) {
+                                           const Core::HID::VibrationValue& value, bool nx2_mode2) {
     bool has_active_aruid{};
     NpadVibrationDevice* device{nullptr};
     Result result = IsVibrationAruidActive(aruid, has_active_aruid);
@@ -483,7 +483,7 @@ Result ResourceManager::SendVibrationValue(u64 aruid,
         if (!device->IsActive()) {
             return ResultSuccess;
         }
-        result = device->SendVibrationValue(value);
+        result = device->SendVibrationValue(value, nx2_mode2);
     }
     return result;
 }
@@ -506,6 +506,10 @@ void ResourceManager::UpdateControllers(std::chrono::nanoseconds ns_late) {
 void ResourceManager::UpdateNpad(std::chrono::nanoseconds ns_late) {
     auto& core_timing = system.CoreTiming();
     npad->OnUpdate(system.Kernel(), core_timing);
+}
+
+void ResourceManager::PublishNpad() {
+    npad->OnUpdate(system.Kernel(), system.CoreTiming(), false);
 }
 
 void ResourceManager::UpdateMouseKeyboard(std::chrono::nanoseconds ns_late) {

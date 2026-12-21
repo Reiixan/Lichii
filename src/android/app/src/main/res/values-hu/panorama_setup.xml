@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">%1$d. lépés (összesen %2$d)</string>
+    <string name="panorama_setup_welcome">Üdvözöl a Lichii!</string>
+    <string name="panorama_setup_welcome_body">Add hozzá a játékaidat most, vagy állítsd be a könyvtáradat később a beállításokban.</string>
+    <string name="panorama_setup_notifications">Nem kötelező. Az értesítésre koppintva visszatérhetsz a játékhoz.</string>
+    <string name="panorama_setup_notifications_on">Bekapcsolva</string>
+    <string name="panorama_setup_files">Játékfájlok</string>
+    <string name="panorama_setup_files_body">Válaszd ki a játékmappát, és importáld a szükséges fájlokat.</string>
+    <string name="panorama_setup_firmware">Egyes játékokhoz ZIP-be csomagolt firmware szükséges.</string>
+    <string name="panorama_setup_games">Válaszd ki, hol keressünk játékokat.</string>
+    <string name="panorama_setup_scaling">Nem kötelező. A képkockageneráláshoz add hozzá a Lossless.dll fájlt.</string>
+    <string name="panorama_setup_ready">Minden készen áll</string>
+    <string name="panorama_setup_ready_body">A beállításokban bármikor hozzáadhatsz mappákat és kezelheted a fájljaidat.</string>
+    <string name="panorama_setup_open">Könyvtár megnyitása</string>
+</resources>

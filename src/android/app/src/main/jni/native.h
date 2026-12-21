@@ -33,6 +33,7 @@ public:
     ANativeWindow* NativeWindow() const;
     void SetNativeWindow(ANativeWindow* native_window);
     void SurfaceChanged();
+    std::string GetGpuDriver();
 
     void InitializeGpuDriver(const std::string& hook_lib_dir, const std::string& custom_driver_dir,
                              const std::string& custom_driver_name,
@@ -83,6 +84,7 @@ private:
     Core::SystemResultStatus m_load_result{Core::SystemResultStatus::ErrorNotInitialized};
     std::atomic<bool> m_is_running = false;
     std::atomic<bool> m_is_paused = false;
+    bool m_ready_to_run = false;
     Common::Android::SoftwareKeyboard::AndroidKeyboard* m_software_keyboard{};
     std::unique_ptr<FileSys::ManualContentProvider> m_manual_provider;
     int m_applet_id{1};

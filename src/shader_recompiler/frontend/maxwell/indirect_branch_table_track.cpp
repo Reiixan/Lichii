@@ -20,11 +20,23 @@ union Encoding {
     BitField<20, 24, s64> brx_offset;
 };
 
+// Where a backwards walk reads next. It is exhausted once it has read the instruction at the
+// lowest location, 8: a program whose first location is 8 (one at address 0, or any whose start
+// wraps there) starts at the lowest location there is, and stepping back from it would wrap the
+// offset around to the top of the address space, which still compares above the start.
+struct WalkPosition {
+    Location pos;
+    bool exhausted{false};
+};
+
 template <typename Callable>
-std::optional<u64> Track(Environment& env, Location block_begin, Location& pos, Callable&& func) {
-    while (pos >= block_begin) {
-        const u64 insn{env.ReadInstruction(pos.Offset())};
-        --pos;
+std::optional<u64> Track(Environment& env, Location block_begin, WalkPosition& walk,
+                         Callable&& func) {
+    while (!walk.exhausted && walk.pos >= block_begin) {
+        const u64 insn{env.ReadInstruction(walk.pos.Offset())};
+        const Location read{walk.pos};
+        --walk.pos;
+        walk.exhausted = walk.pos > read;
         if (func(insn, Decode(insn))) {
             return insn;
         }
@@ -32,7 +44,7 @@ std::optional<u64> Track(Environment& env, Location block_begin, Location& pos, 
     return std::nullopt;
 }
 
-std::optional<u64> TrackLDC(Environment& env, Location block_begin, Location& pos,
+std::optional<u64> TrackLDC(Environment& env, Location block_begin, WalkPosition& pos,
                             IR::Reg brx_reg) {
     return Track(env, block_begin, pos, [brx_reg](u64 insn, Opcode opcode) {
         const LDC::Encoding ldc{insn};
@@ -41,7 +53,7 @@ std::optional<u64> TrackLDC(Environment& env, Location block_begin, Location& po
     });
 }
 
-std::optional<u64> TrackSHL(Environment& env, Location block_begin, Location& pos,
+std::optional<u64> TrackSHL(Environment& env, Location block_begin, WalkPosition& pos,
                             IR::Reg ldc_reg) {
     return Track(env, block_begin, pos, [ldc_reg](u64 insn, Opcode opcode) {
         const Encoding shl{insn};
@@ -49,7 +61,7 @@ std::optional<u64> TrackSHL(Environment& env, Location block_begin, Location& po
     });
 }
 
-std::optional<u64> TrackIMNMX(Environment& env, Location block_begin, Location& pos,
+std::optional<u64> TrackIMNMX(Environment& env, Location block_begin, WalkPosition& pos,
                               IR::Reg shl_reg) {
     return Track(env, block_begin, pos, [shl_reg](u64 insn, Opcode opcode) {
         const Encoding imnmx{insn};
@@ -68,7 +80,7 @@ std::optional<IndirectBranchTableInfo> TrackIndirectBranchTable(Environment& env
     const IR::Reg brx_reg{Encoding{brx_insn}.src_reg};
     const s32 brx_offset{static_cast<s32>(Encoding{brx_insn}.brx_offset)};
 
-    Location pos{brx_pos};
+    WalkPosition pos{brx_pos};
     const std::optional<u64> ldc_insn{TrackLDC(env, block_begin, pos, brx_reg)};
     if (!ldc_insn) {
         return std::nullopt;

@@ -15,56 +15,8 @@
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "tests/core/system_test_context.h"
+#include "tests/video_core/null_rasterizer.h"
 #include "video_core/memory_manager.h"
-#include "video_core/rasterizer_interface.h"
-
-namespace {
-
-class NullRasterizer final : public VideoCore::RasterizerInterface {
-public:
-    void Draw(bool, u32) override {}
-    void DrawTexture() override {}
-    void Clear(u32) override {}
-    void DispatchCompute() override {}
-    void ResetCounter(VideoCommon::QueryType) override {}
-    void Query(GPUVAddr, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags, u32,
-               u32) override {}
-    void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
-    void DisableGraphicsUniformBuffer(size_t, u32) override {}
-    void SignalFence(std::function<void()>&&) override {}
-    void SyncOperation(std::function<void()>&&) override {}
-    void SignalSyncPoint(u32) override {}
-    void SignalReference() override {}
-    void ReleaseFences(bool) override {}
-    void FlushAll() override {}
-    void FlushRegion(DAddr, u64, VideoCommon::CacheType) override {}
-    bool MustFlushRegion(DAddr, u64, VideoCommon::CacheType) override {
-        return false;
-    }
-    VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
-        return {addr, addr + size, false};
-    }
-    void InvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
-    void OnCacheInvalidation(DAddr, u64) override {}
-    bool OnCPUWrite(DAddr, u64) override {
-        return false;
-    }
-    void InvalidateGPUCache() override {}
-    void UnmapMemory(DAddr, u64) override {}
-    void ModifyGPUMemory(size_t, GPUVAddr, u64) override {}
-    void FlushAndInvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
-    void WaitForIdle() override {}
-    void FragmentBarrier() override {}
-    void TiledCacheBarrier() override {}
-    void FlushCommands() override {}
-    void TickFrame() override {}
-    Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override {
-        std::terminate();
-    }
-    void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
-};
-
-} // namespace
 
 TEST_CASE("A 40-bit address space maps Switch 2 VA past 128 GiB", "[memory_manager]") {
     ScopedSystemTestContext context;
@@ -386,4 +338,342 @@ TEST_CASE("IsRangeUnbackedZero distinguishes unbacked zeros from kept writes", "
     REQUIRE_FALSE(memory.IsRangeUnbackedZero(window, 2 * big_page));
     REQUIRE_FALSE(memory.IsRangeUnbackedZero(window + big_page, 0x1000));
     REQUIRE(memory.IsRangeUnbackedZero(window, big_page));
+}
+
+namespace {
+
+class RecordingRasterizer final : public VideoCore::RasterizerInterface {
+public:
+    struct Call {
+        DAddr addr;
+        u64 size;
+        VideoCommon::CacheType which;
+        u8 first_byte_observed{};
+    };
+
+    explicit RecordingRasterizer(Tegra::MaxwellDeviceMemoryManager& device_memory_)
+        : device_memory{device_memory_} {}
+
+    void Draw(bool, u32) override {}
+    void DrawTexture() override {}
+    void Clear(u32) override {}
+    void DispatchCompute() override {}
+    void ResetCounter(VideoCommon::QueryType) override {}
+    void Query(GPUVAddr, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags, u32,
+               u32) override {}
+    void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
+    void DisableGraphicsUniformBuffer(size_t, u32) override {}
+    void SignalFence(std::function<void()>&&) override {}
+    void SyncOperation(std::function<void()>&&) override {}
+    void SignalSyncPoint(u32) override {}
+    void SignalReference() override {}
+    void ReleaseFences(bool) override {}
+    void FlushAll() override {}
+    void FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) override {
+        flushes.push_back(Call{addr, size, which, SampleByte(addr)});
+    }
+    bool MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) override {
+        dirty_checks.push_back(Call{addr, size, which, SampleByte(addr)});
+        return dirty_target != 0 && addr <= dirty_target && dirty_target < addr + size;
+    }
+    VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
+        return {addr, addr + size, false};
+    }
+    void PrepareRegionWrite(DAddr addr, u64 size, VideoCommon::CacheType which) override {
+        prepares.push_back(Call{addr, size, which, SampleByte(addr)});
+    }
+    void InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) override {
+        invalidations.push_back(Call{addr, size, which, SampleByte(addr)});
+    }
+    void OnCacheInvalidation(DAddr, u64) override {}
+    bool OnCPUWrite(DAddr, u64) override {
+        return false;
+    }
+    void InvalidateGPUCache() override {}
+    void UnmapMemory(DAddr, u64) override {}
+    struct GpuModifyCall {
+        size_t as_id;
+        GPUVAddr addr;
+        u64 size;
+    };
+
+    void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) override {
+        gpu_modifications.push_back(GpuModifyCall{as_id, addr, size});
+    }
+    void FlushAndInvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
+    void WaitForIdle() override {}
+    void FragmentBarrier() override {}
+    void TiledCacheBarrier() override {}
+    void FlushCommands() override {}
+    void TickFrame() override {}
+    Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override {
+        std::terminate();
+    }
+    void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
+
+    void ClearCalls() {
+        flushes.clear();
+        prepares.clear();
+        invalidations.clear();
+        dirty_checks.clear();
+        gpu_modifications.clear();
+    }
+
+    DAddr dirty_target{};
+    std::vector<Call> flushes;
+    std::vector<Call> prepares;
+    std::vector<Call> invalidations;
+    std::vector<Call> dirty_checks;
+    std::vector<GpuModifyCall> gpu_modifications;
+
+private:
+    u8 SampleByte(DAddr addr) const {
+        u8 value = 0;
+        if (device_memory.ReadKept(addr, &value, sizeof(value))) {
+            return value;
+        }
+        return 0;
+    }
+
+    Tegra::MaxwellDeviceMemoryManager& device_memory;
+};
+
+} // namespace
+
+TEST_CASE("MemoryManager coalesces contiguous device runs across Flush, Invalidate, Read, Write",
+          "[memory_manager]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    RecordingRasterizer rasterizer{device_memory};
+    constexpr u64 big_page_bits = 16;
+    constexpr u64 small_page = 0x1000;
+    constexpr u64 big_page = 1ULL << big_page_bits;
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, big_page_bits};
+    memory.BindRasterizer(&rasterizer);
+
+    // Back 256 KiB of device memory with distinct bytes via kept writes.
+    constexpr DAddr dev_base = 0x1000'0000;
+    constexpr size_t backing_size = 4 * big_page;
+    device_memory.KeepWrites(dev_base, backing_size);
+    std::vector<u8> init_page(small_page);
+    for (size_t off = 0; off < backing_size; off += small_page) {
+        std::memset(init_page.data(), static_cast<u8>((off / small_page) + 1), small_page);
+        REQUIRE(device_memory.WriteKept(dev_base + off, init_page.data(), small_page));
+    }
+
+    // 1) Mixed 64 KiB big page + 4 contiguous 4 KiB short pages -> 1 coalesced 80 KiB run.
+    constexpr GPUVAddr va_contig = 0x2000'0000;
+    memory.Map(va_contig, dev_base, big_page, Tegra::PTEKind::PITCH, true);
+    memory.Map(va_contig + big_page, dev_base + big_page, 4 * small_page, Tegra::PTEKind::PITCH,
+               false);
+
+    rasterizer.ClearCalls();
+    memory.FlushRegion(va_contig, big_page + 4 * small_page, VideoCommon::CacheType::TextureCache);
+    REQUIRE(rasterizer.flushes.size() == 1);
+    REQUIRE(rasterizer.flushes[0].addr == dev_base);
+    REQUIRE(rasterizer.flushes[0].size == big_page + 4 * small_page);
+    REQUIRE(rasterizer.flushes[0].which == VideoCommon::CacheType::TextureCache);
+
+    rasterizer.ClearCalls();
+    memory.InvalidateRegion(va_contig, big_page + 4 * small_page, VideoCommon::CacheType::All);
+    REQUIRE(rasterizer.invalidations.size() == 1);
+    REQUIRE(rasterizer.invalidations[0].addr == dev_base);
+    REQUIRE(rasterizer.invalidations[0].size == big_page + 4 * small_page);
+    REQUIRE(rasterizer.invalidations[0].which == VideoCommon::CacheType::All);
+
+    rasterizer.ClearCalls();
+    rasterizer.dirty_target = dev_base + big_page + 2 * small_page;
+    REQUIRE(memory.IsMemoryDirty(va_contig, big_page + 4 * small_page,
+                                 VideoCommon::CacheType::BufferCache));
+    REQUIRE(rasterizer.dirty_checks.size() == 1);
+    REQUIRE(rasterizer.dirty_checks[0].addr == dev_base);
+    REQUIRE(rasterizer.dirty_checks[0].size == big_page + 4 * small_page);
+
+    // 2) ReadBlock coalesces FlushRegion on contiguous pages and preserves exact bytes.
+    std::vector<u8> read_out(big_page + 4 * small_page, 0);
+    rasterizer.ClearCalls();
+    memory.ReadBlock(va_contig, read_out.data(), read_out.size(), VideoCommon::CacheType::All);
+    REQUIRE(rasterizer.flushes.size() == 1);
+    REQUIRE(rasterizer.flushes[0].addr == dev_base);
+    REQUIRE(rasterizer.flushes[0].size == read_out.size());
+    REQUIRE(read_out[0] == 1);
+    REQUIRE(read_out[big_page] == static_cast<u8>((big_page / small_page) + 1));
+
+    // 3) WriteBlock coalesces PrepareRegionWrite + InvalidateRegion and preserves pre/post ordering.
+    std::vector<u8> write_in(big_page + 4 * small_page, 0xA5);
+    rasterizer.ClearCalls();
+    memory.WriteBlock(va_contig, write_in.data(), write_in.size(), VideoCommon::CacheType::All);
+    REQUIRE(rasterizer.prepares.size() == 1);
+    REQUIRE(rasterizer.prepares[0].addr == dev_base);
+    REQUIRE(rasterizer.prepares[0].size == write_in.size());
+    REQUIRE(rasterizer.prepares[0].first_byte_observed == 1); // Strictly BEFORE guest DRAM write.
+    REQUIRE(rasterizer.invalidations.size() == 1);
+    REQUIRE(rasterizer.invalidations[0].addr == dev_base);
+    REQUIRE(rasterizer.invalidations[0].size == write_in.size());
+    REQUIRE(rasterizer.invalidations[0].first_byte_observed == 0xA5); // Strictly AFTER DRAM write.
+
+    // 4) Unmapped hole, physical gap, and aliased GPUVA pages must NOT coalesce.
+    constexpr GPUVAddr va_split = 0x3000'0000;
+    // Page 0: dev_base + 0x0000
+    // Page 1: dev_base + 0x1000 (contiguous with page 0 -> run 0 = 8 KiB)
+    // Page 2: UNMAPPED hole
+    // Page 3: dev_base + 0x2000 (adjacent DAddr to page 1, separated by hole -> run 1 = 4 KiB)
+    // Page 4: dev_base + 0x5000 (physical gap -> run 2 = 4 KiB)
+    // Page 5: dev_base + 0x5000 (aliased same DAddr -> run 3 = 4 KiB)
+    memory.Map(va_split + 0 * small_page, dev_base + 0 * small_page, 2 * small_page,
+               Tegra::PTEKind::PITCH, false);
+    memory.Map(va_split + 3 * small_page, dev_base + 2 * small_page, small_page,
+               Tegra::PTEKind::PITCH, false);
+    memory.Map(va_split + 4 * small_page, dev_base + 5 * small_page, small_page,
+               Tegra::PTEKind::PITCH, false);
+    memory.Map(va_split + 5 * small_page, dev_base + 5 * small_page, small_page,
+               Tegra::PTEKind::PITCH, false);
+
+    rasterizer.ClearCalls();
+    memory.FlushRegion(va_split, 6 * small_page, VideoCommon::CacheType::TextureCache);
+    REQUIRE(rasterizer.flushes.size() == 4);
+    REQUIRE(rasterizer.flushes[0].addr == dev_base + 0 * small_page);
+    REQUIRE(rasterizer.flushes[0].size == 2 * small_page);
+    REQUIRE(rasterizer.flushes[1].addr == dev_base + 2 * small_page);
+    REQUIRE(rasterizer.flushes[1].size == small_page);
+    REQUIRE(rasterizer.flushes[2].addr == dev_base + 5 * small_page);
+    REQUIRE(rasterizer.flushes[2].size == small_page);
+    REQUIRE(rasterizer.flushes[3].addr == dev_base + 5 * small_page);
+    REQUIRE(rasterizer.flushes[3].size == small_page);
+
+    rasterizer.ClearCalls();
+    memory.InvalidateRegion(va_split, 6 * small_page, VideoCommon::CacheType::BufferCache);
+    REQUIRE(rasterizer.invalidations.size() == 4);
+    REQUIRE(rasterizer.invalidations[0].size == 2 * small_page);
+    REQUIRE(rasterizer.invalidations[1].addr == dev_base + 2 * small_page);
+    REQUIRE(rasterizer.invalidations[2].addr == dev_base + 5 * small_page);
+    REQUIRE(rasterizer.invalidations[3].addr == dev_base + 5 * small_page);
+
+    // ReadBlock across hole + gap + alias: zeros the hole, reads exact bytes everywhere else.
+    std::memset(init_page.data(), 0x5C, small_page);
+    REQUIRE(device_memory.WriteKept(dev_base + 5 * small_page, init_page.data(), small_page));
+    std::vector<u8> split_read(6 * small_page, 0xFF);
+    rasterizer.ClearCalls();
+    memory.ReadBlock(va_split, split_read.data(), split_read.size(), VideoCommon::CacheType::All);
+    REQUIRE(rasterizer.flushes.size() == 4);
+    REQUIRE(split_read[0] == 0xA5);
+    REQUIRE(split_read[2 * small_page] == 0); // Unmapped hole must be zeroed.
+    REQUIRE(split_read[2 * small_page + small_page - 1] == 0);
+    REQUIRE(split_read[4 * small_page] == 0x5C);
+    REQUIRE(split_read[5 * small_page] == 0x5C);
+
+    // WriteBlock across hole + gap + alias: 4 coalesced prepares/invalidations, last alias wins.
+    std::vector<u8> split_write(6 * small_page, 0);
+    std::memset(split_write.data() + 0 * small_page, 0x11, 2 * small_page);
+    std::memset(split_write.data() + 2 * small_page, 0x22, small_page);
+    std::memset(split_write.data() + 3 * small_page, 0x33, small_page);
+    std::memset(split_write.data() + 4 * small_page, 0x44, small_page);
+    std::memset(split_write.data() + 5 * small_page, 0x55, small_page);
+    rasterizer.ClearCalls();
+    memory.WriteBlock(va_split, split_write.data(), split_write.size(),
+                      VideoCommon::CacheType::All);
+    REQUIRE(rasterizer.prepares.size() == 4);
+    REQUIRE(rasterizer.invalidations.size() == 4);
+    auto read_kept_byte = [&](DAddr addr) {
+        u8 v = 0;
+        REQUIRE(device_memory.ReadKept(addr, &v, sizeof(v)));
+        return v;
+    };
+    REQUIRE(read_kept_byte(dev_base + 0 * small_page) == 0x11);
+    REQUIRE(read_kept_byte(dev_base + 1 * small_page) == 0x11);
+    REQUIRE(read_kept_byte(dev_base + 2 * small_page) == 0x33);
+    REQUIRE(read_kept_byte(dev_base + 5 * small_page) == 0x55);
+
+    // WriteBlockUnsafe without render_unlend skips both PrepareRegionWrite and InvalidateRegion.
+    std::vector<u8> unsafe_write(2 * small_page, 0x6A);
+    rasterizer.ClearCalls();
+    memory.WriteBlockUnsafe(va_split, unsafe_write.data(), unsafe_write.size());
+    REQUIRE(rasterizer.prepares.empty());
+    REQUIRE(rasterizer.invalidations.empty());
+    REQUIRE(read_kept_byte(dev_base + 0 * small_page) == 0x6A);
+    REQUIRE(read_kept_byte(dev_base + 1 * small_page) == 0x6A);
+}
+
+TEST_CASE("MemoryManager notifies ModifyGPUMemory when Mapped pages change device address",
+          "[memory_manager]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    RecordingRasterizer rasterizer{device_memory};
+    constexpr u64 big_page_bits = 16;
+    constexpr u64 small_page = 0x1000;
+    constexpr u64 big_page = 1ULL << big_page_bits;
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, big_page_bits};
+    memory.BindRasterizer(&rasterizer);
+
+    constexpr DAddr sparse_dev = 0x1000'0000;
+    constexpr DAddr tile_dev = 0x2000'0000;
+    device_memory.KeepWrites(sparse_dev, 4 * big_page);
+    device_memory.KeepWrites(tile_dev, 2 * big_page);
+    std::vector<u8> tile_bytes(big_page, 0x7E);
+    REQUIRE(device_memory.WriteKept(tile_dev, tile_bytes.data(), tile_bytes.size()));
+
+    // Small-page path (Switch 2 lazy GPU-only sparse region + 64 KiB tile remap).
+    constexpr GPUVAddr va_small = 0x3000'0000;
+    rasterizer.ClearCalls();
+    memory.Map(va_small, sparse_dev, 4 * big_page, Tegra::PTEKind::PITCH, false);
+    REQUIRE(rasterizer.gpu_modifications.size() == 1);
+    REQUIRE(rasterizer.gpu_modifications[0].addr == va_small);
+    REQUIRE(rasterizer.gpu_modifications[0].size == 4 * big_page);
+
+    // Idempotent remap to the exact same device range must not spuriously invalidate.
+    rasterizer.ClearCalls();
+    memory.Map(va_small, sparse_dev, 4 * big_page, Tegra::PTEKind::PITCH, false);
+    REQUIRE(rasterizer.gpu_modifications.empty());
+
+    // Remapping one 64 KiB tile inside the already-mapped region must notify once for that tile.
+    rasterizer.ClearCalls();
+    memory.Map(va_small + big_page, tile_dev, big_page, Tegra::PTEKind::PITCH, false);
+    REQUIRE(rasterizer.gpu_modifications.size() == 1);
+    REQUIRE(rasterizer.gpu_modifications[0].addr == va_small + big_page);
+    REQUIRE(rasterizer.gpu_modifications[0].size == big_page);
+    REQUIRE_FALSE(memory.IsContinuousRange(va_small, 4 * big_page));
+
+    std::vector<u8> read_back(small_page, 0);
+    memory.ReadBlockUnsafe(va_small + big_page, read_back.data(), read_back.size());
+    REQUIRE(read_back[0] == 0x7E);
+
+    // Partial-overlap remap: leading and trailing pages keep their device address; only middle changes.
+    rasterizer.ClearCalls();
+    memory.Map(va_small + big_page - small_page, sparse_dev + big_page - small_page,
+               big_page + 2 * small_page, Tegra::PTEKind::PITCH, false);
+    REQUIRE(rasterizer.gpu_modifications.size() == 1);
+    REQUIRE(rasterizer.gpu_modifications[0].addr == va_small + big_page);
+    REQUIRE(rasterizer.gpu_modifications[0].size == big_page);
+    REQUIRE(memory.IsContinuousRange(va_small, 4 * big_page));
+
+    memory.ReadBlockUnsafe(va_small + big_page, read_back.data(), read_back.size());
+    REQUIRE(read_back[0] == 0);
+
+    // Big-page path: initial map, idempotent remap, changed remap, and partial-overlap remap.
+    constexpr GPUVAddr va_big = 0x4000'0000;
+    rasterizer.ClearCalls();
+    memory.Map(va_big, sparse_dev, 4 * big_page, Tegra::PTEKind::PITCH, true);
+    REQUIRE(rasterizer.gpu_modifications.size() == 1);
+    REQUIRE(rasterizer.gpu_modifications[0].addr == va_big);
+    REQUIRE(rasterizer.gpu_modifications[0].size == 4 * big_page);
+
+    rasterizer.ClearCalls();
+    memory.Map(va_big, sparse_dev, 4 * big_page, Tegra::PTEKind::PITCH, true);
+    REQUIRE(rasterizer.gpu_modifications.empty());
+
+    rasterizer.ClearCalls();
+    memory.Map(va_big + big_page, tile_dev, 2 * big_page, Tegra::PTEKind::PITCH, true);
+    REQUIRE(rasterizer.gpu_modifications.size() == 1);
+    REQUIRE(rasterizer.gpu_modifications[0].addr == va_big + big_page);
+    REQUIRE(rasterizer.gpu_modifications[0].size == 2 * big_page);
+
+    rasterizer.ClearCalls();
+    memory.Map(va_big, sparse_dev, 4 * big_page, Tegra::PTEKind::PITCH, true);
+    REQUIRE(rasterizer.gpu_modifications.size() == 1);
+    REQUIRE(rasterizer.gpu_modifications[0].addr == va_big + big_page);
+    REQUIRE(rasterizer.gpu_modifications[0].size == 2 * big_page);
 }

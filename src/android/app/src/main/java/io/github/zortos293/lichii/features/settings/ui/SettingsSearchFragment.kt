@@ -16,10 +16,11 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.divider.MaterialDividerItemDecoration
-import com.google.android.material.transition.MaterialSharedAxis
 import info.debatty.java.stringsimilarity.Cosine
+import io.github.zortos293.lichii.NativeLibrary
 import io.github.zortos293.lichii.R
 import io.github.zortos293.lichii.databinding.FragmentSettingsSearchBinding
+import io.github.zortos293.lichii.features.settings.model.IntSetting
 import io.github.zortos293.lichii.features.settings.model.view.SettingsItem
 import io.github.zortos293.lichii.utils.NativeConfig
 import io.github.zortos293.lichii.utils.ViewUtils.setVisible
@@ -36,10 +37,7 @@ class SettingsSearchFragment : Fragment() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enterTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
-        returnTransition = MaterialSharedAxis(MaterialSharedAxis.X, false)
-        reenterTransition = MaterialSharedAxis(MaterialSharedAxis.X, false)
-        exitTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
+        useSettingsMotion(savedInstanceState != null)
     }
 
     override fun onCreateView(
@@ -86,6 +84,10 @@ class SettingsSearchFragment : Fragment() {
                 search()
             }
         }
+        settingsViewModel.adapterItemChanged.collect(
+            viewLifecycleOwner,
+            resetState = { settingsViewModel.setAdapterItemChanged(-1) }
+        ) { if (it != -1) settingsAdapter?.notifyItemChanged(it) }
 
         search()
 
@@ -106,6 +108,8 @@ class SettingsSearchFragment : Fragment() {
             return
         }
 
+        val game = settingsViewModel.game
+        val editGlobal = game == null && !NativeLibrary.isRunning() && !NativeConfig.isPerGameConfigLoaded()
         val baseList = SettingsItem.settingsItems
         val similarityAlgorithm = if (searchTerm.length > 2) Cosine() else Cosine(1)
         val sortedList: List<SettingsItem> = baseList.mapNotNull { item ->
@@ -118,9 +122,14 @@ class SettingsSearchFragment : Fragment() {
             }
         }.sortedByDescending { it.first }.mapNotNull {
             val item = it.second.value
+            if (!item.available || (game != null && !item.setting.isSwitchable)) return@mapNotNull null
+            if (game != null && item.setting == IntSetting.RENDERER_RESOLUTION &&
+                NativeConfig.isResolutionScaleLocked(game.programId)
+            ) return@mapNotNull null
+            if (editGlobal) item.setting.global = true
             val pairedSettingKey = item.setting.pairedSettingKey
             val optionalSetting: SettingsItem? = if (pairedSettingKey.isNotEmpty()) {
-                val pairedSettingValue = NativeConfig.getBoolean(pairedSettingKey, false)
+                val pairedSettingValue = NativeConfig.getBoolean(pairedSettingKey, game == null)
                 if (pairedSettingValue) it.second.value else null
             } else {
                 it.second.value

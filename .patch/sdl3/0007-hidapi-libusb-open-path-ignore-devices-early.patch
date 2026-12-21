@@ -1,0 +1,28 @@
+From: Lichii
+Subject: [PATCH] hidapi: skip ignored devices in the libusb hid_open_path too
+
+hid_open_path() reads the active configuration of every USB device until one
+matches the path. SDL_hid_open_path() falls back to it whenever the platform
+backend can't open a path, such as a hidraw node the user may not open, so the
+walk reads each device's bConfigurationValue from sysfs. That read waits for
+the kernel's device lock, which a device in the middle of a reset or resume
+holds for seconds. Enumeration never returns devices HIDAPI_IGNORE_DEVICE
+rejects, so no path can match them: skip them before reading their descriptors,
+as enumeration does since 277d37b871d1ed1f9c98f68223ee0ac6f0fb32e2.
+---
+--- a/src/hidapi/libusb/hid.c
++++ b/src/hidapi/libusb/hid.c
+@@ -1637,6 +1637,13 @@
+ 		if (res < 0)
+ 			continue;
+ 
++#if defined(HIDAPI_IGNORE_DEVICE) && !defined(SDL_PLATFORM_MACOS)
++		/* Enumeration skips these devices, so none of them has a path to match */
++		if (HIDAPI_IGNORE_DEVICE(HID_API_BUS_USB, desc.idVendor, desc.idProduct, 0, 0, true, false)) {
++			continue;
++		}
++#endif
++
+ 		res = libusb_get_active_config_descriptor(usb_dev, &conf_desc);
+ 		if (res < 0)
+ 			libusb_get_config_descriptor(usb_dev, 0, &conf_desc);

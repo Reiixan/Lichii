@@ -184,13 +184,33 @@ Location Backup() {
     return {root, root / SwitchesFile};
 }
 
-// The settings files at a location; nullopt when one of them, or a folder of them, can't be read.
+// Whether the path exists; nullopt when that can't be told (fs::exists clears ec on "not found").
+std::optional<bool> Exists(const fs::path& path) {
+    std::error_code ec;
+    const bool exists = fs::exists(path, ec);
+    if (ec) {
+        LOG_ERROR(Config, "Could not check {}: {}", Common::FS::PathToUTF8String(path),
+                  ec.message());
+        return std::nullopt;
+    }
+    return exists;
+}
+
+// The settings files at a location; nullopt when one of them, or a folder of them, can't be read
+// or can't be told absent.
 std::optional<Files> ReadFiles(const Location& location) {
     Files files;
     std::error_code ec;
     for (const char* name : {GlobalFile, SwitchesFile}) {
         const auto path = location.PathOf(name);
-        if (path.empty() || !fs::exists(path, ec)) {
+        if (path.empty()) {
+            continue;
+        }
+        const auto exists = Exists(path);
+        if (!exists) {
+            return std::nullopt;
+        }
+        if (!*exists) {
             continue;
         }
         auto contents = ReadFile(path);
@@ -202,7 +222,11 @@ std::optional<Files> ReadFiles(const Location& location) {
     }
     for (const char* dir : FileDirs) {
         const auto folder = location.root / dir;
-        if (!fs::exists(folder, ec)) {
+        const auto exists = Exists(folder);
+        if (!exists) {
+            return std::nullopt;
+        }
+        if (!*exists) {
             continue;
         }
         fs::directory_iterator it{folder, ec};

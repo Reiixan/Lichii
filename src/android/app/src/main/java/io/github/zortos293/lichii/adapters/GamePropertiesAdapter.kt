@@ -7,145 +7,84 @@ package io.github.zortos293.lichii.adapters
 
 import android.view.LayoutInflater
 import android.view.ViewGroup
-import androidx.core.content.res.ResourcesCompat
+import android.widget.ImageButton
+import androidx.appcompat.widget.TooltipCompat
+import androidx.core.view.isVisible
 import androidx.lifecycle.LifecycleOwner
-import com.google.android.material.button.MaterialButton
+import androidx.lifecycle.lifecycleScope
 import io.github.zortos293.lichii.R
-import io.github.zortos293.lichii.databinding.CardInstallableIconBinding
-import io.github.zortos293.lichii.databinding.CardSimpleOutlinedBinding
+import io.github.zortos293.lichii.databinding.ItemGamePropertyBinding
 import io.github.zortos293.lichii.model.GameProperty
 import io.github.zortos293.lichii.model.InstallableProperty
 import io.github.zortos293.lichii.model.SubmenuProperty
-import io.github.zortos293.lichii.utils.ViewUtils.marquee
-import io.github.zortos293.lichii.utils.ViewUtils.setVisible
-import io.github.zortos293.lichii.utils.collect
 import io.github.zortos293.lichii.viewholder.AbstractViewHolder
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 class GamePropertiesAdapter(
     private val viewLifecycle: LifecycleOwner,
-    private var properties: List<GameProperty>
-) : AbstractListAdapter<GameProperty, AbstractViewHolder<GameProperty>>(properties) {
-    override fun onCreateViewHolder(
-        parent: ViewGroup,
-        viewType: Int
-    ): AbstractViewHolder<GameProperty> {
-        val inflater = LayoutInflater.from(parent.context)
-        return when (viewType) {
-            PropertyType.Submenu.ordinal -> {
-                SubmenuPropertyViewHolder(
-                    CardSimpleOutlinedBinding.inflate(
-                        inflater,
-                        parent,
-                        false
-                    )
-                )
-            }
+    properties: List<GameProperty>
+) : AbstractListAdapter<GameProperty, GamePropertiesAdapter.PropertyViewHolder>(properties) {
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = PropertyViewHolder(
+        ItemGamePropertyBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+    )
 
-            else -> InstallablePropertyViewHolder(
-                CardInstallableIconBinding.inflate(
-                    inflater,
-                    parent,
-                    false
-                )
-            )
-        }
+    override fun onViewRecycled(holder: PropertyViewHolder) {
+        holder.detailsJob?.cancel()
     }
 
-    override fun getItemViewType(position: Int): Int {
-        return when (properties[position]) {
-            is SubmenuProperty -> PropertyType.Submenu.ordinal
-            else -> PropertyType.Installable.ordinal
-        }
-    }
-
-    inner class SubmenuPropertyViewHolder(val binding: CardSimpleOutlinedBinding) :
+    inner class PropertyViewHolder(private val binding: ItemGamePropertyBinding) :
         AbstractViewHolder<GameProperty>(binding) {
-        override fun bind(model: GameProperty) {
-            val submenuProperty = model as SubmenuProperty
+        var detailsJob: Job? = null
+            private set
 
-            binding.root.setOnClickListener {
-                submenuProperty.action.invoke()
-            }
+        override fun bind(model: GameProperty) = with(binding) {
+            detailsJob?.cancel()
+            title.setText(model.titleId)
+            description.setText(model.descriptionId)
+            icon.setImageResource(model.iconId)
+            actions.removeAllViews()
+            details.isVisible = false
+            next.isVisible = model is SubmenuProperty
+            root.isFocusable = model is SubmenuProperty
 
-            binding.title.setText(submenuProperty.titleId)
-            binding.description.setText(submenuProperty.descriptionId)
-            binding.icon.setImageDrawable(
-                ResourcesCompat.getDrawable(
-                    binding.icon.context.resources,
-                    submenuProperty.iconId,
-                    binding.icon.context.theme
-                )
-            )
-
-            binding.details.marquee()
-            if (submenuProperty.details != null) {
-                binding.details.setVisible(true)
-                binding.details.text = submenuProperty.details.invoke()
-            } else if (submenuProperty.detailsFlow != null) {
-                binding.details.setVisible(true)
-                submenuProperty.detailsFlow.collect(viewLifecycle) { binding.details.text = it }
-            } else {
-                binding.details.setVisible(false)
-            }
-
-
-            val hasVisibleActions = submenuProperty.secondaryActions?.any { it.isShown } == true
-            binding.layoutSecondaryActions.removeAllViews()
-            binding.dividerSecondaryActions.setVisible(false)
-
-            if (hasVisibleActions) {
-                binding.layoutSecondaryActions.setVisible(true)
-
-                val visibleActions = submenuProperty.secondaryActions!!.filter { it.isShown }
-                val inflater = LayoutInflater.from(binding.root.context)
-                visibleActions.forEachIndexed { index, secondaryAction ->
-                    val button = inflater.inflate(
-                        R.layout.item_secondary_action_button,
-                        binding.layoutSecondaryActions,
-                        false
-                    ) as MaterialButton
-                    button.setIconResource(secondaryAction.iconId)
-                    button.text = ""
-                    button.contentDescription = binding.root.context
-                        .getString(secondaryAction.descriptionId)
-                    button.tooltipText = binding.root.context
-                        .getString(secondaryAction.descriptionId)
-                    if (index == visibleActions.lastIndex) {
-                        (button.layoutParams as ViewGroup.MarginLayoutParams).marginEnd = 0
+            when (model) {
+                is SubmenuProperty -> {
+                    root.setOnClickListener { model.action() }
+                    details.text = model.details?.invoke() ?: model.detailsFlow?.value
+                    details.isVisible = !details.text.isNullOrEmpty()
+                    model.detailsFlow?.let { flow ->
+                        detailsJob = viewLifecycle.lifecycleScope.launch {
+                            flow.collect {
+                                details.text = it
+                                details.isVisible = it.isNotEmpty()
+                            }
+                        }
                     }
-                    button.setOnClickListener { secondaryAction.action.invoke() }
-                    binding.layoutSecondaryActions.addView(button)
+                    model.secondaryActions?.filter { it.isShown }?.forEach {
+                        addAction(it.iconId, it.descriptionId, it.action)
+                    }
                 }
-            } else {
-                binding.layoutSecondaryActions.setVisible(false)
+
+                is InstallableProperty -> {
+                    root.setOnClickListener(null)
+                    root.isClickable = false
+                    model.install?.let { addAction(R.drawable.ic_import, R.string.string_import, it) }
+                    model.export?.let { addAction(R.drawable.ic_export, R.string.export, it) }
+                }
             }
+            actions.isVisible = actions.childCount > 0
         }
-    }
 
-    inner class InstallablePropertyViewHolder(val binding: CardInstallableIconBinding) :
-        AbstractViewHolder<GameProperty>(binding) {
-        override fun bind(model: GameProperty) {
-            val installableProperty = model as InstallableProperty
-
-            binding.title.setText(installableProperty.titleId)
-            binding.description.setText(installableProperty.descriptionId)
-            binding.icon.setImageDrawable(
-                ResourcesCompat.getDrawable(
-                    binding.icon.context.resources,
-                    installableProperty.iconId,
-                    binding.icon.context.theme
-                )
-            )
-
-            binding.buttonInstall.setVisible(installableProperty.install != null)
-            binding.buttonInstall.setOnClickListener { installableProperty.install?.invoke() }
-            binding.buttonExport.setVisible(installableProperty.export != null)
-            binding.buttonExport.setOnClickListener { installableProperty.export?.invoke() }
+        private fun addAction(icon: Int, label: Int, action: () -> Unit) {
+            val parent = binding.actions
+            val button = LayoutInflater.from(parent.context)
+                .inflate(R.layout.item_secondary_action_button, parent, false) as ImageButton
+            button.setImageResource(icon)
+            button.contentDescription = parent.context.getString(label)
+            TooltipCompat.setTooltipText(button, button.contentDescription)
+            button.setOnClickListener { action() }
+            parent.addView(button)
         }
-    }
-
-    enum class PropertyType {
-        Submenu,
-        Installable
     }
 }

@@ -395,13 +395,20 @@ TEST_CASE("Star Fox uniform U16 conversion rejects invalid uniform sources and o
         CHECK_FALSE(lowered);
         CHECK(lowered.instructions.empty());
     }
-    for (const u32 mode : {0x00101000U, 0x08109000U, 0x08100800U}) {
+    for (const u32 mode : {0x00101000U, 0x08109000U, 0x08104800U}) {
         auto instruction = CapturedI2F;
         instruction.words[2] = mode;
         const auto lowered = LowerToMaxwell(std::array{instruction, Exit});
         CHECK_FALSE(lowered);
         CHECK(lowered.instructions.empty());
     }
+    // A half destination from the same uniform source reads bits 75-76 as the conversion width.
+    auto half_destination = CapturedI2F;
+    half_destination.words[2] = 0x08100800U;
+    const auto lowered_half = LowerToMaxwell(std::array{half_destination, Exit});
+    INFO(lowered_half.error);
+    REQUIRE(static_cast<bool>(lowered_half));
+    CHECK(((lowered_half.instructions.front() >> 8) & 3) == 1);
     for (const u32 bit : {24U, 96U}) {
         auto instruction = CapturedI2F;
         SetBits(instruction, bit, 1, 1);
@@ -536,11 +543,22 @@ TEST_CASE("Star Fox array gather preserves layer coordinates components and spli
     }
 }
 
+TEST_CASE("Array gather depth comparison takes the reference from the second Rb register",
+          "[video_core][ampere][starfox_test10]") {
+    auto instruction = CapturedGather;
+    SetBits(instruction, 78, 1, 1);
+    const auto lowered = LowerToMaxwell(std::array{instruction, Exit});
+    REQUIRE(lowered);
+    REQUIRE(lowered.instructions.size() >= 5);
+    CHECK(((lowered.instructions[3] >> 20) & 0xff) == CapturedGather.Bits(32, 8) + 1);
+    CHECK(((lowered.instructions[4] >> 50) & 1) == 1);
+}
+
 TEST_CASE("Star Fox array gather rejects unsupported modes and scratch crossings",
           "[video_core][ampere][starfox_test10]") {
     for (const auto change : std::array{
              std::array{60U, 1U, 0U}, std::array{61U, 3U, 7U}, std::array{76U, 2U, 1U},
-             std::array{76U, 2U, 2U}, std::array{78U, 1U, 1U}, std::array{79U, 1U, 1U},
+             std::array{76U, 2U, 2U}, std::array{79U, 1U, 1U},
              std::array{80U, 1U, 1U}, std::array{81U, 3U, 0U}, std::array{72U, 4U, 3U},
              std::array{24U, 8U, 245U}, std::array{32U, 8U, 255U}, std::array{64U, 8U, 245U},
              std::array{64U, 8U, 28U}, std::array{0U, 12U, 0xf63U}}) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <bit>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -41,7 +42,7 @@ struct SurfaceTranslation {
     IR::Block block{pool};
     Shader::Maxwell::TranslatorVisitor visitor{env, block};
 
-    void CheckStore(u64 instruction, unsigned components) {
+    void CheckStore(u64 instruction, unsigned mask) {
         REQUIRE_NOTHROW(visitor.SUST(instruction));
         const auto& store{block.back()};
         REQUIRE(store.GetOpcode() == IR::Opcode::BoundImageWrite);
@@ -53,13 +54,15 @@ struct SurfaceTranslation {
         const auto* color{store.Arg(2).Inst()};
         REQUIRE(color->GetOpcode() == IR::Opcode::CompositeConstructU32x4);
         const auto data_reg{static_cast<IR::Reg>(instruction & 255)};
+        unsigned source{};
         for (unsigned component = 0; component < 4; ++component) {
             CAPTURE(component);
             const auto value{color->Arg(component)};
-            if (component < components) {
+            if (((mask >> component) & 1) != 0) {
                 REQUIRE_FALSE(value.IsImmediate());
                 REQUIRE(value.Inst()->GetOpcode() == IR::Opcode::GetRegister);
-                CHECK(value.Inst()->Arg(0).Reg() == data_reg + static_cast<int>(component));
+                CHECK(value.Inst()->Arg(0).Reg() == data_reg + static_cast<int>(source));
+                ++source;
             } else {
                 REQUIRE(value.IsImmediate());
                 CHECK(value.U32() == 0);
@@ -84,7 +87,7 @@ struct SurfaceTranslation {
             }
         }
         CHECK(stores == 1);
-        CHECK(register_reads == components + 2);
+        CHECK(register_reads == static_cast<unsigned>(std::popcount(mask)) + 2);
     }
 };
 } // namespace
@@ -96,11 +99,21 @@ TEST_CASE("SUST.P lowers PTX-sized vectors without reading omitted channels",
         0xeb28054600370402ULL,
         0xeb28056600f70204ULL,
     };
-    constexpr std::array components{1U, 2U, 4U};
     for (size_t index = 0; index < instructions.size(); ++index) {
         CAPTURE(index);
         SurfaceTranslation translation;
-        translation.CheckStore(instructions[index], components[index]);
+        translation.CheckStore(instructions[index],
+                               static_cast<unsigned>((instructions[index] >> 20) & 15));
+    }
+}
+
+TEST_CASE("SUST.P places the channels selected by any non-empty mask",
+          "[video_core][fast_fusion_surface_store]") {
+    for (u64 mask = 1; mask < 16; ++mask) {
+        CAPTURE(mask);
+        SurfaceTranslation translation;
+        const u64 instruction{(0xeb28053600170200ULL & ~(u64{15} << 20)) | (mask << 20)};
+        translation.CheckStore(instruction, static_cast<unsigned>(mask));
     }
 }
 
@@ -112,25 +125,16 @@ TEST_CASE("Partial SUST.P reads only its declared source register footprint",
     }
     SECTION("Pair source at R252") {
         SurfaceTranslation translation;
-        translation.CheckStore(0xeb280546003704fcULL, 2);
+        translation.CheckStore(0xeb280546003704fcULL, 3);
     }
 }
 
-TEST_CASE("SUST.P rejects masks not established by PTX scalar or vector stores",
-          "[video_core][fast_fusion_surface_store]") {
-    for (u64 mask = 0; mask < 16; ++mask) {
-        if (mask == 1 || mask == 3 || mask == 15) {
-            continue;
-        }
-        CAPTURE(mask);
-        SurfaceTranslation translation;
-        const u64 instruction{(0xeb28053600170200ULL & ~(u64{15} << 20)) | (mask << 20)};
-        REQUIRE_THROWS_AS(translation.visitor.SUST(instruction), Shader::NotImplementedException);
-        for (const auto& inst : translation.block) {
-            CHECK(inst.GetOpcode() != IR::Opcode::BoundImageWrite);
-            CHECK(inst.GetOpcode() != IR::Opcode::BindlessImageWrite);
-            CHECK(inst.GetOpcode() != IR::Opcode::BoundImageRead);
-            CHECK(inst.GetOpcode() != IR::Opcode::BindlessImageRead);
-        }
+TEST_CASE("SUST.P rejects an empty mask", "[video_core][fast_fusion_surface_store]") {
+    SurfaceTranslation translation;
+    const u64 instruction{0xeb28053600170200ULL & ~(u64{15} << 20)};
+    REQUIRE_THROWS_AS(translation.visitor.SUST(instruction), Shader::NotImplementedException);
+    for (const auto& inst : translation.block) {
+        CHECK(inst.GetOpcode() != IR::Opcode::BoundImageWrite);
+        CHECK(inst.GetOpcode() != IR::Opcode::BindlessImageWrite);
     }
 }

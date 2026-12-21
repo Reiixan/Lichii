@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">هەنگاوی %1$d لە %2$d</string>
+    <string name="panorama_setup_welcome">بەخێربێیت بۆ Lichii</string>
+    <string name="panorama_setup_welcome_body">ئێستا یارییەکانت زیاد بکە یان دواتر لە ڕێکخستنەکان کتێبخانەکەت ئامادە بکە.</string>
+    <string name="panorama_setup_notifications">ئارەزوومەندانەیە. بۆ گەڕانەوە بۆ یارییەکەت لە ئاگادارکردنەوەکە بدە.</string>
+    <string name="panorama_setup_notifications_on">چالاکە</string>
+    <string name="panorama_setup_files">پەڕگەکانی یاری</string>
+    <string name="panorama_setup_files_body">بوخچەی یارییەکانت هەڵبژێرە و پەڕگە پێویستەکان هاوردە بکە.</string>
+    <string name="panorama_setup_firmware">هەندێک یاری پێویستیان بە فیرموێر بە شێوەی ZIP هەیە.</string>
+    <string name="panorama_setup_games">شوێنی گەڕان بەدوای یارییەکاندا هەڵبژێرە.</string>
+    <string name="panorama_setup_scaling">ئارەزوومەندانەیە. بۆ دروستکردنی فرەیم Lossless.dll زیاد بکە.</string>
+    <string name="panorama_setup_ready">هەموو شتێک ئامادەیە</string>
+    <string name="panorama_setup_ready_body">هەر کاتێک لە ڕێکخستنەکان دەتوانیت بوخچە زیاد بکەیت و پەڕگەکانت بەڕێوە ببەیت.</string>
+    <string name="panorama_setup_open">کردنەوەی کتێبخانە</string>
+</resources>

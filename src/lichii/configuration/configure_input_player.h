@@ -30,6 +30,7 @@ class InputProfiles;
 
 namespace InputCommon {
 class InputSubsystem;
+struct JoyCon2LinkBindings;
 }
 
 namespace InputCommon::Polling {
@@ -86,8 +87,21 @@ public:
     /// Update the input devices combobox.
     void UpdateInputDeviceCombobox();
 
+    bool CanSelectDirectJoyCon(int pad) const;
+    void SelectDirectJoyCon(int pad);
+    bool UsesDirectJoyCon() const;
+
+    /// For a JoyCon2Link Direct Join or Split: this player's bindings, the default bindings of
+    /// the Direct device for its current layout, and keeping the bindings of 'previous' that read
+    /// Direct hand 'hand' (-1 = either) and differ from 'defaults'.
+    InputCommon::JoyCon2LinkBindings CurrentBindings() const;
+    InputCommon::JoyCon2LinkBindings DirectLayoutDefaults() const;
+    void KeepCustomDirectBindings(const InputCommon::JoyCon2LinkBindings& previous,
+                                  const InputCommon::JoyCon2LinkBindings& defaults, int hand);
+
     /// Updates the list of controller profiles.
     void UpdateInputProfiles();
+    void SetBindingListVisible(bool visible);
 
     /// Restore all buttons to their default values.
     void RestoreDefaults();
@@ -99,6 +113,7 @@ public:
     QString DeviceName() const;
 
 signals:
+    void BindingsChanged();
     /// Emitted when this controller is (dis)connected by the user.
     void Connected(bool connected);
     /// Emitted when the Handheld mode is selected (undocked with dual joycons attached).
@@ -155,6 +170,7 @@ private:
 
     /// Update UI to reflect current configuration.
     void UpdateUI();
+    int DirectJoyConDeviceIndex(int pad) const;
 
     /// Puts the right column beside the controller, or under the left one when the page is narrow.
     void ArrangeColumns();
@@ -223,6 +239,7 @@ private:
 
     /// The binding that waits for input while input_setter is set.
     InputBindingButton* waiting_button{};
+    QWidget* binding_list = nullptr;
 
     /// Whether ArrangeColumns stacked the side columns, once it has run.
     std::optional<bool> narrow_columns;

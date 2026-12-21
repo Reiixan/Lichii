@@ -200,7 +200,9 @@ void FrontendAppletHolder::SetDefaultAppletsIfMissing() {
     }
 
     if (frontend.profile_select == nullptr) {
-        frontend.profile_select = std::make_unique<Core::Frontend::DefaultProfileSelectApplet>();
+        frontend.profile_select =
+            std::make_unique<Core::Frontend::DefaultProfileSelectApplet>(
+                system.GetProfileManager());
     }
 
     if (frontend.software_keyboard == nullptr) {

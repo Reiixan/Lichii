@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Шаг %1$d из %2$d</string>
+    <string name="panorama_setup_welcome">Добро пожаловать в Lichii</string>
+    <string name="panorama_setup_welcome_body">Добавьте игры сейчас или настройте библиотеку позже в настройках.</string>
+    <string name="panorama_setup_notifications">Необязательно. Нажмите на уведомление, чтобы вернуться в игру.</string>
+    <string name="panorama_setup_notifications_on">Включены</string>
+    <string name="panorama_setup_files">Файлы игр</string>
+    <string name="panorama_setup_files_body">Выберите папку с играми и импортируйте необходимые файлы.</string>
+    <string name="panorama_setup_firmware">Для некоторых игр нужна прошивка в архиве ZIP.</string>
+    <string name="panorama_setup_games">Выберите, где искать игры.</string>
+    <string name="panorama_setup_scaling">Необязательно. Добавьте Lossless.dll для генерации кадров.</string>
+    <string name="panorama_setup_ready">Всё готово</string>
+    <string name="panorama_setup_ready_body">Добавлять папки и управлять файлами можно в любой момент в настройках.</string>
+    <string name="panorama_setup_open">Открыть библиотеку</string>
+</resources>

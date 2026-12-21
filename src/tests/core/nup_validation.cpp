@@ -5,6 +5,8 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -137,6 +139,77 @@ TEST_CASE("NUP ignores optional metadata with wrapping bounds", "[nup][nup-valid
     REQUIRE(container.GetPackages().size() == 1);
     CHECK(container.GetPackages()[0].meta_offset == 0);
     CHECK(container.GetPackages()[0].meta_size == 0);
+}
+
+TEST_CASE("NUP metadata keeps display versions separate from titles", "[nup][nup-validation]") {
+    NupFixture fixture;
+    auto& bytes = fixture.bytes;
+    const auto start = bytes.size();
+    const auto record = [&](u16 type, std::string_view value) {
+        const auto offset = bytes.size();
+        bytes.resize(offset + 8);
+        Put(bytes, offset, type, 2);
+        Put(bytes, offset + 4, value.size(), 4);
+        bytes.insert(bytes.end(), value.begin(), value.end());
+    };
+    constexpr std::string_view title = "Synthetic adventure";
+    SECTION("zero-based packer") {
+        record(0, "META");
+        record(3, "1.2.3");
+        record(4, title);
+        record(5, "Publisher");
+    }
+    SECTION("shifted update without program metadata") {
+        record(3, "1.2.3");
+        record(4, title);
+        record(7, "update dump");
+    }
+    SECTION("spec numbering with a build ID") {
+        record(4, "1.2.3");
+        record(5, title);
+        record(7, "0123456789abcdef0123456789abcdef");
+    }
+    SECTION("unknown tag zero without control data") {
+        record(0, "vendor data");
+        record(4, "1.2.3");
+        record(5, title);
+    }
+    SECTION("a truncated binary build ID is not a source name") {
+        record(4, "1.2.3");
+        record(5, title);
+        record(7, std::string(20, '\xFF'));
+    }
+    SECTION("shifted control without a marker") {
+        record(1, std::string(0x4000, '\0'));
+        record(3, "1.2.3");
+        record(4, title);
+    }
+    SECTION("shifted icon without a marker") {
+        record(2, "\xFF\xD8");
+        record(3, "1.2.3");
+        record(4, title);
+    }
+    SECTION("spec control takes precedence over an unregistered tag") {
+        record(0, "vendor data");
+        record(2, std::string(0x4000, '\0'));
+        record(4, "1.2.3");
+        record(5, title);
+    }
+    SECTION("spec icon takes precedence over a nonstandard build ID") {
+        record(3, "\x89PNG");
+        record(4, "1.2.3");
+        record(5, title);
+        record(7, "short");
+    }
+    Put(bytes, PackageOffset + 0x20, start);
+    Put(bytes, PackageOffset + 0x28, bytes.size() - start, 4);
+    Put(bytes, 0x40, bytes.size());
+    fixture.UpdateHash();
+    auto container = fixture.Parse();
+    REQUIRE(container.GetStatus() == Loader::ResultStatus::Success);
+    const auto& package = container.GetPackages().front();
+    CHECK(package.display_version == "1.2.3");
+    CHECK(package.title_name == title);
 }
 
 TEST_CASE("NUP rejects directory cycles", "[nup][nup-validation]") {

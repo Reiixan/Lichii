@@ -80,8 +80,14 @@ jobs:
       - name: Test the nightly check and publish scripts against a fake gh
         run: python3 -B tools/ci/test_nightly.py
 
+      - name: Test release display labels
+        run: python3 -B tools/ci/test_build_label.py
+
       - name: Test CMake feature probe cache extractor
         run: python3 -B tools/ci/test_cmake_probe_cache.py
+
+      - name: Test macOS DMG creation retries against a fake hdiutil
+        run: python3 -B tools/ci/test_create_dmg.py
 
       - name: Restore apt packages
         id: apt-cache
@@ -105,12 +111,15 @@ jobs:
             autoconf gcc-13 g++-13 git glslang-tools libglu1-mesa-dev libegl-dev \
             libdbus-1-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
             libpulse-dev libtool libudev-dev libxkbcommon-x11-0 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             mesa-common-dev mold nasm ninja-build \
             libavfilter-dev libavcodec-dev libswscale-dev pkg-config zlib1g-dev \
             libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
             libopus-dev libasound2-dev ccache mesa-vulkan-drivers \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
-            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
+            libdecor-0-dev libdrm-dev libgbm-dev libgles-dev libibus-1.0-dev \
+            libjack-jackd2-dev libpipewire-0.3-dev libsndio-dev libx11-xcb-dev
           cmake --version
 
       - name: Drop superseded apt packages
@@ -209,6 +218,7 @@ jobs:
             -DENABLE_WERROR=ON \
             -DBUILD_TESTING=ON \
             -DLICHII_TESTS=ON \
+            -DDYNARMIC_TESTS=ON \
             -DENABLE_QT=ON \
             -DENABLE_QT_TRANSLATION=ON \
             -DLICHII_CMD=ON \
@@ -243,6 +253,7 @@ jobs:
           ccache --zero-stats
           start=$(date +%s)
           cmake --build build --parallel "$(nproc)"
+          test -x build/bin/renhdrum_tests
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
@@ -295,7 +306,8 @@ jobs:
         run: |
           tools/ci/prune-caches.sh '^gcc13-qt683-${{ runner.os }}-' 'gcc13-qt683-${{ runner.os }}-${{ github.sha }}'
           tools/ci/prune-caches.sh '^apt-build-check-linux-v[0-9]+-' '${{ steps.apt-cache.outputs.cache-primary-key }}'
-          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-build-check-linux-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          img_re=$(printf '%s' '${{ steps.runner-env.outputs.image_version }}' | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+          tools/ci/prune-caches.sh "^cmake-probes-v[0-9]+-build-check-linux-${img_re}-" '${{ steps.probe-cache.outputs.cache-primary-key }}'
 
   linux-arm64-nce:
     name: Linux ARM64 NCE build and synthetic guests
@@ -325,7 +337,11 @@ jobs:
             autoconf g++-13 git glslang-tools libpulse-dev libtool libudev-dev \
             mold ninja-build libavfilter-dev libavcodec-dev libswscale-dev pkg-config \
             zlib1g-dev libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
-            libopus-dev libasound2-dev ccache
+            libopus-dev libasound2-dev ccache \
+            libdbus-1-dev libdecor-0-dev libdrm-dev libegl-dev libgbm-dev libgles-dev libibus-1.0-dev \
+            libjack-jackd2-dev libpipewire-0.3-dev libsndio-dev libwayland-dev libx11-dev libx11-xcb-dev \
+            libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxkbcommon-dev libxrandr-dev libxss-dev \
+            libxtst-dev
           cmake --version
 
       - name: Restore ARM64 dependencies and compiler objects
@@ -591,6 +607,7 @@ jobs:
             -DENABLE_WERROR=ON \
             -DBUILD_TESTING=ON \
             -DLICHII_TESTS=ON \
+            -DDYNARMIC_TESTS=ON \
             -DENABLE_QT=ON \
             -DENABLE_QT_TRANSLATION=ON \
             -DLICHII_CMD=ON \
@@ -625,6 +642,7 @@ jobs:
           ccache --zero-stats
           start=$(date +%s)
           cmake --build build --parallel
+          test -f build/bin/renhdrum_tests.exe
           ccache --show-stats -v
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
@@ -669,5 +687,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tools/ci/prune-caches.sh '^clang-cl-ccache-qt683-${{ runner.os }}-' 'clang-cl-ccache-qt683-${{ runner.os }}-${{ github.sha }}'
-          tools/ci/prune-caches.sh '^cmake-probes-v[0-9]+-build-check-windows-' '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          img_re=$(printf '%s' '${{ steps.runner-env.outputs.image_version }}' | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+          tools/ci/prune-caches.sh "^cmake-probes-v[0-9]+-build-check-windows-${img_re}-" '${{ steps.probe-cache.outputs.cache-primary-key }}'
           tools/ci/prune-caches.sh '^llvm-win64-v[0-9]+-' '${{ steps.llvm-cache.outputs.cache-primary-key }}'

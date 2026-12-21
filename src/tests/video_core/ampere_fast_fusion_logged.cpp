@@ -1908,9 +1908,12 @@ TEST_CASE("Fast Fusion logged opcode support keeps nearby unsupported modes reje
     reject(CapturedHalfConversion, 15);
     reject(CapturedHalfFloor, 9);
     reject(CapturedHalfFloor, 12);
-    reject(CapturedIntegerHalf, 10);
     reject(CapturedIntegerHalf, 14);
-    reject(CapturedFloatUp, 15);
+    // Bits 75-76 are the destination width: I2F.F16.U32 is the same conversion as the S32 one.
+    auto integer_half = CapturedIntegerHalf;
+    integer_half.words[2] ^= 1U << 10;
+    CHECK(static_cast<bool>(LowerToMaxwell(std::array{integer_half, Exit})));
+    reject(CapturedFloatUp, 14);
     for (const auto instruction : {CapturedHalfTrunc, CapturedHalfRound}) {
         reject(instruction, 13);
         reject(instruction, 16);

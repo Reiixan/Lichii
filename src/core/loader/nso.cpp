@@ -8,6 +8,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -26,9 +27,11 @@
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/hle/kernel/code_set.h"
+#include "core/hle/kernel/k_memory_manager.h"
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/hle/kernel/kernel.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
 
@@ -74,7 +77,11 @@ FileType AppLoader_NSO::IdentifyType(const FileSys::VirtualFile& in_file) {
     return FileType::NSO;
 }
 
-std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::System& system, const FileSys::VfsFile& nso_file, VAddr load_base, bool should_pass_arguments, bool load_into_process, std::optional<FileSys::PatchManager> pm, std::vector<Core::NCE::Patcher>* patches, s32 patch_index) {
+std::optional<VAddr> AppLoader_NSO::LoadModule(
+    Kernel::KProcess& process, Core::System& system, const FileSys::VfsFile& nso_file,
+    VAddr load_base, bool should_pass_arguments, bool load_into_process,
+    std::optional<FileSys::PatchManager> pm, std::vector<Core::NCE::Patcher>* patches,
+    s32 patch_index, std::string_view module) {
     if (nso_file.GetSize() < sizeof(NSOHeader))
         return std::nullopt;
     NSOHeader nso_header{};
@@ -100,26 +107,74 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         return 0;
     }();
 
+    // Each segment is read from the file at the offset and size its header gives, and must lie
+    // inside the file; a raw one is copied from those bytes, and an LZ4 one must decompress to
+    // exactly its size, which LZ4 cannot make larger than 255 times the bytes it reads. All of it
+    // is checked from the header, in 64-bit arithmetic, before anything is allocated: the loader
+    // used to allocate the image and buffers for the largest segment and stored size first, so a
+    // damaged or crafted .nso could make it allocate gigabytes before finding the file too short.
     // The image ends where the furthest segment ends. The header gives the segments in order, but
     // it comes from the file: sizing the image by the last one let an earlier segment be copied
     // past its end.
+    constexpr u64 MaxLz4Expansion = 255;
+    const u64 file_size = nso_file.GetSize();
     u64 segments_end = 0;
     for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
         const auto& segment = nso_header.segments[i];
-        segments_end = std::max<u64>(segments_end, u64{segment.location} + segment.size);
-        // A stored segment is copied from the bytes read for it.
-        if (!nso_header.IsSegmentCompressed(i) &&
-            segment.size > nso_header.segments_compressed_size[i]) {
-            LOG_ERROR(Loader, "{}: stored segment {} is larger than its data", nso_file.GetName(),
+        const u64 stored = nso_header.segments_compressed_size[i];
+        // A segment with no stored bytes reads nothing, wherever its offset points.
+        if (stored != 0 && u64{segment.offset} + stored > file_size) {
+            LOG_ERROR(Loader, "{}: segment {} is past the end of the file", nso_file.GetName(),
                       i);
             return std::nullopt;
         }
+        segments_end = std::max<u64>(segments_end, u64{segment.location} + segment.size);
+        const bool compressed = nso_header.IsSegmentCompressed(i);
+        // The console's loader refuses a segment, or a compressed one's stored bytes, larger than
+        // INT32_MAX (Atmosphere's ldr, LoadAutoLoadModuleSegment); this does the same, a deliberate
+        // tightening: a raw segment that large, or a ZBIC one with a small stream, used to load.
+        // An LZ4 one never could: its decompressor counts in int.
+        constexpr u64 MaxSegmentSize = std::numeric_limits<s32>::max();
+        if (segment.size > MaxSegmentSize || (compressed && stored > MaxSegmentSize)) {
+            LOG_ERROR(Loader, "{}: segment {} is larger than the console loads",
+                      nso_file.GetName(), i);
+            return std::nullopt;
+        }
+        if (!compressed) {
+            // A stored segment is copied from the bytes read for it.
+            if (segment.size > stored) {
+                LOG_ERROR(Loader, "{}: stored segment {} is larger than its data",
+                          nso_file.GetName(), i);
+                return std::nullopt;
+            }
+        } else if (!nso_header.IsZBICCompressed() && segment.size > stored * MaxLz4Expansion) {
+            LOG_ERROR(Loader, "{}: segment {} is larger than its compressed data can hold",
+                      nso_file.GetName(), i);
+            return std::nullopt;
+        }
     }
-    // The whole image, the argument block and .bss included, is sized and aligned in u32 below:
-    // check its extent in 64 bits before allocating, so a segment near the top of the address
-    // space can neither wrap that arithmetic nor ask for gigabytes.
-    const bool pass_arguments =
-        should_pass_arguments && !Settings::values.program_args.GetValue().empty();
+    // One copy, taken once: the setting can be assigned from the UI thread while this runs, and
+    // the block is sized from the same bytes it is filled with.
+    const std::string arg_data = Settings::values.program_args.GetValue();
+    // Sized as the console's loader sizes it, which also refuses longer arguments: the block,
+    // its header included, then always holds them, and libnx has the room it needs after them
+    // to split them into argv. Longer arguments are left out rather than cut, which could fall
+    // inside one and change what the program gets: it starts with an empty argv. The setting
+    // applies to every title, so refusing to load would make each one fail.
+    const bool arguments_fit = arg_data.size() < NSO_ARGUMENT_BUFFER_SIZE;
+    if (should_pass_arguments && !arguments_fit) {
+        LOG_ERROR(Loader,
+                  "{}: starting without its program arguments: they are {:#x} bytes, the console "
+                  "accepts less than {:#x}",
+                  nso_file.GetName(), arg_data.size(), NSO_ARGUMENT_BUFFER_SIZE);
+    }
+    const bool pass_arguments = should_pass_arguments && !arg_data.empty() && arguments_fit;
+    const u32 argument_block_size =
+        pass_arguments
+            ? static_cast<u32>(Common::AlignUp(2 * sizeof(u32) + 2 * arg_data.size() +
+                                                   NSO_ARGUMENT_BUFFER_SIZE,
+                                               Core::Memory::LICHII_PAGESIZE))
+            : 0;
     // A Split or PostData patch appends its section after the image when it is copied in, and
     // the image size is narrowed to u32 after that: count the section too.
     const size_t post_patch_size = [&]() -> size_t {
@@ -134,8 +189,11 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
 #endif
         return 0;
     }();
+    // The whole image, the argument block and .bss included, is sized and aligned in u32 below:
+    // check its extent in 64 bits before allocating, so a segment near the top of the address
+    // space can neither wrap that arithmetic nor ask for gigabytes.
     const u64 aligned_extent =
-        (u64{module_start} + segments_end + (pass_arguments ? NSO_ARGUMENT_DATA_ALLOCATION_SIZE : 0) +
+        (u64{module_start} + segments_end + argument_block_size +
          nso_header.segments[2].bss_size + Core::Memory::LICHII_PAGEMASK) &
         ~u64{Core::Memory::LICHII_PAGEMASK};
     const u64 image_extent = aligned_extent + post_patch_size;
@@ -144,87 +202,126 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                   image_extent);
         return std::nullopt;
     }
-    // Build program image directly in codeset memory :)
+    // Nor more than the memory of the largest pool a process can be created in: the metadata,
+    // which picks the pool, is applied once every module's size is known. Every caller loads
+    // modules into a kernel it has initialized.
+    u64 largest_pool = 0;
+    for (const auto pool :
+         {Kernel::KMemoryManager::Pool::Application, Kernel::KMemoryManager::Pool::Applet,
+          Kernel::KMemoryManager::Pool::System, Kernel::KMemoryManager::Pool::SystemNonSecure}) {
+        largest_pool = std::max<u64>(largest_pool, system.Kernel().MemoryManager().GetSize(pool));
+    }
+    if (image_extent > largest_pool) {
+        LOG_ERROR(Loader, "{}: needs a {:#x} byte image, which no process can hold",
+                  nso_file.GetName(), image_extent);
+        return std::nullopt;
+    }
+    // The console's loader refuses an NSO whose segments are not laid out as a linker lays out a
+    // module (Atmosphere's ldr, CheckAutoLoad): each one starts on a page, .text at 0, and .text,
+    // .rodata and .data come in that order without overlapping. Gaps between them are allowed
+    // and stay zero. This does the same, a deliberate tightening: such a layout used to load, and
+    // a crafted one could place a segment far out and make the image as large as the checks above
+    // allow.
+    const auto& text_segment = nso_header.segments[0];
+    const auto& rodata_segment = nso_header.segments[1];
+    const auto& data_segment = nso_header.segments[2];
+    const bool page_aligned = std::all_of(
+        nso_header.segments.begin(), nso_header.segments.end(), [](const NSOSegmentHeader& s) {
+            return (s.location & Core::Memory::LICHII_PAGEMASK) == 0;
+        });
+    if (!page_aligned || text_segment.location != 0 ||
+        u64{text_segment.location} + text_segment.size > rodata_segment.location ||
+        u64{rodata_segment.location} + rodata_segment.size > data_segment.location) {
+        LOG_ERROR(Loader, "{}: segments are not laid out as the console loads them",
+                  nso_file.GetName());
+        return std::nullopt;
+    }
     Kernel::CodeSet codeset;
+    // The image grows in place below, the argument block, .bss and a patch section appended, up
+    // to the extent checked above: reserved now, as growing a vector past its capacity doubles
+    // it, and an image near the largest pool asked for twice that.
+    codeset.memory.reserve(static_cast<size_t>(image_extent));
     codeset.memory.resize(module_start + segments_end);
-    {
-        std::vector<u8> compressed_data(*std::ranges::max_element(nso_header.segments_compressed_size));
-        std::vector<u8> decompressed_size(std::ranges::max_element(nso_header.segments, [](auto const& a, auto const& b) {
-            return a.size < b.size;
-        })->size);
-        for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
-            // A short read would leave the previous segment's bytes in the buffer, as below.
-            if (nso_file.Read(compressed_data.data(), nso_header.segments_compressed_size[i],
-                              nso_header.segments[i].offset) !=
-                nso_header.segments_compressed_size[i]) {
-                LOG_ERROR(Loader, "{}: segment {} is past the end of the file", nso_file.GetName(),
+    // Each segment is read inside this loop, from extents the header checks found inside the
+    // file: a raw one straight into the image, a compressed one's stored bytes into one buffer,
+    // left uninitialized, as large as the largest of them, which the file bounds. A ZBIC segment
+    // may decompress to fewer bytes than its size, the rest left zero, as the loader always took,
+    // so its size is bounded only by the image.
+    u64 largest_stored = 0;
+    for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
+        if (nso_header.IsSegmentCompressed(i)) {
+            largest_stored = std::max<u64>(largest_stored, nso_header.segments_compressed_size[i]);
+        }
+    }
+    const auto stored_buffer =
+        std::make_unique_for_overwrite<u8[]>(static_cast<size_t>(largest_stored));
+    for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
+        const auto& segment = nso_header.segments[i];
+        const std::span<u8> target{codeset.memory.data() + module_start + segment.location,
+                                   segment.size};
+        // Only a compressed segment's stored bytes go through the buffer.
+        const std::span<u8> stored{stored_buffer.get(), nso_header.IsSegmentCompressed(i)
+                                                            ? nso_header.segments_compressed_size[i]
+                                                            : 0};
+        const auto read = [&](std::span<u8> into) {
+            // An empty one has nothing to read.
+            if (!into.empty() &&
+                nso_file.Read(into.data(), into.size(), segment.offset) != into.size()) {
+                LOG_ERROR(Loader, "{}: short read of segment {}", nso_file.GetName(), i);
+                return false;
+            }
+            return true;
+        };
+        if (!nso_header.IsSegmentCompressed(i)) {
+            if (!read(target)) {
+                return std::nullopt;
+            }
+        } else if (nso_header.IsZBICCompressed()) {
+            if (!read(stored)) {
+                return std::nullopt;
+            }
+            const int r = Common::Compression::DecompressDataZBIC(target, stored);
+            // A failed segment would boot a corrupt image that hangs without presenting; refuse
+            // to load instead.
+            if (r <= 0) {
+                LOG_ERROR(Loader, "{}: segment {} failed ZBIC decompression", nso_file.GetName(),
                           i);
                 return std::nullopt;
             }
-            if (nso_header.IsSegmentCompressed(i)) {
-                const u32 segment_size = nso_header.segments[i].size;
-                if (nso_header.IsZBICCompressed()) {
-                    // ZBIC compression
-                    const int r = Common::Compression::DecompressDataZBIC(
-                        std::span<u8>{decompressed_size}.first(segment_size),
-                        std::span<const u8>{compressed_data}.first(nso_header.segments_compressed_size[i])
-                    );
-                    // A failed segment would leave the previous segment's bytes in the buffer and
-                    // boot a corrupt image that hangs without presenting; refuse to load instead.
-                    if (r <= 0) {
-                        LOG_ERROR(Loader, "{}: segment {} failed ZBIC decompression",
-                                  nso_file.GetName(), i);
-                        return std::nullopt;
-                    }
-                    if (static_cast<u32>(r) != segment_size) {
-                        LOG_WARNING(Loader, "{}: segment {} decompressed to {:#x} of {:#x} bytes",
-                                    nso_file.GetName(), i, r, segment_size);
-                        std::fill(decompressed_size.begin() + r,
-                                  decompressed_size.begin() + segment_size, u8{0});
-                    }
-                } else {
-                    // LZ4 compression
-                    int r = Common::Compression::DecompressDataLZ4(
-                        decompressed_size.data(),
-                        segment_size,
-                        compressed_data.data(),
-                        nso_header.segments_compressed_size[i]
-                    );
-                    // As for ZBIC: a segment that does not decompress to its size would boot with
-                    // the previous segment's bytes in its place.
-                    if (r != int(segment_size)) {
-                        LOG_ERROR(Loader, "{}: segment {} decompressed to {} of {:#x} bytes",
-                                  nso_file.GetName(), i, r, segment_size);
-                        return std::nullopt;
-                    }
-                }
-
-                std::memcpy(
-                    codeset.memory.data() + module_start + nso_header.segments[i].location,
-                    decompressed_size.data(),
-                    nso_header.segments[i].size
-                );
-            } else {
-                // Not compressed
-                std::memcpy(
-                    codeset.memory.data() + module_start + nso_header.segments[i].location,
-                    compressed_data.data(),
-                    nso_header.segments[i].size
-                );
+            if (static_cast<u32>(r) != segment.size) {
+                LOG_WARNING(Loader, "{}: segment {} decompressed to {:#x} of {:#x} bytes",
+                            nso_file.GetName(), i, r, segment.size);
+                std::fill(target.begin() + r, target.end(), u8{0});
             }
-            codeset.segments[i].addr = module_start + nso_header.segments[i].location;
-            codeset.segments[i].offset = module_start + nso_header.segments[i].location;
-            codeset.segments[i].size = nso_header.segments[i].size;
+        } else {
+            if (!read(stored)) {
+                return std::nullopt;
+            }
+            // An image with nothing in it (every segment empty, no arguments, no .bss) has no
+            // storage, so an empty segment's target is null there, and lz4 does arithmetic on its
+            // destination even when it writes nothing: give it a byte it never writes. The empty
+            // segment's rule is lz4's, as before.
+            u8 nowhere;
+            const int r = Common::Compression::DecompressDataLZ4(
+                target.empty() ? &nowhere : target.data(), target.size(), stored.data(),
+                stored.size());
+            // As for ZBIC: a segment that does not decompress to its size would boot corrupt.
+            if (r != static_cast<int>(segment.size)) {
+                LOG_ERROR(Loader, "{}: segment {} decompressed to {} of {:#x} bytes",
+                          nso_file.GetName(), i, r, segment.size);
+                return std::nullopt;
+            }
         }
+        codeset.segments[i].addr = module_start + segment.location;
+        codeset.segments[i].offset = module_start + segment.location;
+        codeset.segments[i].size = segment.size;
     }
 
     if (pass_arguments) {
-        const auto arg_data{Settings::values.program_args.GetValue()};
-
-        codeset.DataSegment().size += NSO_ARGUMENT_DATA_ALLOCATION_SIZE;
-        NSOArgumentHeader args_header{NSO_ARGUMENT_DATA_ALLOCATION_SIZE, static_cast<u32_le>(arg_data.size()), {}};
+        codeset.DataSegment().size += argument_block_size;
+        NSOArgumentHeader args_header{argument_block_size, static_cast<u32_le>(arg_data.size()), {}};
         const auto end_offset = codeset.memory.size();
-        codeset.memory.resize(u32(codeset.memory.size()) + NSO_ARGUMENT_DATA_ALLOCATION_SIZE);
+        codeset.memory.resize(u32(codeset.memory.size()) + argument_block_size);
         std::memcpy(codeset.memory.data() + end_offset, &args_header, sizeof(NSOArgumentHeader));
         std::memcpy(codeset.memory.data() + end_offset + sizeof(NSOArgumentHeader), arg_data.data(), arg_data.size());
     }
@@ -523,7 +620,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         }
     }
     LOG_INFO(Loader, "Module {} loaded at {:#x} (size {:#x})", nso_file.GetName(), load_base, image_size);
-    process.LoadModule(system.Kernel(), std::move(codeset), load_base);
+    process.LoadModule(system.Kernel(), std::move(codeset), load_base, module, text_segment.size);
     if (name == "main" && process.GetProgramId() == Settings::MarioKartWorldProgramId) {
         process.SetMkwDynamicFpsPatchApplied(mkw_dynamic_fps_patch_applied);
         process.SetMkwFrameModeAddress(

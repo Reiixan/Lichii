@@ -165,6 +165,31 @@ TEST_CASE("legacy output and renderer sinks preserve FIFO volume and repeated-fr
     }
 }
 
+TEST_CASE("renderer spaces refills after a multi-block callback", "[sysmix_sink]") {
+    SysmixTests::Context context;
+    auto stream = std::make_unique<SysmixTests::Stream>(
+        context.system, AudioCore::Sink::StreamType::Render, 2, true);
+    stream->SetRingSize(4);
+    stream->Start();
+    AudioCore::Sink::SinkBuffer block{240, 0, 0, false};
+    std::array<s16, 480> samples{};
+    for (int i = 0; i < 6; ++i) {
+        stream->AppendBuffer(block, samples);
+    }
+    std::array<s16, 2048> output{};
+    stream->ProcessAudioOutAndRender(output, 1024);
+    REQUIRE(stream->GetQueueSize() == 1);
+
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 4; ++i) {
+        stream->WaitFreeSpace({}, true);
+        stream->AppendBuffer(block, samples);
+    }
+    REQUIRE(std::chrono::steady_clock::now() - start >= std::chrono::microseconds{3 * 4500});
+    stream->ProcessAudioOutAndRender(output, 1024);
+    REQUIRE(stream->GetQueueSize() == 1);
+}
+
 TEST_CASE("null sink plays render output at the device rate", "[sysmix_sink]") {
     SysmixTests::Context context;
     AudioCore::Sink::NullSink null{"auto"};

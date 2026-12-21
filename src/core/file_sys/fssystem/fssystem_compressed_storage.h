@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <limits>
 #include <type_traits>
 #include <cstddef>
 #include "common/literals.h"
@@ -318,6 +319,11 @@ private:
                 // If there are no entries, we have nothing to do.
                 R_SUCCEED_IF(entry_count == 0);
 
+                // The pending size is built from the entry table, which comes from the file: a
+                // negative one would be allocated as a size_t past vector::max_size. Refused
+                // before allocating; a valid table's is never negative.
+                R_UNLESS(required_access_physical_size >= 0, ResultUnexpectedInCompressedStorageD);
+
                 // Get the remaining size in a convenient form.
                 const size_t total_required_size = size_t(required_access_physical_size);
 
@@ -367,8 +373,8 @@ private:
                         if (will_use_pooled_buffer) {
                             // Read the compressed data into the pooled buffer.
                             auto* const buffer = pooled_buffer.data();
-                            m_data_storage->Read(reinterpret_cast<u8*>(buffer), cur_read_size,
-                                                 required_access_physical_offset);
+                            R_TRY(this->ReadDataStorage(buffer, cur_read_size,
+                                                        required_access_physical_offset));
 
                             // Decompress the data.
                             size_t buffer_offset;
@@ -467,10 +473,8 @@ private:
                                     ASSERT(dst_size == cur_read_size);
 
                                     // Perform the read.
-                                    m_data_storage->Read(reinterpret_cast<u8*>(dst), cur_read_size,
-                                                         required_access_physical_offset);
-
-                                    R_SUCCEED();
+                                    R_RETURN(this->ReadDataStorage(
+                                        dst, cur_read_size, required_access_physical_offset));
                                 }));
                         }
 
@@ -490,10 +494,8 @@ private:
                         ASSERT(dst_size == total_required_size);
 
                         // Perform the read.
-                        m_data_storage->Read(reinterpret_cast<u8*>(dst), total_required_size,
-                                             required_access_physical_offset);
-
-                        R_SUCCEED();
+                        R_RETURN(this->ReadDataStorage(dst, total_required_size,
+                                                       required_access_physical_offset));
                     }));
                 }
 
@@ -513,6 +515,14 @@ private:
                         physical_offset = entry.phys_offset;
                         physical_size = entry.GetPhysicalSize();
                     }
+                    // The entry's physical size is a signed field of the file. A negative one
+                    // passes the block size check below and leaves the pending read's size
+                    // negative, which no flush then catches (a flush needs a positive size). Only
+                    // an entry whose data is read counts it.
+                    R_UNLESS(physical_size >= 0 ||
+                                 !CompressionTypeUtility::IsDataStorageAccessRequired(
+                                     entry.compression_type),
+                             ResultUnexpectedInCompressedStorageD);
 
                     // If we have a pending data storage operation, perform it if we have to.
                     const s64 required_access_physical_end =
@@ -566,6 +576,11 @@ private:
                         if (entry.compression_type != CompressionType::None) {
                             R_UNLESS(data_offset == 0, ResultInvalidOffset);
                             R_UNLESS(virtual_data_size == read_size, ResultInvalidSize);
+                            // The entry's size is kept as a u32 below (Entries::virtual_size), and
+                            // the cache manager sizes its copy by the full size: a compressed entry
+                            // past that is not a valid one (a block is at most block_size_max).
+                            R_UNLESS(read_size <= static_cast<s64>(std::numeric_limits<u32>::max()),
+                                     ResultUnexpectedInCompressedStorageD);
                             R_UNLESS(entry.GetPhysicalSize() <= static_cast<s64>(m_block_size_max),
                                      ResultUnexpectedInCompressedStorageD);
                         }
@@ -641,6 +656,19 @@ private:
         }
 
     private:
+        // Reads `size` bytes of the data storage at `offset`: all of them, or the read fails. An
+        // uncompressed entry is checked against the data storage only where it starts
+        // (OperatePerEntry), so an entry table can map one past the storage's end. The storage
+        // then delivers fewer bytes than asked, and a read that went on would leave the rest of
+        // its destination unwritten and still be counted in full. Refused as a storage read out
+        // of its range is (IStorage::CheckAccessRange).
+        Result ReadDataStorage(void* buffer, size_t size, s64 offset) {
+            R_UNLESS(m_data_storage->Read(static_cast<u8*>(buffer), size,
+                                          static_cast<size_t>(offset)) == size,
+                     ResultOutOfRange);
+            R_SUCCEED();
+        }
+
         DecompressorFunction GetDecompressor(CompressionType type) const {
             // Check that we can get a decompressor for the type.
             if (CompressionTypeUtility::IsUnknownType(type)) {
@@ -822,8 +850,12 @@ private:
 
                     // Perform reading by burst, or not.
                     if (is_burst_reading) {
-                        // Check that the access is valid for burst reading.
-                        ASSERT(size_buffer_required <= cur_size);
+                        // Check that the access is valid for burst reading: the core reads this
+                        // much into the destination, which holds cur_size more bytes. The two
+                        // agree for a valid entry table; a malformed one (an entry's virtual size
+                        // past the u32 the core keeps it in) can make them differ.
+                        R_UNLESS(size_buffer_required <= cur_size,
+                                 ResultUnexpectedInCompressedStorageD);
 
                         // Perform the read.
                         Result rc = read_impl(cur_dst, size_buffer_required);
@@ -848,9 +880,12 @@ private:
                         // We're not burst reading, so we have some unaligned range.
                         ASSERT(unaligned_range != nullptr);
 
-                        // Check that the size is correct.
-                        ASSERT(size_buffer_required ==
-                               static_cast<size_t>(unaligned_range->virtual_size));
+                        // Check that the size is correct: the buffer below is the core's size,
+                        // the copy from it is sized by the range. They agree for a valid entry
+                        // table.
+                        R_UNLESS(size_buffer_required ==
+                                     static_cast<size_t>(unaligned_range->virtual_size),
+                                 ResultUnexpectedInCompressedStorageD);
 
                         // Get a pooled buffer for our read.
                         std::vector<char> pooled_buffer(size_buffer_required);
@@ -864,6 +899,11 @@ private:
                         const size_t skip_size = cur_offset - unaligned_range->virtual_offset;
                         const size_t copy_size = std::min<size_t>(
                             cur_size, unaligned_range->GetEndVirtualOffset() - cur_offset);
+                        // A backstop: with the block the range's size (checked above), the copy
+                        // always lies within it and this cannot fire.
+                        R_UNLESS(skip_size <= pooled_buffer.size() &&
+                                     copy_size <= pooled_buffer.size() - skip_size,
+                                 ResultUnexpectedInCompressedStorageD);
                         std::memcpy(cur_dst, pooled_buffer.data() + skip_size, copy_size);
 
                         // Advance.
@@ -874,6 +914,12 @@ private:
 
                     R_SUCCEED();
                 }));
+
+            // cur_size counts the bytes of the request not yet written: each step above takes
+            // off only what it wrote into the buffer. The entries of a valid table cover the
+            // request, so nothing is left. A malformed one can leave some (the pooled path keeps
+            // an entry's sizes in u32s), and the read would then be counted in full.
+            R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);
 
             R_SUCCEED();
         }
@@ -935,8 +981,15 @@ public:
     }
 
     virtual size_t Read(u8* buffer, size_t size, size_t offset) const override {
-        if (R_SUCCEEDED(m_cache_manager.Read(m_core, offset, buffer, size))) {
-            return size;
+        // The cache manager reads up to the end of the storage and succeeds, so a read past the
+        // end counts only what was left; everything it counts it has written.
+        const size_t storage_size = this->GetSize();
+        if (offset >= storage_size) {
+            return 0;
+        }
+        const size_t read_size = std::min<size_t>(size, storage_size - offset);
+        if (R_SUCCEEDED(m_cache_manager.Read(m_core, offset, buffer, read_size))) {
+            return read_size;
         } else {
             return 0;
         }

@@ -400,7 +400,17 @@ TEST_CASE("ARMv8.1 LSE LDADD, SWP and CAS cover all widths and fallback paths",
         REQUIRE(jit.GetRegister(23) == 0xDEADBEEFCAFEBABEULL);
         REQUIRE(Load(arena, Writable + 24) == 0xDEADBEEFCAFEBABEULL);
         if (ignore_monitor) {
+#ifdef ARCHITECTURE_x86_64
+            // On x86-64 the translator emits these LSE instructions as dedicated atomic operations
+            // (AtomicAdd, AtomicSwap, AtomicCas), which the x64 backend inlines through fastmem with
+            // exclusive fastmem access on and the global monitor ignored.
             REQUIRE(env.callbacks == 0);
+#elif defined(ARCHITECTURE_arm64)
+            // Elsewhere each one is an exclusive load and an exclusive store, which the arm64 backend
+            // always takes through the callbacks: two for each of the 14 LSE instructions above
+            // (exactly two, as one core's exclusive store always succeeds).
+            REQUIRE(env.callbacks == 2 * 14);
+#endif
         }
     }
 }

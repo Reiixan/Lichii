@@ -498,7 +498,8 @@ void CreateShortcut(const std::string& game_path, const u64 program_id,
     // Get icon from game file
     std::vector<u8> icon_image_file{};
     if (control.second != nullptr) {
-        icon_image_file = control.second->ReadAllBytes();
+        // A package's icon entry can claim far more than its NCA holds.
+        icon_image_file = FileSys::ReadDeliveredBytes(*control.second, control.second->GetSize());
     } else if (loader == nullptr ||
                loader->ReadIcon(icon_image_file) != Loader::ResultStatus::Success) {
         LOG_WARNING(Frontend, "Could not read icon from {:s}", game_path);

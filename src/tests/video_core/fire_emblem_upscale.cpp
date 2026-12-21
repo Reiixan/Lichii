@@ -7,6 +7,8 @@
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
 #include "video_core/fire_emblem_upscale.h"
+#include "video_core/legends_za_upscale.h"
+#include "video_core/scarlet_upscale.h"
 
 namespace {
 using namespace Tegra::Texture;
@@ -23,6 +25,64 @@ TICEntry Image(u32 address, u32 width, u32 height) {
     return image;
 }
 } // namespace
+
+TEST_CASE("Legends Z-A pairs the captured passes only for its own title", "[za_upscale]") {
+    namespace ZA = VideoCommon::LegendsZA;
+    CHECK(ZA::Matches(ZA::ProgramId, 0xe5efe04581720f15ULL));
+    CHECK(ZA::Matches(ZA::ProgramId, 0x8022a0df765cbcfbULL));
+    CHECK_FALSE(ZA::Matches(FE::DuskbloodsProgramId, ZA::PrepassKey));
+    CHECK_FALSE(ZA::Matches(ZA::ProgramId, FE::DuskbloodsOutputProgramKey));
+    CHECK(ZA::UseTemporal(false, nullptr));
+    CHECK_FALSE(ZA::UseTemporal(true, nullptr));
+    CHECK_FALSE(ZA::UseTemporal(false, "native"));
+    CHECK(ZA::ValidRegion(1484, 834));
+    CHECK(ZA::ValidRegion(1408, 792));
+    CHECK_FALSE(ZA::ValidRegion(1484, 792));
+    CHECK_FALSE(ZA::ValidRegion(0, 0));
+    CHECK_FALSE(ZA::ValidRegion(3840, 2160));
+    constexpr std::array size{1484U, 834U};
+    constexpr std::array jitter{0.25f, -0.125f};
+    constexpr std::array output_jitter{-0.125f, 0.25f};
+    CHECK(ZA::MatchesOutput(size, jitter, {1483, 833}, {2560, 1440}, output_jitter));
+    CHECK_FALSE(ZA::MatchesOutput(size, jitter, {1483, 833}, {2560, 1440}, jitter));
+    CHECK_FALSE(ZA::MatchesOutput(size, jitter, {1407, 791}, {2560, 1440}, output_jitter));
+    CHECK_FALSE(ZA::MatchesOutput(size, jitter, {1483, 833}, {3840, 2160}, output_jitter));
+    CHECK(ZA::MotionScale(1484, 834) == std::array{1.0f / 1484, -1.0f / 834});
+}
+
+TEST_CASE("Scarlet host upscale selects only the captured native output", "[scarlet_upscale]") {
+    namespace S = VideoCommon::ScarletUpscale;
+    REQUIRE(S::Matches(0x0400A3D008C5C000ULL, 0xdc534c4a6aef2e2cULL));
+    REQUIRE_FALSE(S::Matches(FE::FastFusionProgramId, S::OutputKey));
+    REQUIRE_FALSE(S::Matches(S::ProgramId, 0x3b66dbfc47b43c19ULL));
+    REQUIRE_FALSE(S::Matches(S::ProgramId, FE::FastFusionPrepassProgramKey));
+    REQUIRE(S::Enabled(false, nullptr));
+    REQUIRE(S::Enabled(false, ""));
+    REQUIRE(S::Enabled(false, "dlss"));
+    REQUIRE(S::Enabled(false, "fsr"));
+    REQUIRE_FALSE(S::Enabled(true, nullptr));
+    REQUIRE_FALSE(S::Enabled(false, "native"));
+    REQUIRE_FALSE(S::Enabled(false, "spatial"));
+}
+
+TEST_CASE("Scarlet decodes the output pass subregion and jitter", "[scarlet_upscale]") {
+    namespace S = VideoCommon::ScarletUpscale;
+    const auto jitter = S::DecodeJitter(1919, 1079, 2560, 1440,
+                                        std::bit_cast<float>(0xbf300000u),
+                                        std::bit_cast<float>(0xbf04bda0u));
+    REQUIRE(jitter);
+    REQUIRE((*jitter)[0] == -0.1875f);
+    REQUIRE(std::abs((*jitter)[1] + 0.0185185f) < 1e-6f);
+    REQUIRE(S::MotionScale[0] == 1.0f / 1920);
+    REQUIRE(S::MotionScale[1] == -1.0f / 1080);
+    REQUIRE_FALSE(S::DecodeJitter(1920, 1079, 2560, 1440, -.5f, -.5f));
+    REQUIRE_FALSE(S::DecodeJitter(1919, 1080, 2560, 1440, -.5f, -.5f));
+    REQUIRE_FALSE(S::DecodeJitter(1919, 1079, 1920, 1080, -.5f, -.5f));
+    REQUIRE_FALSE(S::DecodeJitter(1919, 1079, 2560, 1440, 0.1f, -.5f));
+    REQUIRE_FALSE(S::DecodeJitter(1919, 1079, 2560, 1440, -.5f, -1.1f));
+    REQUIRE_FALSE(S::DecodeJitter(1919, 1079, 2560, 1440, -.5f,
+                                  std::numeric_limits<float>::quiet_NaN()));
+}
 
 TEST_CASE("FE upscale substitute only selects the captured output pass", "[fe_upscale]") {
     REQUIRE(FE::UseReplacement(FE::ProgramId, FE::OutputProgramKey, nullptr));

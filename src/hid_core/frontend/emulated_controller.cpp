@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
 #include <common/scope_exit.h>
 
 #include <ranges>
 #include <thread>
+#include <utility>
 #include "common/thread.h"
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -23,6 +25,84 @@ constexpr Common::UUID TAS_UUID =
     Common::UUID{{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x7, 0xA5, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}};
 constexpr Common::UUID VIRTUAL_UUID =
     Common::UUID{{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x7, 0xFF, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}};
+
+namespace {
+// A button with a second binding ("alt" in its params) is pressed while either binding is.
+class ButtonPairDevice final : public Common::Input::InputDevice {
+public:
+    ButtonPairDevice(std::unique_ptr<Common::Input::InputDevice> first_,
+                     std::unique_ptr<Common::Input::InputDevice> second_)
+        : first(std::move(first_)), second(std::move(second_)) {
+        first->SetCallback({.on_change = [this](const Common::Input::CallbackStatus& status) {
+            Update(first_state, status);
+        }});
+        second->SetCallback({.on_change = [this](const Common::Input::CallbackStatus& status) {
+            Update(second_state, status);
+        }});
+    }
+
+    void ForceUpdate() override {
+        first->ForceUpdate();
+        second->ForceUpdate();
+    }
+
+private:
+    struct BindingState {
+        bool pressed{};
+        bool turbo{};
+        // Toggle bindings flip on each press.
+        bool toggled{};
+        bool locked{};
+    };
+
+    void Update(BindingState& binding, const Common::Input::CallbackStatus& status) {
+        // Callbacks can come from different input threads.
+        std::scoped_lock lock{update_mutex};
+
+        // TransformToButton applies each binding's own inversion.
+        const auto button = TransformToButton(status);
+        binding.turbo = button.turbo;
+        if (button.toggle) {
+            if (button.value && !binding.locked) {
+                binding.toggled = !binding.toggled;
+            }
+            binding.locked = button.value;
+            binding.pressed = binding.toggled;
+        } else {
+            binding.toggled = false;
+            binding.locked = false;
+            binding.pressed = button.value;
+        }
+
+        // Turbo only while every pressed binding has it.
+        const bool pressed = first_state.pressed || second_state.pressed;
+        const bool turbo = pressed && (!first_state.pressed || first_state.turbo) &&
+                           (!second_state.pressed || second_state.turbo);
+        TriggerOnChange({
+            .type = Common::Input::InputType::Button,
+            .button_status = {.value = pressed, .turbo = turbo},
+        });
+    }
+
+    // Declared before the devices so they are destroyed after the devices' callbacks.
+    std::mutex update_mutex;
+    BindingState first_state{};
+    BindingState second_state{};
+    std::unique_ptr<Common::Input::InputDevice> first;
+    std::unique_ptr<Common::Input::InputDevice> second;
+};
+
+std::unique_ptr<Common::Input::InputDevice> CreateButtonDevice(const Common::ParamPackage& params) {
+    if (!params.Has("alt")) {
+        return Common::Input::CreateInputDevice(params);
+    }
+    Common::ParamPackage first = params;
+    first.Erase("alt");
+    const Common::ParamPackage second{params.Get("alt", "")};
+    return std::make_unique<ButtonPairDevice>(Common::Input::CreateInputDevice(first),
+                                              Common::Input::CreateInputDevice(second));
+}
+} // namespace
 
 EmulatedController::EmulatedController(NpadIdType npad_id_type_) : npad_id_type(npad_id_type_) {}
 
@@ -203,7 +283,7 @@ void EmulatedController::LoadDevices() {
     LoadTASParams();
     LoadVirtualGamepadParams();
 
-    std::ranges::transform(button_params, button_devices.begin(), Common::Input::CreateInputDevice);
+    std::ranges::transform(button_params, button_devices.begin(), CreateButtonDevice);
     std::ranges::transform(stick_params, stick_devices.begin(), Common::Input::CreateInputDevice);
     ControllerMotionDevices new_motion_devices;
     std::ranges::transform(motion_params, new_motion_devices.begin(),
@@ -669,7 +749,7 @@ void EmulatedController::DisableConfiguration() {
             Disconnect();
         }
         SetNpadStyleIndex(tmp_npad_type);
-        original_npad_type.store(tmp_npad_type);
+        CommitNpadStyleIndex(tmp_npad_type);
     }
 
     // Apply temporary connected status to the real controller
@@ -729,7 +809,14 @@ void EmulatedController::RestoreConfig() {
 
 std::vector<Common::ParamPackage> EmulatedController::GetMappedDevices() const {
     std::vector<Common::ParamPackage> devices;
+    // Second bindings can be on another device.
+    std::vector<Common::ParamPackage> all_button_params(button_params.begin(), button_params.end());
     for (const auto& param : button_params) {
+        if (param.Has("alt")) {
+            all_button_params.emplace_back(param.Get("alt", ""));
+        }
+    }
+    for (const auto& param : all_button_params) {
         if (!param.Has("engine")) {
             continue;
         }
@@ -985,10 +1072,12 @@ void EmulatedController::SetButton(const Common::Input::CallbackStatus& callback
         break;
     }
 
-    const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
-    const auto& player = Settings::values.players.GetValue()[player_index];
-    if (player.connected) {
-        Connect();
+    {
+        std::scoped_lock reconnect_lock{input_reconnect_mutex};
+        const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
+        if (!input_reconnect_blocked && Settings::values.players.GetValue()[player_index].connected) {
+            Connect();
+        }
     }
 
     TriggerOnChange(ControllerTriggerType::Button, true);
@@ -1300,14 +1389,16 @@ bool EmulatedController::SetVibration(u32 slot, Core::HID::VibrationGcErmCommand
     return SetVibration(DeviceIndex::Left, vibration_value, Common::Input::VibrationSide::Both);
 }
 
-bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration) {
+bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
+                                      bool nx2_mode2) {
     return SetVibration(device_index, vibration,
                         device_index == DeviceIndex::Left ? Common::Input::VibrationSide::Left
-                                                          : Common::Input::VibrationSide::Right);
+                                                          : Common::Input::VibrationSide::Right,
+                        nx2_mode2);
 }
 
 bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
-                                      Common::Input::VibrationSide side) {
+                                      Common::Input::VibrationSide side, bool nx2_mode2) {
     const auto outputs = LoadOutputDevices();
     if (!is_initialized || !AllLoaded(outputs)) {
         return false;
@@ -1320,8 +1411,52 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         return false;
     }
 
+    // Vibration disabled, globally or for this player: the checks below reject every value, so a
+    // vibration the device still holds has to be cancelled here first. That includes the zeros a
+    // caller sends to stop (for example the vibration test, which enables a player briefly and then
+    // restores the flag). A driver that keeps refreshing its last vibration, like JoyCon2Link Direct,
+    // would otherwise run on. Only needed (and only done) while JoyCon2Link Direct is on, so the
+    // vibration handling of every other driver stays as it was with Direct off.
+    if (Settings::values.enable_joycon2link_direct.GetValue()) {
+        const auto disabled_player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
+        const bool vibration_disabled =
+            !Settings::values.vibration_enabled ||
+            !Settings::values.players.GetValue()[disabled_player_index].vibration_enabled;
+        if (vibration_disabled) {
+            vibration_cache_stale[index] = true;
+            // Stop every side this output left vibrating, not only the side of this request (a
+            // GameCube rumble, for example, goes to both sides through the left output).
+            auto& on_device = vibration_on_device[index];
+            if (on_device[0] || on_device[1]) {
+                const auto stop_side = on_device[0] && on_device[1]
+                                           ? Common::Input::VibrationSide::Both
+                                       : on_device[0] ? Common::Input::VibrationSide::Left
+                                                      : Common::Input::VibrationSide::Right;
+                on_device = {};
+                outputs[index]->SetVibration({
+                    .low_amplitude = 0.0f,
+                    .low_frequency = DEFAULT_VIBRATION_VALUE.low_frequency,
+                    .high_amplitude = 0.0f,
+                    .high_frequency = DEFAULT_VIBRATION_VALUE.high_frequency,
+                    .type = Common::Input::VibrationAmplificationType::Linear,
+                    .side = stop_side,
+                    .nx2_mode2 = nx2_mode2,
+                });
+            }
+        }
+    }
+
+    const bool streamed = outputs[index]->IsVibrationStreamed();
+    const bool changed_route = last_vibration_streamed[index] != streamed;
+    // A duplicate is only a duplicate while the device still holds the value. A request that came in
+    // while vibration was disabled, or a driver that dropped its cache on its own when vibration was
+    // turned off, makes the last value stale. Zero needs no resend.
+    const bool non_zero = vibration.low_amplitude != 0.0f || vibration.high_amplitude != 0.0f;
+    const bool cache_valid =
+        !vibration_cache_stale[index] && (!non_zero || outputs[index]->HoldsVibration(side));
     // Skip duplicated vibrations
-    if (last_vibration_value[index] == vibration) {
+    if (cache_valid && !changed_route && last_vibration_value[index] == vibration &&
+        !(Settings::values.enable_renhdrum.GetValue() && streamed)) {
         return Settings::values.vibration_enabled.GetValue();
     }
 
@@ -1339,8 +1474,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         return false;
     }
 
-    if (!Settings::values.enable_accurate_vibrations.GetValue() &&
-        !outputs[index]->IsVibrationStreamed()) {
+    if (!Settings::values.enable_accurate_vibrations.GetValue() && !streamed) {
         using std::chrono::duration_cast;
         using std::chrono::milliseconds;
         using std::chrono::steady_clock;
@@ -1348,7 +1482,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         const auto now = steady_clock::now();
 
         // Filter out non-zero vibrations that are within 15ms of each other.
-        if ((vibration.low_amplitude != 0.0f || vibration.high_amplitude != 0.0f) &&
+        if (!changed_route && (vibration.low_amplitude != 0.0f || vibration.high_amplitude != 0.0f) &&
             duration_cast<milliseconds>(now - last_vibration_timepoint[index]) < milliseconds(15)) {
             return false;
         }
@@ -1369,12 +1503,25 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         .high_frequency = vibration.high_frequency,
         .type = type,
         .side = side,
+        .nx2_mode2 = nx2_mode2,
     };
 
     // Send vibrations to Android's input overlay
     outputs[4]->SetVibration(status);
 
-    return outputs[index]->SetVibration(status) == Common::Input::DriverResult::Success;
+    const bool sent = outputs[index]->SetVibration(status) == Common::Input::DriverResult::Success;
+    if (sent) {
+        vibration_cache_stale[index] = false;
+        last_vibration_streamed[index] = streamed;
+        const bool vibrating = status.low_amplitude != 0.0f || status.high_amplitude != 0.0f;
+        if (side != Common::Input::VibrationSide::Right) {
+            vibration_on_device[index][0] = vibrating;
+        }
+        if (side != Common::Input::VibrationSide::Left) {
+            vibration_on_device[index][1] = vibrating;
+        }
+    }
+    return sent;
 }
 
 VibrationValue EmulatedController::GetActualVibrationValue(DeviceIndex device_index) const {
@@ -1675,21 +1822,38 @@ void EmulatedController::SetGyroscopeZeroDriftMode(GyroscopeZeroDriftMode mode) 
 
 void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles) {
     supported_style_tag = supported_styles;
+    ReconnectForSupportedStyles();
+}
+
+void EmulatedController::ReconnectForSupportedStyles() {
     if (!is_connected) {
         return;
     }
 
     // Attempt to reconnect with the original type
     if (npad_type != original_npad_type) {
-        Disconnect();
-        const auto current_npad_type = npad_type.load();
-        SetNpadStyleIndex(original_npad_type);
-        if (IsControllerSupported()) {
-            Connect();
-            return;
+        // While JoyCon2Link Direct's Join/Split rebinds this controller (reconnects blocked), its
+        // original type is about to be replaced. Reconnecting with it would pair the old style with
+        // the new mappings.
+        const bool direct = Settings::values.enable_joycon2link_direct.GetValue();
+        std::unique_lock reconnect_lock{input_reconnect_mutex, std::defer_lock};
+        if (direct) {
+            reconnect_lock.lock();
         }
-        SetNpadStyleIndex(current_npad_type);
-        Connect();
+        if (direct && input_reconnect_blocked) {
+            // Run again once the rebind ends (see SetInputReconnectBlocked).
+            style_reconnect_skipped = true;
+        } else {
+            Disconnect();
+            const auto current_npad_type = npad_type.load();
+            SetNpadStyleIndex(original_npad_type);
+            if (IsControllerSupported()) {
+                Connect();
+                return;
+            }
+            SetNpadStyleIndex(current_npad_type);
+            Connect();
+        }
     }
 
     if (IsControllerSupported()) {
@@ -1698,12 +1862,19 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
 
     Disconnect();
 
+    if (ConnectFallbackStyle()) {
+        return;
+    }
+    LOG_ERROR(Service_HID, "Controller type {} is not supported. Disconnecting controller", npad_type.load());
+}
+
+bool EmulatedController::ConnectFallbackStyle() {
     // Fallback Fullkey controllers to Pro controllers
     if (IsControllerFullkey() && supported_style_tag.fullkey) {
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Pro controller", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::Fullkey);
         Connect();
-        return;
+        return true;
     }
 
     // Fallback Dual joycon controllers to Pro controllers
@@ -1711,7 +1882,7 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Pro controller", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::Fullkey);
         Connect();
-        return;
+        return true;
     }
 
     // Fallback Pro controllers to Dual joycon
@@ -1719,9 +1890,19 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Dual Joycons", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::JoyconDual);
         Connect();
+        return true;
+    }
+    return false;
+}
+
+void EmulatedController::ConnectWithSupportedFallback() {
+    if (IsControllerSupported()) {
+        Connect();
         return;
     }
-    LOG_ERROR(Service_HID, "Controller type {} is not supported. Disconnecting controller", npad_type.load());
+    if (!ConnectFallbackStyle()) {
+        LOG_ERROR(Service_HID, "Controller type {} is not supported", npad_type.load());
+    }
 }
 
 bool EmulatedController::IsControllerFullkey(bool use_temporary_value) const {
@@ -1807,6 +1988,46 @@ NpadStyleIndex EmulatedController::GetNpadStyleIndex(bool get_temporary_value) c
     if (get_temporary_value && is_configuring)
         return tmp_npad_type;
     return npad_type;
+}
+
+void EmulatedController::CommitNpadStyleIndex(NpadStyleIndex style) {
+    original_npad_type.store(style);
+}
+
+void EmulatedController::DisconnectForDirectJoin() {
+    Disconnect();
+    std::scoped_lock reconnect_lock{input_reconnect_mutex};
+    if (input_reconnect_blocked) {
+        direct_join_disconnected = true;
+    }
+}
+
+void EmulatedController::SetInputReconnectBlocked(bool blocked) {
+    bool replay = false;
+    bool join_disconnected = false;
+    {
+        std::scoped_lock reconnect_lock{input_reconnect_mutex};
+        input_reconnect_blocked = blocked;
+        replay = !blocked && std::exchange(style_reconnect_skipped, false);
+        join_disconnected = std::exchange(direct_join_disconnected, false);
+    }
+    if (replay) {
+        // A supported-style update skipped its reconnect while blocked. Run it for the style that
+        // is configured now. Only the reconnect runs again: the supported styles are not written,
+        // so a newer update from the game that lands meanwhile is not replaced by an older copy.
+        if (!join_disconnected && !IsConnected() && !IsControllerSupported()) {
+            // While the reconnect was deferred, the game stopped supporting the current style, so
+            // the controller was disconnected and stayed so. ReconnectForSupportedStyles() would
+            // return at once for a disconnected controller, and the supported fallback (for example
+            // Dual Joy-Cons to a Pro Controller) would never run. Apply it here instead, as a
+            // supported-style update does for a connected controller. A controller that is
+            // disconnected in a style the game supports is left alone. So is P2 when a Join
+            // disconnected it on purpose (see DisconnectForDirectJoin), even if the game does not
+            // support its style but allows a fallback.
+            ConnectFallbackStyle();
+        }
+        ReconnectForSupportedStyles();
+    }
 }
 
 void EmulatedController::SetNpadStyleIndex(NpadStyleIndex npad_type_) {

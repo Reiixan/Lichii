@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// A shared memory access in a program that has no shared memory is refused by the translation, as
+// a program the recompiler cannot handle, instead of reaching a backend that has no storage for it.
+// The programs are written by hand from the instruction encodings.
+
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "shader_recompiler/frontend/maxwell/translate_program.h"
+#include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/object_pool.h"
+#include "shader_recompiler/profile.h"
+#include "shader_recompiler/program_header.h"
+
+namespace {
+
+constexpr u64 Sched = 0x001F8000FC0007E0ULL;
+constexpr u64 Exit = 0xE30000000007000FULL;
+// STS.32 [RZ], RZ: a 32-bit store of zero to shared memory address 0.
+constexpr u64 StoreShared = 0xEF5C00000007FFFFULL;
+
+class HandWrittenEnvironment final : public Shader::Environment {
+public:
+    HandWrittenEnvironment(Shader::Stage stage_, u32 shared_memory_size_,
+                           const std::vector<u64>& instructions)
+        : shared_memory_size{shared_memory_size_} {
+        stage = stage_;
+        start_address = 0;
+        code_base = stage == Shader::Stage::Compute ? 0 : sizeof(Shader::ProgramHeader);
+        // A scheduling word wherever the decoder expects one.
+        u32 address = code_base;
+        std::size_t next = 0;
+        while (next < instructions.size()) {
+            code.push_back(address % 32 == 0 ? Sched : instructions[next++]);
+            address += sizeof(u64);
+        }
+    }
+
+    u32 CfgOffset() const {
+        return code_base;
+    }
+
+    u64 ReadInstruction(u32 address) override {
+        if (address < code_base) {
+            return 0;
+        }
+        const std::size_t index = (address - code_base) / sizeof(u64);
+        return index < code.size() ? code[index] : 0;
+    }
+    u32 ReadCbufValue(u32, u32) override {
+        return 0;
+    }
+    Shader::TextureType ReadTextureType(u32) override {
+        return Shader::TextureType::Color2D;
+    }
+    Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override {
+        return {};
+    }
+    bool IsTexturePixelFormatInteger(u32) override {
+        return false;
+    }
+    u32 ReadViewportTransformState() override {
+        return 0;
+    }
+    u32 TextureBoundBuffer() const override {
+        return 0;
+    }
+    u32 LocalMemorySize() const override {
+        return 0;
+    }
+    u32 SharedMemorySize() const override {
+        return shared_memory_size;
+    }
+    std::array<u32, 3> WorkgroupSize() const override {
+        return {32, 1, 1};
+    }
+    bool HasHLEMacroState() const override {
+        return false;
+    }
+    std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32, u32) override {
+        return std::nullopt;
+    }
+    void Dump(u64, u64) override {}
+
+private:
+    std::vector<u64> code;
+    u32 code_base{};
+    u32 shared_memory_size{};
+};
+
+struct Translation {
+    Shader::ObjectPool<Shader::IR::Inst> inst_pool{8192};
+    Shader::ObjectPool<Shader::IR::Block> block_pool{32};
+    Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool{32};
+
+    Shader::IR::Program Translate(HandWrittenEnvironment& env) {
+        Shader::Maxwell::Flow::CFG cfg{env, flow_pool, env.CfgOffset()};
+        return Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg,
+                                                 Shader::HostTranslateInfo{});
+    }
+};
+
+/// The message of the NotImplementedException the translation throws, or "" if it does not.
+std::string RefusalMessage(HandWrittenEnvironment& env) {
+    Translation translation;
+    try {
+        (void)translation.Translate(env);
+    } catch (const Shader::NotImplementedException& exception) {
+        return exception.what();
+    }
+    return {};
+}
+
+} // Anonymous namespace
+
+TEST_CASE("A vertex program without shared memory accesses translates", "[shader][shared_memory]") {
+    HandWrittenEnvironment env{Shader::Stage::VertexB, 0, {Exit}};
+    Translation translation;
+    CHECK_NOTHROW(translation.Translate(env));
+}
+
+TEST_CASE("A vertex program that stores to shared memory is refused", "[shader][shared_memory]") {
+    HandWrittenEnvironment env{Shader::Stage::VertexB, 0, {StoreShared, Exit}};
+    const std::string message = RefusalMessage(env);
+    CHECK(message.find("Shared memory access") != std::string::npos);
+    CHECK(message.find("vertex program") != std::string::npos);
+}
+
+TEST_CASE("A compute program without shared memory that stores to it is refused",
+          "[shader][shared_memory]") {
+    HandWrittenEnvironment env{Shader::Stage::Compute, 0, {StoreShared, Exit}};
+    const std::string message = RefusalMessage(env);
+    CHECK(message.find("Shared memory access") != std::string::npos);
+    CHECK(message.find("compute program") != std::string::npos);
+}
+
+TEST_CASE("A compute program with shared memory still stores to it", "[shader][shared_memory]") {
+    HandWrittenEnvironment env{Shader::Stage::Compute, 0x100, {StoreShared, Exit}};
+    Translation translation;
+    Shader::IR::Program program = translation.Translate(env);
+    CHECK(program.shared_memory_size == 0x100);
+    Shader::Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    Shader::Backend::Bindings bindings;
+    CHECK_FALSE(Shader::Backend::SPIRV::EmitSPIRV(profile, {}, program, bindings).empty());
+}

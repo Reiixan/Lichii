@@ -1,0 +1,23 @@
+<resources>
+    <color name="panorama_setup_accent">#FF74A5</color>
+
+    <string name="panorama_setup_step">Step %1$d of %2$d</string>
+    <string name="panorama_setup_welcome">Welcome to Lichii</string>
+    <string name="panorama_setup_welcome_body">Add your games now or set up your library later in Settings.</string>
+    <string name="panorama_setup_notifications">Optional. Tap a notification to return to your game.</string>
+    <string name="panorama_setup_notifications_on">On</string>
+    <string name="panorama_setup_files">Game files</string>
+    <string name="panorama_setup_files_body">Choose your game folder and import the files your games need.</string>
+    <string name="panorama_setup_firmware">Some games need a firmware ZIP.</string>
+    <string name="panorama_setup_games">Choose where to look for games.</string>
+    <string name="panorama_setup_scaling">Optional. Add Lossless.dll for frame generation.</string>
+    <string name="panorama_setup_ready">You’re all set</string>
+    <string name="panorama_setup_ready_body">You can add folders and manage your files anytime in Settings.</string>
+    <string name="panorama_setup_open">Open library</string>
+
+    <dimen name="panorama_setup_margin">24dp</dimen>
+    <dimen name="panorama_setup_mark">80dp</dimen>
+    <dimen name="panorama_setup_title">28sp</dimen>
+    <dimen name="panorama_setup_dot">7dp</dimen>
+    <dimen name="panorama_setup_active_dot">26dp</dimen>
+</resources>

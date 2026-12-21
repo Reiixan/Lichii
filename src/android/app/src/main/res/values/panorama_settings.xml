@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="panorama_settings_panel">#191B23</color>
+    <color name="panorama_settings_sidebar">#14151C</color>
+    <color name="panorama_settings_secondary">#BBC0CB</color>
+    <color name="panorama_settings_selected">#1FFF7099</color>
+    <color name="panorama_settings_action">#16FFFFFF</color>
+    <string name="panorama_settings_emulation">Emulation</string>
+    <string name="panorama_settings_app">App</string>
+    <string name="panorama_settings_management">Management</string>
+    <string name="panorama_settings_tools">Tools</string>
+    <string name="panorama_settings_appearance">Appearance</string>
+    <string name="panorama_settings_manage_data">Manage data</string>
+    <string name="panorama_settings_graphics_summary">Resolution, scaling and VSync</string>
+    <string name="panorama_settings_resolution">Resolution</string>
+    <string name="panorama_settings_filter">Scaling filter</string>
+    <string name="panorama_settings_antialiasing">Anti-aliasing</string>
+    <string name="panorama_settings_post_processing">Post-processing</string>
+    <string name="panorama_settings_use_global">Use global settings</string>
+    <string name="panorama_settings_use_global_confirm">Use global values for the editable graphics settings shown here? This only affects %1$s.</string>
+    <string name="panorama_settings_no_overrides">No editable graphics overrides to clear.</string>
+    <string name="panorama_settings_scope">Changes here apply only to %1$s.</string>
+
+    <bool name="panorama_settings_wide">false</bool>
+    <bool name="panorama_settings_tablet">false</bool>
+    <dimen name="panorama_settings_margin">20dp</dimen>
+    <dimen name="panorama_settings_gap">20dp</dimen>
+    <dimen name="panorama_settings_row_height">59dp</dimen>
+    <dimen name="panorama_settings_graphics_height">82dp</dimen>
+    <dimen name="panorama_settings_choice_height">50dp</dimen>
+    <dimen name="panorama_settings_destination_height">50dp</dimen>
+    <dimen name="panorama_settings_top">10dp</dimen>
+    <dimen name="panorama_settings_detail_top">16dp</dimen>
+    <dimen name="panorama_settings_search_width">48dp</dimen>
+    <dimen name="panorama_settings_title_size">27sp</dimen>
+
+    <style name="panorama_settings_title" parent="TextAppearance.Material3.HeadlineMedium">
+        <item name="android:textSize">@dimen/panorama_settings_title_size</item>
+        <item name="android:letterSpacing">-0.035</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="panorama_settings_theme" parent="ThemeOverlay.Material3.Dark">
+        <item name="materialAlertDialogTheme">@style/PanoramaDialog</item>
+        <item name="android:windowBackground">@color/panorama_background</item>
+        <item name="android:colorBackground">@color/panorama_background</item>
+        <item name="colorSurface">@color/panorama_background</item>
+        <item name="colorSurfaceContainer">@color/panorama_settings_panel</item>
+        <item name="colorSurfaceContainerHigh">@color/panorama_raised</item>
+        <item name="colorSurfaceVariant">@color/panorama_raised</item>
+        <item name="colorOnSurface">@color/panorama_text</item>
+        <item name="colorOnSurfaceVariant">@color/panorama_settings_secondary</item>
+        <item name="colorOnBackground">@color/panorama_text</item>
+        <item name="colorPrimary">@color/panorama_accent</item>
+        <item name="colorOnPrimary">@color/panorama_on_accent</item>
+        <item name="colorPrimaryContainer">@color/panorama_raised</item>
+        <item name="colorOnPrimaryContainer">@color/panorama_accent</item>
+        <item name="colorSecondaryContainer">@color/panorama_raised</item>
+        <item name="colorOnSecondaryContainer">@color/panorama_text</item>
+        <item name="colorControlNormal">@color/panorama_text</item>
+        <item name="android:textColorPrimary">@color/panorama_text</item>
+        <item name="android:textColorSecondary">@color/panorama_settings_secondary</item>
+    </style>
+
+    <style name="panorama_settings_button">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:background">@drawable/panorama_settings_action</item>
+        <item name="android:tint">@color/panorama_text</item>
+        <item name="android:focusable">true</item>
+    </style>
+
+    <style name="panorama_settings_heading">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:accessibilityHeading">true</item>
+        <item name="android:paddingStart">4dp</item>
+        <item name="android:paddingTop">32dp</item>
+        <item name="android:paddingBottom">16dp</item>
+        <item name="android:textColor">@color/panorama_settings_secondary</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:letterSpacing">0.08</item>
+        <item name="android:textAllCaps">true</item>
+    </style>
+</resources>

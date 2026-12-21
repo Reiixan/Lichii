@@ -653,6 +653,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::LoadStorageS16:
     case IR::Opcode::WriteStorageU16:
     case IR::Opcode::WriteStorageS16:
+    case IR::Opcode::WriteGlobalU16:
         info.used_storage_buffer_types |= IR::Type::U16;
         break;
     case IR::Opcode::LoadStorage32:
@@ -905,7 +906,7 @@ void Visit(Info& info, IR::Inst& inst) {
     VisitCbufs(info, inst);
 }
 
-void GatherInfoFromHeader(Environment& env, Info& info) {
+void GatherInfoFromHeader(Environment& env, Info& info, const VaryingState& direct_stores) {
     Stage stage{env.ShaderStage()};
     if (stage == Stage::Compute) {
         return;
@@ -926,6 +927,14 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
         return;
     }
     if (info.loads_indexed_attributes) {
+        // These system inputs have no fallback in the SPIR-V backend: an instruction that reads
+        // one directly needs it declared. The header lists what an indexed load can reach; it
+        // must not clear a direct read it leaves out, as a program without an indexed load keeps
+        // it. Generics are left to the header: the backends read an undeclared generic as a
+        // constant.
+        const auto set_system_input{[&info](IR::Attribute attribute, bool listed) {
+            info.loads.Set(attribute, listed || info.loads[attribute]);
+        }};
         for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
             const IR::Attribute attribute{IR::Attribute::Generic0X + index * 4};
             const auto mask = header.vtg.InputGeneric(index);
@@ -937,26 +946,29 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
             const u16 mask{header.vtg.clip_distances};
             info.loads.Set(IR::Attribute::ClipDistance0 + index, ((mask >> index) & 1) != 0);
         }
-        info.loads.Set(IR::Attribute::PrimitiveId, header.vtg.imap_systemb.primitive_array_id != 0);
-        info.loads.Set(IR::Attribute::Layer, header.vtg.imap_systemb.rt_array_index != 0);
+        set_system_input(IR::Attribute::PrimitiveId, header.vtg.imap_systemb.primitive_array_id != 0);
+        set_system_input(IR::Attribute::Layer, header.vtg.imap_systemb.rt_array_index != 0);
         info.loads.Set(IR::Attribute::ViewportIndex, header.vtg.imap_systemb.viewport_index != 0);
         info.loads.Set(IR::Attribute::PointSize, header.vtg.imap_systemb.point_size != 0);
-        info.loads.Set(IR::Attribute::PositionX, header.vtg.imap_systemb.position_x != 0);
-        info.loads.Set(IR::Attribute::PositionY, header.vtg.imap_systemb.position_y != 0);
-        info.loads.Set(IR::Attribute::PositionZ, header.vtg.imap_systemb.position_z != 0);
-        info.loads.Set(IR::Attribute::PositionW, header.vtg.imap_systemb.position_w != 0);
-        info.loads.Set(IR::Attribute::PointSpriteS, header.vtg.point_sprite_s != 0);
-        info.loads.Set(IR::Attribute::PointSpriteT, header.vtg.point_sprite_t != 0);
+        set_system_input(IR::Attribute::PositionX, header.vtg.imap_systemb.position_x != 0);
+        set_system_input(IR::Attribute::PositionY, header.vtg.imap_systemb.position_y != 0);
+        set_system_input(IR::Attribute::PositionZ, header.vtg.imap_systemb.position_z != 0);
+        set_system_input(IR::Attribute::PositionW, header.vtg.imap_systemb.position_w != 0);
+        set_system_input(IR::Attribute::PointSpriteS, header.vtg.point_sprite_s != 0);
+        set_system_input(IR::Attribute::PointSpriteT, header.vtg.point_sprite_t != 0);
         info.loads.Set(IR::Attribute::FogCoordinate, header.vtg.fog_coordinate != 0);
-        info.loads.Set(IR::Attribute::TessellationEvaluationPointU,
-                       header.vtg.tessellation_eval_point_u != 0);
-        info.loads.Set(IR::Attribute::TessellationEvaluationPointV,
-                       header.vtg.tessellation_eval_point_v != 0);
-        info.loads.Set(IR::Attribute::InstanceId, header.vtg.instance_id != 0);
-        info.loads.Set(IR::Attribute::VertexId, header.vtg.vertex_id != 0);
+        set_system_input(IR::Attribute::TessellationEvaluationPointU,
+                         header.vtg.tessellation_eval_point_u != 0);
+        set_system_input(IR::Attribute::TessellationEvaluationPointV,
+                         header.vtg.tessellation_eval_point_v != 0);
+        set_system_input(IR::Attribute::InstanceId, header.vtg.instance_id != 0);
+        set_system_input(IR::Attribute::VertexId, header.vtg.vertex_id != 0);
         // TODO: Legacy varyings
     }
     if (info.stores_indexed_attributes) {
+        // The header lists the outputs indexed stores may write. Attributes the program stores
+        // directly stay outputs even when the header leaves them out: the backends emit those
+        // stores to the output they declare from this info, and have none to store to otherwise.
         for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
             const IR::Attribute attribute{IR::Attribute::Generic0X + index * 4};
             const auto mask{header.vtg.OutputGeneric(index)};
@@ -991,6 +1003,8 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
         info.stores.Set(IR::Attribute::InstanceId, header.vtg.omap_systemc.instance_id != 0);
         info.stores.Set(IR::Attribute::VertexId, header.vtg.omap_systemc.vertex_id != 0);
         // TODO: Legacy varyings
+        info.indexed_stores = info.stores;
+        info.stores.mask |= direct_stores.mask;
     }
 }
 
@@ -1027,6 +1041,133 @@ bool PositionOnFarPlane(const IR::Program& program) {
     return z_store && w_store && z_block == w_block &&
            z_store->Arg(1).Resolve() == w_store->Arg(1).Resolve();
 }
+// Patch variables exist only in the tessellation stages: evaluation programs read them, control
+// programs write them and read them back. No backend declares one for any other access, which
+// comes from a program no stage can run.
+void RejectPatchAccessOutsideTessellation(Stage stage, const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::GetPatch:
+        if (stage != Stage::TessellationControl && stage != Stage::TessellationEval) {
+            throw NotImplementedException("Patch load outside tessellation programs");
+        }
+        break;
+    case IR::Opcode::SetPatch:
+        if (stage != Stage::TessellationControl) {
+            throw NotImplementedException("Patch store outside tessellation control programs");
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+bool IsGlobalMemoryWrite(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::WriteGlobalS8:
+    case IR::Opcode::WriteGlobalU8:
+    case IR::Opcode::WriteGlobalS16:
+    case IR::Opcode::WriteGlobalU16:
+    case IR::Opcode::WriteGlobal32:
+    case IR::Opcode::WriteGlobal64:
+    case IR::Opcode::WriteGlobal128:
+    case IR::Opcode::GlobalAtomicIAdd32:
+    case IR::Opcode::GlobalAtomicSMin32:
+    case IR::Opcode::GlobalAtomicUMin32:
+    case IR::Opcode::GlobalAtomicSMax32:
+    case IR::Opcode::GlobalAtomicUMax32:
+    case IR::Opcode::GlobalAtomicInc32:
+    case IR::Opcode::GlobalAtomicDec32:
+    case IR::Opcode::GlobalAtomicAnd32:
+    case IR::Opcode::GlobalAtomicOr32:
+    case IR::Opcode::GlobalAtomicXor32:
+    case IR::Opcode::GlobalAtomicExchange32:
+    case IR::Opcode::GlobalAtomicCompareExchange32:
+    case IR::Opcode::GlobalAtomicIAdd64:
+    case IR::Opcode::GlobalAtomicSMin64:
+    case IR::Opcode::GlobalAtomicUMin64:
+    case IR::Opcode::GlobalAtomicSMax64:
+    case IR::Opcode::GlobalAtomicUMax64:
+    case IR::Opcode::GlobalAtomicAnd64:
+    case IR::Opcode::GlobalAtomicOr64:
+    case IR::Opcode::GlobalAtomicXor64:
+    case IR::Opcode::GlobalAtomicExchange64:
+    case IR::Opcode::GlobalAtomicIAdd32x2:
+    case IR::Opcode::GlobalAtomicSMin32x2:
+    case IR::Opcode::GlobalAtomicUMin32x2:
+    case IR::Opcode::GlobalAtomicSMax32x2:
+    case IR::Opcode::GlobalAtomicUMax32x2:
+    case IR::Opcode::GlobalAtomicAnd32x2:
+    case IR::Opcode::GlobalAtomicOr32x2:
+    case IR::Opcode::GlobalAtomicXor32x2:
+    case IR::Opcode::GlobalAtomicExchange32x2:
+    case IR::Opcode::GlobalAtomicAddF32:
+    case IR::Opcode::GlobalAtomicAddF16x2:
+    case IR::Opcode::GlobalAtomicAddF32x2:
+    case IR::Opcode::GlobalAtomicMinF16x2:
+    case IR::Opcode::GlobalAtomicMinF32x2:
+    case IR::Opcode::GlobalAtomicMaxF16x2:
+    case IR::Opcode::GlobalAtomicMaxF32x2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsRoutableStorageDescriptor(const Info& info, const StorageBufferDescriptor& descriptor) {
+    if (info.native_global_bounds) {
+        return true;
+    }
+    constexpr u32 descriptor_size = 0x10;
+    if (descriptor.cbuf_index != 0 || descriptor.cbuf_offset < info.nvn_buffer_base) {
+        return false;
+    }
+    const u32 offset = descriptor.cbuf_offset - info.nvn_buffer_base;
+    if (offset % descriptor_size != 0) {
+        return false;
+    }
+    const u32 slot = offset / descriptor_size;
+    return slot < info.nvn_buffer_used.size() && info.nvn_buffer_used.test(slot);
+}
+
+void MarkRoutedGlobalWriteDescriptors(IR::Program& program) {
+    Info& info{program.info};
+    if (!info.stores_global_memory || info.storage_buffers_descriptors.empty()) {
+        return;
+    }
+    bool writes_all_routable{};
+    for (const IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (!IsGlobalMemoryWrite(inst.GetOpcode())) {
+                continue;
+            }
+            const auto route{program.global_memory_route.find(&inst)};
+            if (route == program.global_memory_route.end() ||
+                route->second >= program.global_memory_routes.size()) {
+                writes_all_routable = true;
+                break;
+            }
+            for (const u32 index : program.global_memory_routes[route->second]) {
+                if (index < info.storage_buffers_descriptors.size() &&
+                    IsRoutableStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
+                    info.storage_buffers_descriptors[index].is_written = true;
+                    info.storage_buffers_descriptors[index].write_extent = {};
+                }
+            }
+        }
+        if (writes_all_routable) {
+            break;
+        }
+    }
+    if (writes_all_routable) {
+        for (StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
+            if (IsRoutableStorageDescriptor(info, desc)) {
+                desc.is_written = true;
+                desc.write_extent = {};
+            }
+        }
+    }
+}
+
 } // Anonymous namespace
 
 void CollectShaderInfoPass(Environment& env, IR::Program& program) {
@@ -1058,12 +1199,21 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
         info.uses_local_invocation_id = true;
     }
 
+    // The attributes this program's instructions store. A merged dual vertex program is collected
+    // again from Vertex A's info, which already holds Vertex A's header outputs: those must not
+    // count as direct stores.
+    VaryingState direct_stores;
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
+            RejectPatchAccessOutsideTessellation(program.stage, inst);
             Visit(info, inst);
+            if (inst.GetOpcode() == IR::Opcode::SetAttribute) {
+                direct_stores.Set(inst.Arg(0).Attribute());
+            }
         }
     }
-    GatherInfoFromHeader(env, info);
+    GatherInfoFromHeader(env, info, direct_stores);
+    MarkRoutedGlobalWriteDescriptors(program);
     info.position_on_far_plane = program.stage == Stage::VertexB && PositionOnFarPlane(program);
 }
 

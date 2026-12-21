@@ -260,6 +260,8 @@ private:
         u8 placed{};
         std::array<bool, JcmsHandCount> logged_sample{};
         std::array<bool, JcmsHandCount> logged_contact{};
+        std::array<u64, JcmsHandCount> optical_cursor{};
+        std::array<bool, JcmsHandCount> logged_optical{};
     };
 
     void PublishHostState();

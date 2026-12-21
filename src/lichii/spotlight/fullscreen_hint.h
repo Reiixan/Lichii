@@ -21,6 +21,10 @@ public:
                       const QString& fullscreen);
     void ShowShaders(QWidget* anchor, int count);
     void SetShaderCount(int count);
+    QRect DismissRect() const;
+
+signals:
+    void Dismissed();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -32,7 +36,6 @@ protected:
 private:
     void ShowAt(QWidget* anchor);
     void Position();
-    QRect DismissRect() const;
 
     Kind kind;
     QWidget* anchor = nullptr;

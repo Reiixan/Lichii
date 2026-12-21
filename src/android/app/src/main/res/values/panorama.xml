@@ -1,0 +1,114 @@
+<resources>
+    <color name="panorama_background">#0C0C13</color>
+    <color name="panorama_surface">#171820</color>
+    <color name="panorama_raised">#22232B</color>
+    <color name="panorama_text">#FAFAFC</color>
+    <color name="panorama_muted">#A5A7B4</color>
+    <color name="panorama_accent">#FF729E</color>
+    <color name="panorama_on_accent">#200F18</color>
+    <color name="panorama_outline">#1CFFFFFF</color>
+
+    <string name="panorama_brand" translatable="false">Lichii</string>
+    <string name="panorama_home">Home</string>
+    <string name="panorama_library">Library</string>
+    <string name="panorama_all_games">All games</string>
+    <string name="panorama_all">All</string>
+    <string name="panorama_switch_one" translatable="false">Switch 1</string>
+    <string name="panorama_switch_two" translatable="false">Switch 2</string>
+    <string name="panorama_homebrew">Homebrew</string>
+    <string name="panorama_options">Options</string>
+    <string name="panorama_favorite">Favorite</string>
+    <string name="panorama_unfavorite">Remove favorite</string>
+    <string name="panorama_favorites">Favorites</string>
+    <string name="panorama_sort">Sort games</string>
+    <string name="panorama_empty_title">Your library starts here</string>
+    <string name="panorama_empty_detail">Choose a folder to see your games in Lichii.</string>
+    <string name="panorama_no_matches">No games match this filter</string>
+    <string name="panorama_loading">Loading games…</string>
+    <string name="panorama_scan_failed">Couldn’t read the game folder</string>
+    <string name="panorama_retry">Try again</string>
+    <string name="panorama_browse">Move left or right to browse</string>
+    <string name="panorama_time">%1$dh %2$dm</string>
+    <string name="panorama_minutes">%1$dm</string>
+    <string name="panorama_shortcuts">ⓧ  %1$s     ⓨ  %2$s     ⓐ  %3$s</string>
+    <plurals name="panorama_game_count">
+        <item quantity="one">%d game</item>
+        <item quantity="other">%d games</item>
+    </plurals>
+
+    <dimen name="panorama_margin">20dp</dimen>
+    <dimen name="panorama_title_size">40sp</dimen>
+    <dimen name="panorama_title_height">60dp</dimen>
+    <dimen name="panorama_action_size">56dp</dimen>
+    <dimen name="panorama_actions_gap">16dp</dimen>
+    <dimen name="panorama_shelf_gap">30dp</dimen>
+    <dimen name="panorama_rail_height">184dp</dimen>
+    <dimen name="panorama_tile">152dp</dimen>
+    <dimen name="panorama_footer_height">72dp</dimen>
+    <dimen name="panorama_wordmark">24sp</dimen>
+
+    <style name="PanoramaText">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">@color/panorama_text</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:gravity">center</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <style name="PanoramaAction" parent="PanoramaText">
+        <item name="android:layout_height">48dp</item>
+        <item name="android:minWidth">48dp</item>
+        <item name="android:background">@drawable/panorama_button</item>
+        <item name="android:focusable">true</item>
+        <item name="android:clickable">true</item>
+        <item name="android:drawablePadding">8dp</item>
+    </style>
+
+    <style name="PanoramaIcon">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:layout_marginStart">8dp</item>
+        <item name="android:background">@drawable/panorama_button</item>
+        <item name="android:focusable">true</item>
+        <item name="android:clickable">true</item>
+        <item name="android:scaleType">center</item>
+    </style>
+
+    <style name="PanoramaFilter" parent="PanoramaAction">
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:textColor">@color/panorama_filter_text</item>
+        <item name="android:background">@drawable/panorama_filter</item>
+        <item name="android:textSize">13sp</item>
+    </style>
+
+    <style name="PanoramaTab" parent="PanoramaAction">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:background">?attr/selectableItemBackground</item>
+        <item name="android:drawableTint">@color/panorama_muted</item>
+        <item name="android:textColor">@color/panorama_muted</item>
+        <item name="android:textSize">13sp</item>
+    </style>
+
+    <style name="PanoramaLibrary">
+        <item name="colorOnBackground">@color/panorama_text</item>
+        <item name="colorSecondary">@color/panorama_muted</item>
+        <item name="colorTertiary">@color/panorama_text</item>
+        <item name="colorOutline">@color/panorama_outline</item>
+        <item name="colorSurface">@color/panorama_background</item>
+        <item name="colorOnSurface">@color/panorama_text</item>
+        <item name="colorSurfaceVariant">@color/panorama_raised</item>
+        <item name="colorOnSurfaceVariant">@color/panorama_muted</item>
+        <item name="colorPrimary">@color/panorama_accent</item>
+        <item name="colorOnPrimary">@color/panorama_on_accent</item>
+        <item name="android:textColorPrimary">@color/panorama_text</item>
+        <item name="android:textColorSecondary">@color/panorama_muted</item>
+        <item name="android:textColorHint">@color/panorama_muted</item>
+    </style>
+</resources>

@@ -9,6 +9,7 @@
 #include <utility>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
+#include <QGridLayout>
 #include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -19,14 +20,14 @@
 #include <QVBoxLayout>
 #include "common/assert.h"
 #include "common/param_package.h"
+#include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
+#include "input_common/drivers/joycon2link.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/main.h"
-#include "qt_common/config/qt_config.h"
-#include "ui_configure_input_player.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_input_player.h"
 #include "lichii/configuration/configure_input_player_widget.h"
@@ -37,6 +38,8 @@
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/util/limitable_input_dialog.h"
+#include "qt_common/config/qt_config.h"
+#include "ui_configure_input_player.h"
 
 const std::array<std::string, ConfigureInputPlayer::ANALOG_SUB_BUTTONS_NUM>
     ConfigureInputPlayer::analog_sub_buttons{{
@@ -107,6 +110,10 @@ QString GetButtonName(Common::Input::ButtonNames button_name) {
         return QObject::tr("Minus");
     case Common::Input::ButtonNames::ButtonHome:
         return QObject::tr("Home");
+    case Common::Input::ButtonNames::ButtonGL:
+        return QObject::tr("GL");
+    case Common::Input::ButtonNames::ButtonGR:
+        return QObject::tr("GR");
     case Common::Input::ButtonNames::ButtonCapture:
         return QObject::tr("Capture");
     case Common::Input::ButtonNames::L1:
@@ -397,6 +404,50 @@ void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackag
 }
 } // namespace
 
+namespace {
+
+class BindingRow final : public QAbstractButton {
+public:
+    BindingRow(const QString& name, QPushButton* binding_) : binding{binding_} {
+        setText(name);
+        setFont(Spotlight::Font(15, 500));
+        setFocusPolicy(Qt::StrongFocus);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setFixedHeight(55);
+        setCursor(Qt::PointingHandCursor);
+        connect(this, &QAbstractButton::clicked, binding, &QPushButton::click);
+        connect(this, &QAbstractButton::clicked, this, [this] { update(); });
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        using namespace Spotlight;
+        QPainter painter(this);
+        painter.fillRect(rect(), underMouse() ? Color::RowHover() : Color::Fill());
+        painter.setPen(Color::Divider());
+        painter.drawLine(rect().bottomLeft(), rect().bottomRight());
+        if (HasKeyboardFocus(this)) {
+            painter.setPen(QPen(Color::Accent(), 2));
+            painter.drawRect(rect().adjusted(1, 1, -1, -1));
+        }
+        const QRect field = rect().adjusted(20, 0, -20, 0);
+        const int label =
+            std::min(field.width() * 2 / 3, fontMetrics().horizontalAdvance(text()) + 4);
+        painter.setPen(isEnabled() ? Color::Text() : Color::TextDisabled());
+        painter.drawText(field, Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, label));
+        painter.setPen(isEnabled() ? Color::Accent() : Color::TextDisabled());
+        painter.drawText(
+            field, Qt::AlignVCenter | Qt::AlignRight,
+            fontMetrics().elidedText(binding->text(), Qt::ElideRight, field.width() - label - 12));
+    }
+
+private:
+    QPushButton* binding;
+};
+
+} // namespace
+
 InputBindingButton::InputBindingButton(QWidget* parent) : QPushButton(parent) {
     setAttribute(Qt::WA_Hover);
     setCursor(Qt::PointingHandCursor);
@@ -453,6 +504,12 @@ void InputBindingButton::paintEvent(QPaintEvent*) {
 }
 
 QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
+    if (param.Has("alt")) {
+        Common::ParamPackage first = param;
+        first.Erase("alt");
+        return QStringLiteral("%1 / %2").arg(
+            ButtonToText(first), ButtonToText(Common::ParamPackage{param.Get("alt", "")}));
+    }
     if (!param.Has("engine")) {
         return QObject::tr("[not set]");
     }
@@ -679,7 +736,13 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
             HandleClick(
                 button, button_id,
                 [=, this](const Common::ParamPackage& params) {
-                    emulated_controller->SetButtonParam(button_id, params);
+                    // Rebinding the button keeps its second binding.
+                    const auto old_param = emulated_controller->GetButtonParam(button_id);
+                    Common::ParamPackage new_param = params;
+                    if (old_param.Has("alt")) {
+                        new_param.Set("alt", old_param.Get("alt", ""));
+                    }
+                    emulated_controller->SetButtonParam(button_id, new_param);
                 },
                 InputCommon::Polling::InputType::Button);
         });
@@ -693,6 +756,25 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                         emulated_controller->SetButtonParam(button_id, {});
                         button_map[button_id]->setText(tr("[not set]"));
                     });
+                    if (param.Has("engine")) {
+                        context_menu.addAction(tr("Set second binding"), [&] {
+                            HandleClick(
+                                button_map[button_id], button_id,
+                                [=, this](const Common::ParamPackage& params) {
+                                    auto new_param = emulated_controller->GetButtonParam(button_id);
+                                    new_param.Set("alt", params.Serialize());
+                                    emulated_controller->SetButtonParam(button_id, new_param);
+                                },
+                                InputCommon::Polling::InputType::Button);
+                        });
+                    }
+                    if (param.Has("alt")) {
+                        context_menu.addAction(tr("Clear second binding"), [&] {
+                            param.Erase("alt");
+                            button_map[button_id]->setText(ButtonToText(param));
+                            emulated_controller->SetButtonParam(button_id, param);
+                        });
+                    }
                     if (param.Has("code") || param.Has("button") || param.Has("hat")) {
                         context_menu.addAction(MenuIcon("arrows-down-up"), tr("Invert button"), [&] {
                             const bool invert_value = !param.Get("inverted", false);
@@ -1052,6 +1134,11 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
     if (debug) {
         ui->buttonScreenshot->setEnabled(false);
         ui->buttonHome->setEnabled(false);
+        // Lets a JoyCon2Link Direct Dual device map onto the debug controller's fixed Pro layout.
+        if (Settings::values.enable_joycon2link_direct.GetValue()) {
+            index_controller_type_pairs.emplace_back(ui->comboControllerType->count(),
+                                                     Core::HID::NpadStyleIndex::Fullkey);
+        }
         ui->comboControllerType->addItem(tr("Pro Controller"));
     } else {
         SetConnectableControllers();
@@ -1074,19 +1161,33 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                 hid_core.GetEmulatedController(Core::HID::NpadIdType::Player1);
             auto* emulated_controller_handheld =
                 hid_core.GetEmulatedController(Core::HID::NpadIdType::Handheld);
-            bool is_connected = emulated_controller->IsConnected(true);
+            const bool is_connected = emulated_controller->IsConnected(true);
+            // Direct styles are Player 1. A disconnected P1 widget can still point at
+            // Handheld (index 8). Writing the new style there makes Join, Split and Apply
+            // persist it on Handheld instead of Player 1.
+            const bool direct_player = Settings::values.enable_joycon2link_direct.GetValue() &&
+                                       type != Core::HID::NpadStyleIndex::Handheld;
 
-            emulated_controller_p1->SetNpadStyleIndex(type);
-            emulated_controller_handheld->SetNpadStyleIndex(type);
-            if (is_connected) {
-                if (type == Core::HID::NpadStyleIndex::Handheld) {
-                    emulated_controller_p1->Disconnect();
-                    emulated_controller_handheld->Connect(true);
-                    emulated_controller = emulated_controller_handheld;
-                } else {
+            if (direct_player) {
+                emulated_controller_p1->SetNpadStyleIndex(type);
+                if (is_connected) {
                     emulated_controller_handheld->Disconnect();
                     emulated_controller_p1->Connect(true);
-                    emulated_controller = emulated_controller_p1;
+                }
+                emulated_controller = emulated_controller_p1;
+            } else {
+                emulated_controller_p1->SetNpadStyleIndex(type);
+                emulated_controller_handheld->SetNpadStyleIndex(type);
+                if (is_connected) {
+                    if (type == Core::HID::NpadStyleIndex::Handheld) {
+                        emulated_controller_p1->Disconnect();
+                        emulated_controller_handheld->Connect(true);
+                        emulated_controller = emulated_controller_handheld;
+                    } else {
+                        emulated_controller_handheld->Disconnect();
+                        emulated_controller_p1->Connect(true);
+                        emulated_controller = emulated_controller_p1;
+                    }
                 }
             }
             ui->controllerFrame->SetController(emulated_controller);
@@ -1169,6 +1270,84 @@ void ConfigureInputPlayer::RestoreConfiguration() {
         return;
     }
     emulated_controller->RestoreConfig();
+}
+
+void ConfigureInputPlayer::SetBindingListVisible(bool visible) {
+    ui->header->setVisible(!visible);
+    ui->body->setVisible(!visible);
+    if (!binding_list && visible) {
+        binding_list = new QWidget;
+        binding_list->setProperty("spotlightTransparent", true);
+        auto* grid = new QGridLayout(binding_list);
+        grid->setContentsMargins(0, 0, 0, 0);
+        grid->setSpacing(0);
+        grid->setColumnStretch(0, 1);
+        grid->setColumnStretch(1, 1);
+        int index = 0;
+        const auto add = [&](const QString& name, QPushButton* source) {
+            if (!source->isVisibleTo(ui->body)) {
+                return;
+            }
+            auto* row = new BindingRow(name, source);
+            grid->addWidget(row, index / 2, index % 2);
+            ++index;
+            row->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(row, &QWidget::customContextMenuRequested, this,
+                    [this, row, source](const QPoint& pos) {
+                        emit source->customContextMenuRequested(
+                            source->mapFromGlobal(row->mapToGlobal(pos)));
+                        emit BindingsChanged();
+                    });
+            const auto refresh = [row, source] {
+                row->setEnabled(source->isEnabled());
+                row->setAccessibleDescription(source->text());
+                row->update();
+            };
+            connect(this, &ConfigureInputPlayer::BindingsChanged, row, refresh);
+            refresh();
+        };
+        add(tr("A"), ui->buttonA);
+        add(tr("B"), ui->buttonB);
+        add(tr("X"), ui->buttonX);
+        add(tr("Y"), ui->buttonY);
+        add(ui->buttonMiscButtonsPlusGroup->title(), ui->buttonPlus);
+        add(tr("Minus"), ui->buttonMinus);
+        add(tr("L"), ui->buttonL);
+        add(ui->buttonShoulderButtonsRGroup->title(), ui->buttonR);
+        add(ui->buttonShoulderButtonsButtonZLGroup->title(), ui->buttonZL);
+        add(ui->buttonShoulderButtonsZRGroup->title(), ui->buttonZR);
+        add(tr("Left SL"), ui->buttonSLLeft);
+        add(tr("Left SR"), ui->buttonSRLeft);
+        add(tr("Right SL"), ui->buttonSLRight);
+        add(tr("Right SR"), ui->buttonSRRight);
+        add(tr("D-pad up"), ui->buttonDpadUp);
+        add(tr("D-pad down"), ui->buttonDpadDown);
+        add(tr("D-pad left"), ui->buttonDpadLeft);
+        add(tr("D-pad right"), ui->buttonDpadRight);
+        for (std::size_t stick = 0; stick < analog_map_buttons.size(); ++stick) {
+            const auto name = stick == 0 ? ui->LStick->title() : ui->RStick->title();
+            const auto& directions = analog_map_buttons[stick];
+            add(tr("%1 up").arg(name), directions[0]);
+            add(tr("%1 down").arg(name), directions[1]);
+            add(tr("%1 left").arg(name), directions[2]);
+            add(tr("%1 right").arg(name), directions[3]);
+        }
+        add(tr("Press left stick"), ui->buttonLStick);
+        add(tr("Press right stick"), ui->buttonRStick);
+        add(tr("Home"), ui->buttonHome);
+        add(tr("Capture"), ui->buttonScreenshot);
+        ui->main->addWidget(binding_list);
+        connect(ui->comboControllerType, &QComboBox::currentIndexChanged, binding_list, [this] {
+            const bool shown = !binding_list->isHidden();
+            delete binding_list;
+            binding_list = nullptr;
+            SetBindingListVisible(shown);
+        });
+    }
+    if (binding_list) {
+        binding_list->setVisible(visible);
+        emit BindingsChanged();
+    }
 }
 
 void ConfigureInputPlayer::showEvent(QShowEvent* event) {
@@ -1427,6 +1606,7 @@ void ConfigureInputPlayer::UpdateUI() {
         modifier_slider->setVisible(!is_controller);
         range_groupbox->setVisible(is_controller);
     }
+    emit BindingsChanged();
 }
 
 void ConfigureInputPlayer::SetConnectableControllers() {
@@ -1767,9 +1947,127 @@ void ConfigureInputPlayer::UpdateControllerButtonNames() {
     }
 }
 
+namespace {
+Core::HID::NpadStyleIndex DirectJoyConStyle(int pad) {
+    constexpr std::array styles{Core::HID::NpadStyleIndex::JoyconLeft,
+                               Core::HID::NpadStyleIndex::JoyconRight,
+                               Core::HID::NpadStyleIndex::JoyconDual};
+    return styles.at(static_cast<std::size_t>(pad));
+}
+} // namespace
+
+int ConfigureInputPlayer::DirectJoyConDeviceIndex(int pad) const {
+    const auto it = std::find_if(input_devices.begin(), input_devices.end(),
+                                 [pad](const auto& device) {
+        return device.Get("engine", "") == "joycon2link" && device.Get("pad", -1) == pad;
+    });
+    return it == input_devices.end() ? -1 : static_cast<int>(it - input_devices.begin());
+}
+
+bool ConfigureInputPlayer::CanSelectDirectJoyCon(int pad) const {
+    return DirectJoyConDeviceIndex(pad) >= 0 &&
+           GetIndexFromControllerType(DirectJoyConStyle(pad)) >= 0;
+}
+
+void ConfigureInputPlayer::SelectDirectJoyCon(int pad) {
+    if (CanSelectDirectJoyCon(pad)) {
+        ui->comboDevices->setCurrentIndex(DirectJoyConDeviceIndex(pad));
+        UpdateMappingWithDefaults();
+    }
+}
+
+bool ConfigureInputPlayer::UsesDirectJoyCon() const {
+    const auto devices = emulated_controller->GetMappedDevices();
+    return !devices.empty() && std::all_of(devices.begin(), devices.end(), [](const auto& device) {
+        return device.Get("engine", "") == "joycon2link";
+    });
+}
+
+InputCommon::JoyCon2LinkBindings ConfigureInputPlayer::CurrentBindings() const {
+    InputCommon::JoyCon2LinkBindings bindings;
+    for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+        bindings.buttons[i] = emulated_controller->GetButtonParam(i);
+    }
+    for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+        bindings.sticks[i] = emulated_controller->GetStickParam(i);
+    }
+    for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+        bindings.motions[i] = emulated_controller->GetMotionParam(i);
+    }
+    return bindings;
+}
+
+InputCommon::JoyCon2LinkBindings ConfigureInputPlayer::DirectLayoutDefaults() const {
+    const auto style = emulated_controller->GetNpadStyleIndex(true);
+    const int pad = style == Core::HID::NpadStyleIndex::JoyconLeft    ? 0
+                    : style == Core::HID::NpadStyleIndex::JoyconRight ? 1
+                                                                      : 2;
+    const int index = DirectJoyConDeviceIndex(pad);
+    if (index < 0) {
+        return {};
+    }
+    const auto& device = input_devices[index];
+    return InputCommon::JoyCon2LinkBindingsFromMappings(
+        input_subsystem->GetButtonMappingForDevice(device),
+        input_subsystem->GetAnalogMappingForDevice(device),
+        input_subsystem->GetMotionMappingForDevice(device));
+}
+
+void ConfigureInputPlayer::KeepCustomDirectBindings(
+    const InputCommon::JoyCon2LinkBindings& previous,
+    const InputCommon::JoyCon2LinkBindings& defaults, int hand) {
+    auto bindings = CurrentBindings();
+    InputCommon::KeepCustomJoyCon2LinkBindings(bindings, previous, defaults, hand);
+    for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+        emulated_controller->SetButtonParam(i, bindings.buttons[i]);
+    }
+    for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+        emulated_controller->SetStickParam(i, bindings.sticks[i]);
+    }
+    for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+        emulated_controller->SetMotionParam(i, bindings.motions[i]);
+    }
+    UpdateUI();
+}
+
 void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     if (ui->comboDevices->currentIndex() == 0) {
         return;
+    }
+
+    // A copy: changing the controller type below runs signal handlers that may refresh
+    // input_devices.
+    const auto device = input_devices[ui->comboDevices->currentIndex()];
+    if (device.Get("engine", "") == "joycon2link") {
+        const int pad = device.Get("pad", -1);
+        if (pad < 0 || pad > 2) {
+            UpdateUI();
+            return;
+        }
+        int style_index = GetIndexFromControllerType(DirectJoyConStyle(pad));
+        if (pad == 2 && style_index < 0) {
+            style_index = GetIndexFromControllerType(Core::HID::NpadStyleIndex::Fullkey);
+        }
+        if (style_index < 0) {
+            UpdateUI();
+            return;
+        }
+        ui->comboControllerType->setCurrentIndex(style_index);
+        if (player_index == 0) {
+            // The type handler only moves P1 between its Player1 and Handheld controllers
+            // while P1 is connected. If P1 started as Handheld and was disconnected, the
+            // mappings below and a later ConnectPlayer(true) would land on Handheld. Point
+            // P1 at the controller for the Direct style now, connected or not.
+            const auto type = GetControllerTypeFromIndex(style_index);
+            auto* const target = hid_core.GetEmulatedController(
+                type == Core::HID::NpadStyleIndex::Handheld ? Core::HID::NpadIdType::Handheld
+                                                            : Core::HID::NpadIdType::Player1);
+            if (target != emulated_controller) {
+                target->SetNpadStyleIndex(type);
+                emulated_controller = target;
+                ui->controllerFrame->SetController(emulated_controller);
+            }
+        }
     }
 
     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
@@ -1832,7 +2130,6 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     }
 
     // Reset controller bindings
-    const auto& device = input_devices[ui->comboDevices->currentIndex()];
     auto button_mappings = input_subsystem->GetButtonMappingForDevice(device);
     auto analog_mappings = input_subsystem->GetAnalogMappingForDevice(device);
     auto motion_mappings = input_subsystem->GetMotionMappingForDevice(device);

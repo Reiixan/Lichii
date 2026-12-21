@@ -130,8 +130,10 @@ AboutDialog::AboutDialog(QWidget* parent) : Spotlight::Dialog(parent) {
     identity_row->addWidget(logo);
     auto* identity = new QVBoxLayout;
     identity->setSpacing(4);
-    auto* name = new QLabel(QStringLiteral("Lichii"), this);
-    name->setFont(Spotlight::DisplayFont(34));
+    const auto label = QString::fromUtf8(Common::g_build_label);
+    auto* name = new QLabel(label.isEmpty() ? QStringLiteral("Lichii") : label, this);
+    name->setFont(Spotlight::DisplayFont(label.isEmpty() ? 34 : 19));
+    name->setWordWrap(true);
     identity->addWidget(name);
     QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     mono.setPixelSize(12);
@@ -139,8 +141,16 @@ AboutDialog::AboutDialog(QWidget* parent) : Spotlight::Dialog(parent) {
                              Spotlight::Color::TextSecondary());
     build->setTextFormat(Qt::PlainText);
     build->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    build->setText(QStringLiteral("%1 (%2)").arg(QString::fromStdString(lichii_build_version),
-                                                 QString::fromUtf8(Common::g_build_date).left(10)));
+    const auto date = QString::fromUtf8(Common::g_build_date).left(10);
+    if (label.isEmpty()) {
+        build->setText(
+            QStringLiteral("%1 (%2)").arg(QString::fromStdString(lichii_build_version), date));
+    } else {
+        build->setText(QStringLiteral("%1 | %2 (%3)\n%4")
+                           .arg(QString::fromUtf8(Common::g_build_release_tag),
+                                QString::fromUtf8(Common::g_compiler_id), date,
+                                QString::fromUtf8(Common::g_scm_rev)));
+    }
     identity->addWidget(build);
     identity_row->addLayout(identity, 1);
     layout->addLayout(identity_row);

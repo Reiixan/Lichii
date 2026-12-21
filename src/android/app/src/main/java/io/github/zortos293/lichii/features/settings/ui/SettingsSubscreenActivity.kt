@@ -52,6 +52,7 @@ class SettingsSubscreenActivity : AppCompatActivity() {
         ThemeHelper.setTheme(this)
 
         super.onCreate(savedInstanceState)
+        applySettingsChrome()
 
         binding = ActivitySettingsBinding.inflate(layoutInflater)
         setContentView(binding.root)

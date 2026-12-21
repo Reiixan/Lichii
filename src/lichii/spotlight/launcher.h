@@ -53,6 +53,7 @@ public:
     void SetLibraryAvailable(bool available);
     void SetInlineEmulation(bool running);
     void SetInlineFullscreen(bool fullscreen);
+    void UpdateBannerVisibility();
 
 signals:
     void RescanRequested();
@@ -87,6 +88,7 @@ private:
     QWidget* edges = nullptr;
     QAction* pin_menu;
     bool library_available = false;
+    int library_count = 0;
     bool showing_game = false;
     bool inline_emulation = false;
     bool inline_fullscreen = false;

@@ -37,6 +37,8 @@ void SsaRewritePass(IR::Program& program);
 void PositionPass(Environment& env, IR::Program& program);
 void BlitConstantsPass(Environment& env, IR::Program& program);
 void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info);
+/// How many times this thread has run the texture pass's handle search (for tests).
+[[nodiscard]] u64 TrackCalls();
 void LimitSampledTextureArrays(IR::Program& program, const HostTranslateInfo& host_info);
 /// Shrinks the texture arrays of a pipeline's stages to fit the descriptor set limits, which count
 /// every stage; LimitSampledTextureArrays sizes a stage's arrays as if it had them to itself

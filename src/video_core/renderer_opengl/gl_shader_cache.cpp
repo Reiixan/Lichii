@@ -453,10 +453,29 @@ ComputePipeline* ShaderCache::CurrentComputePipeline() {
         kepler_compute->IsNativeMode() ? static_cast<u32>(qmd.local_crs_alloc.Value()) : 0U};
     const auto [pair, is_new]{compute_cache.try_emplace(lookup)};
     auto& pipeline{pair->second};
+    u32 retries{};
     if (!is_new) {
-        return pipeline.get();
+        if (pipeline) {
+            return pipeline.get();
+        }
+        // Refused for a handle bank that came from the bound-buffer register, which the lookup key
+        // leaves out: translate again when the guest set another one.
+        const auto refusal{compute_bank_refusals.find(lookup)};
+        if (refusal == compute_bank_refusals.end() ||
+            !VideoCommon::RetryComputeHandleBankRefusal(refusal->second.bound_buffer,
+                                                        kepler_compute->regs.tex_cb_index,
+                                                        refusal->second.retries)) {
+            return nullptr;
+        }
+        retries = refusal->second.retries + 1;
+        compute_bank_refusals.erase(refusal);
     }
-    pipeline = CreateComputePipeline(key, shader);
+    std::optional<u32> refused_bound_buffer;
+    pipeline = CreateComputePipeline(key, shader, &refused_bound_buffer);
+    if (!pipeline && refused_bound_buffer) {
+        compute_bank_refusals.insert_or_assign(
+            lookup, ComputeHandleBankRefusal{*refused_bound_buffer, retries});
+    }
     return pipeline.get();
 }
 
@@ -587,7 +606,8 @@ std::unique_ptr<GraphicsPipeline> ShaderCache::CreateGraphicsPipeline(
 }
 
 std::unique_ptr<ComputePipeline> ShaderCache::CreateComputePipeline(
-    const ComputePipelineKey& key, const VideoCommon::ShaderInfo* shader) {
+    const ComputePipelineKey& key, const VideoCommon::ShaderInfo* shader,
+    std::optional<u32>* refused_bound_buffer) {
     const GPUVAddr program_base{kepler_compute->regs.code_loc.Address()};
     const auto& qmd{kepler_compute->launch_description};
     ComputeEnvironment env{*kepler_compute, *gpu_memory, program_base, qmd.program_start,
@@ -595,7 +615,7 @@ std::unique_ptr<ComputePipeline> ShaderCache::CreateComputePipeline(
     env.SetCachedSize(shader->size_bytes);
 
     main_pools.ReleaseContents();
-    auto pipeline{CreateComputePipeline(main_pools, key, env)};
+    auto pipeline{CreateComputePipeline(main_pools, key, env, false, refused_bound_buffer)};
     if (!pipeline || shader_cache_filename.empty()) {
         return pipeline;
     }
@@ -606,7 +626,7 @@ std::unique_ptr<ComputePipeline> ShaderCache::CreateComputePipeline(
 
 std::unique_ptr<ComputePipeline> ShaderCache::CreateComputePipeline(
     ShaderContext::ShaderPools& pools, const ComputePipelineKey& key, Shader::Environment& env,
-    bool force_context_flush) try {
+    bool force_context_flush, std::optional<u32>* refused_bound_buffer) try {
     auto hash = key.Hash();
     LOG_INFO(Render_OpenGL, "{:#016x}", hash);
 
@@ -622,6 +642,7 @@ std::unique_ptr<ComputePipeline> ShaderCache::CreateComputePipeline(
         throw Shader::RuntimeError("Compute program reads constant buffer mask {:#x}",
                                    program.info.constant_buffer_mask);
     }
+    VideoCommon::CheckComputeHandleBanks(program.info);
     const u32 num_storage_buffers{Shader::NumDescriptors(program.info.storage_buffers_descriptors)};
     Shader::RuntimeInfo info;
     info.glasm_use_storage_buffers = num_storage_buffers <= device.GetMaxGLASMStorageBufferBlocks();
@@ -642,6 +663,12 @@ std::unique_ptr<ComputePipeline> ShaderCache::CreateComputePipeline(
         UNREACHABLE();
     }
     return std::make_unique<ComputePipeline>(device, texture_cache, buffer_cache, program_manager, program.info, code, code_spirv, force_context_flush);
+} catch (const VideoCommon::ComputeHandleBankError& exception) {
+    LOG_ERROR(Render_OpenGL, "{}", exception.what());
+    if (refused_bound_buffer != nullptr) {
+        *refused_bound_buffer = VideoCommon::RetryableComputeHandleBank(env, exception.bank);
+    }
+    return nullptr;
 } catch (const VideoCommon::MissingLocalMemoryLayout&) {
     LOG_INFO(Render_OpenGL,
              "Compute pipeline record {:016x} has no native local memory layout; the program is "

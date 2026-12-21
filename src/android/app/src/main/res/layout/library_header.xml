@@ -1,0 +1,155 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingHorizontal="@dimen/library_margin"
+    android:paddingTop="10dp"
+    android:paddingBottom="8dp">
+
+    <LinearLayout
+        android:id="@+id/toolbar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:layout_marginBottom="12dp">
+
+        <ImageButton
+            android:id="@+id/backHome"
+            style="@style/LibraryAction"
+            android:layout_marginStart="0dp"
+            android:contentDescription="@string/panorama_home"
+            android:src="@drawable/panorama_arrow_left" />
+
+        <TextView
+            style="@style/PanoramaText"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_marginStart="12dp"
+            android:gravity="start"
+            android:letterSpacing="-0.04"
+            android:text="@string/panorama_library"
+            android:textSize="25sp"
+            android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@+id/view_button"
+            style="@style/LibraryAction"
+            android:contentDescription="@string/library_view"
+            android:src="@drawable/panorama_squares_four" />
+
+        <ImageButton
+            android:id="@+id/filter_button"
+            style="@style/LibraryAction"
+            android:contentDescription="@string/panorama_sort"
+            android:src="@drawable/panorama_arrows_down_up" />
+
+        <ImageButton
+            android:id="@+id/settings_button"
+            style="@style/LibraryAction"
+            android:contentDescription="@string/preferences_settings"
+            android:src="@drawable/panorama_gear_six" />
+
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <FrameLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1">
+
+            <EditText
+                android:id="@+id/search_text"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:background="@drawable/library_pill"
+                android:drawableStart="@drawable/panorama_magnifying_glass"
+                android:drawablePadding="10dp"
+                android:gravity="start|center_vertical"
+                android:hint="@string/home_search_games"
+                android:imeOptions="actionSearch|flagNoFullscreen"
+                android:inputType="text"
+                android:paddingStart="16dp"
+                android:paddingEnd="48dp"
+                android:singleLine="true"
+                android:textColor="@color/panorama_text"
+                android:textColorHint="#E0E1EB"
+                android:textSize="16sp" />
+
+            <ImageButton
+                android:id="@+id/clear_button"
+                style="@style/LibraryAction"
+                android:layout_gravity="center_vertical|end"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:src="@drawable/ic_clear"
+                android:contentDescription="@string/clear"
+                android:visibility="gone" />
+
+        </FrameLayout>
+
+        <ImageButton
+            android:id="@+id/launch_qlaunch"
+            style="@style/LibraryAction"
+            android:contentDescription="@string/qlaunch_applet"
+            android:src="@drawable/ic_home"
+            android:visibility="gone" />
+
+        <ImageButton
+            android:id="@+id/add_directory"
+            style="@style/LibraryAction"
+            android:contentDescription="@string/add_game_folder"
+            android:src="@drawable/panorama_plus"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/done"
+            style="@style/PanoramaAction"
+            android:layout_marginStart="8dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:text="@string/done"
+            android:textSize="16sp"
+            android:visibility="gone" />
+
+    </LinearLayout>
+
+    <HorizontalScrollView
+        android:id="@+id/filters"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:layout_gravity="center_horizontal"
+        android:scrollbars="none"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="52dp"
+            android:padding="2dp"
+            android:background="@drawable/panorama_button"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/all"
+                style="@style/LibraryFilter"
+                android:text="@string/panorama_all" />
+
+            <TextView
+                android:id="@+id/favorites"
+                style="@style/LibraryFilter"
+                android:text="@string/panorama_favorites" />
+
+            <TextView
+                android:id="@+id/recent"
+                style="@style/LibraryFilter"
+                android:text="@string/library_recent" />
+
+        </LinearLayout>
+    </HorizontalScrollView>
+
+</LinearLayout>

@@ -99,6 +99,26 @@ TEST_CASE("Kernel parameter pointers win over 16-byte aligned strides",
     CHECK(fixture.TrackedOffsets() == std::vector<u32>{0x178});
 }
 
+TEST_CASE("A word that only decides a select is not taken for the pointer",
+          "[shader][storage_buffer]") {
+    // The address is chosen by a select whose condition compares a constant buffer word (a
+    // pointer against null, say), and the address itself reaches no constant buffer pointer. The
+    // word only steers which value is used, so binding its buffer reads the access through the
+    // wrong one.
+    KernelProgram fixture;
+    fixture.env.native = GENERATE(false, true);
+    const u32 compared = GENERATE(0x180U, 0x790U); // inside and outside the NVN bias range
+    CAPTURE(fixture.env.native, compared);
+    IR::IREmitter ir{fixture.entry};
+    const IR::U32 lane{ir.LocalInvocationIdX()};
+    const IR::U1 present{ir.INotEqual(Word(ir, compared), ir.Imm32(0))};
+    const IR::U32 cell{IR::U32{ir.Select(present, ir.ShiftLeftLogical(lane, ir.Imm32(4)),
+                                         ir.ShiftLeftLogical(lane, ir.Imm32(5)))}};
+    const IR::U32 low{ir.IAdd(cell, ir.LocalInvocationIdY())};
+    static_cast<void>(ir.LoadGlobal32(Address(ir, low, ir.LocalInvocationIdZ())));
+    CHECK(fixture.TrackedOffsets().empty());
+}
+
 TEST_CASE("Filter tap offset tables are not taken for the weight pointer",
           "[shader][storage_buffer]") {
     KernelProgram fixture;

@@ -615,10 +615,75 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         }
     }
 #endif
+    m_shared_code_cache = config.shared_code_cache;
     m_jit.emplace(config);
 }
 
+#ifdef ARCHITECTURE_x86_64
+void ArmDynarmic64::RegisterStaticModule(std::string_view name, u64 base, size_t size) {
+    if (m_shared_code_cache && Settings::values.static_cpu.GetValue() &&
+        size >= sizeof(u32) && size <= 512_MiB && size % sizeof(u32) == 0) {
+        m_static_modules.push_back({std::string{name}, base, size});
+    }
+}
+
+void ArmDynarmic64::CompileStaticModules() {
+    using namespace std::chrono;
+    if (m_static_modules.empty() || m_next_report) {
+        return;
+    }
+    auto& process = *m_cb->m_process;
+    std::erase_if(m_static_modules, [&](const StaticModule& module) {
+        const auto& [name, base, size] = module;
+        const auto start = steady_clock::now();
+        Kernel::KMemoryInfo info{};
+        Kernel::Svc::PageInfo page{};
+        if (R_FAILED(process.GetPageTable().QueryInfo(&info, &page, base)) ||
+            info.GetEndAddress() - base < size ||
+            info.GetPermission() != Kernel::KMemoryPermission::UserReadExecute) {
+            return true;
+        }
+        std::vector<u32> text(size / sizeof(u32));
+        if (!process.GetMemory().ReadBlock(base, text.data(), size)) {
+            return true;
+        }
+        const auto budget = name == "main" || name == "nro" || name == "nso" ? 65536 : 4096;
+        const auto stats = m_jit->CompileStatic(base, text, budget);
+        const auto elapsed = duration_cast<microseconds>(steady_clock::now() - start);
+        LOG_INFO(Core_ARM,
+                 "StaticCPU {{\"event\":\"compiled\",\"program_id\":\"{:016X}\",\"module\":\"{}\","
+                 "\"base\":\"{:#x}\",\"text_bytes\":{},\"planned\":{},\"compiled\":{},"
+                 "\"guest_instructions\":{},\"native_bytes\":{},\"executed\":0,\"prepare_us\":{}}}",
+                 process.GetProgramId(), name, base, size, stats.planned, stats.compiled,
+                 stats.guest_instructions, stats.native_bytes, elapsed.count());
+        return false;
+    });
+    if (!m_static_modules.empty()) {
+        m_next_report = steady_clock::now() + seconds{2};
+    }
+}
+
+void ArmDynarmic64::ReportStaticExecution() const {
+    for (const auto& [name, base, size] : m_static_modules) {
+        const auto stats = m_jit->GetStaticStats(base);
+        LOG_INFO(Core_ARM,
+                 "StaticCPU {{\"event\":\"execution\",\"program_id\":\"{:016X}\",\"module\":\"{}\","
+                 "\"base\":\"{:#x}\",\"executed\":{},\"jit_compiled\":{},\"invalidations\":{},"
+                 "\"cache_clears\":{}}}",
+                 m_cb->m_process->GetProgramId(), name, base, stats.executed, stats.jit_compiled,
+                 stats.invalidations, stats.cache_clears);
+    }
+}
+#endif
+
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
+#ifdef ARCHITECTURE_x86_64
+    if (m_next_report && (++m_static_runs % 1024) == 0 &&
+        std::chrono::steady_clock::now() >= *m_next_report) {
+        ReportStaticExecution();
+        m_next_report = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    }
+#endif
     m_jit->ClearExclusiveState();
     if (m_core_index >= g_jit_counters.size()) {
         return TranslateHaltReason(m_jit->Run());
@@ -690,7 +755,13 @@ ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProc
     MakeJit(&page_table_impl, page_table.GetAddressSpaceWidth());
 }
 
-ArmDynarmic64::~ArmDynarmic64() = default;
+ArmDynarmic64::~ArmDynarmic64() {
+#ifdef ARCHITECTURE_x86_64
+    if (m_next_report) {
+        ReportStaticExecution();
+    }
+#endif
+}
 
 void ArmDynarmic64::SetTpidrroEl0(u64 value) {
     m_cb->m_tpidrro_el0 = value;

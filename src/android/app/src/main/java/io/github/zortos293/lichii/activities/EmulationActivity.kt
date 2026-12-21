@@ -42,6 +42,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.navigation.fragment.NavHostFragment
 import androidx.preference.PreferenceManager
 import io.github.zortos293.lichii.NativeLibrary
@@ -55,6 +56,7 @@ import io.github.zortos293.lichii.features.settings.model.IntSetting
 import io.github.zortos293.lichii.features.settings.model.Settings
 import io.github.zortos293.lichii.model.EmulationViewModel
 import io.github.zortos293.lichii.model.Game
+import io.github.zortos293.lichii.model.PendingRomSwap
 import io.github.zortos293.lichii.network.NetPlayManager
 import io.github.zortos293.lichii.utils.InputHandler
 import io.github.zortos293.lichii.utils.Log
@@ -71,7 +73,6 @@ import androidx.core.os.BundleCompat
 class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager.InputDeviceListener {
     private lateinit var binding: ActivityEmulationBinding
 
-    var isActivityRecreated = false
     private lateinit var nfcReader: NfcReader
     private lateinit var inputManager: InputManager
 
@@ -92,16 +93,11 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
 
     private var foregroundService: Intent? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var pendingRomSwapIntent: Intent? = null
-    private var isWaitingForRomSwapStop = false
-    private var romSwapNativeStopped = false
-    private var romSwapThreadStopped = false
-    private var romSwapGeneration = 0
     private var hasEmulationSession = processHasEmulationSession
     private val romSwapStopTimeoutRunnable = Runnable { onRomSwapStopTimeout() }
 
     private fun onRomSwapStopTimeout() {
-        if (!isWaitingForRomSwapStop) {
+        if (emulationViewModel.pendingSwap == null) {
             return
         }
         Log.warning("[EmulationActivity] ROM swap stop timed out; retrying native stop and continuing to wait")
@@ -124,7 +120,8 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
 
         super.onCreate(savedInstanceState)
 
-        NativeConfig.reloadGlobalConfig()
+        val restoringSession = emulationViewModel.session != null
+        if (!restoringSession) NativeConfig.reloadGlobalConfig()
 
         InputHandler.updateControllerData()
         val players = NativeConfig.getInputSettings(true)
@@ -157,7 +154,9 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
         setContentView(binding.root)
 
         val launchIntent = Intent(intent)
-        val shouldDeferLaunchForSwap = hasEmulationSession && isSwapIntent(launchIntent)
+        val shouldDeferLaunchForSwap =
+            !restoringSession && emulationViewModel.pendingSwap == null &&
+                hasEmulationSession && isSwapIntent(launchIntent)
         if (shouldDeferLaunchForSwap) {
             Log.info("[EmulationActivity] onCreate detected existing session; deferring new game setup for swap")
             emulationViewModel.setIsEmulationStopping(true)
@@ -179,8 +178,6 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
                 handleSwapIntent(launchIntent)
             }
         }
-
-        isActivityRecreated = savedInstanceState != null
 
         // Set these options now so that the SurfaceView the game renders into is the right size.
         enableFullscreenImmersive()
@@ -220,6 +217,7 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (emulationViewModel.drawerOpen.value) return super.onKeyDown(keyCode, event)
         if (event.action == KeyEvent.ACTION_DOWN) {
             if (keyCode == KeyEvent.KEYCODE_ENTER) {
                 // Special case, we do not support multiline input, dismiss the keyboard.
@@ -297,85 +295,72 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
     }
 
     private fun handleSwapIntent(intent: Intent) {
-        if (!isSwapIntent(intent)) {
+        if (!isSwapIntent(intent)) return
+        val model = emulationViewModel
+        model.pendingSwap?.let {
+            it.target = Intent(intent)
             return
         }
 
-            pendingRomSwapIntent = Intent(intent)
+        val swap = PendingRomSwap(Intent(intent), model.session)
+        model.pendingSwap = swap
+        model.setIsEmulationStopping(true)
+        model.setEmulationStopped(false)
+        val host = supportFragmentManager.findFragmentById(R.id.fragment_container) as? NavHostFragment
+        val manager = host?.childFragmentManager
+        val fragment = manager?.primaryNavigationFragment as? EmulationFragment
+            ?: manager?.fragments?.filterIsInstance<EmulationFragment>()
+                ?.lastOrNull { it.isAdded && it.view != null && !it.isRemoving }
 
-            if (!isWaitingForRomSwapStop) {
-                Log.info("[EmulationActivity] Begin ROM swap: data=${intent.data}")
-                isWaitingForRomSwapStop = true
-                romSwapNativeStopped = false
-                romSwapThreadStopped = false
-                romSwapGeneration += 1
-                val thisSwapGeneration = romSwapGeneration
-                emulationViewModel.setIsEmulationStopping(true)
-                emulationViewModel.setEmulationStopped(false)
-                val navHostFragment =
-                    supportFragmentManager.findFragmentById(R.id.fragment_container) as? NavHostFragment
-                val childFragmentManager = navHostFragment?.childFragmentManager
-                val stoppingFragmentForSwap =
-                    (childFragmentManager?.primaryNavigationFragment as? EmulationFragment) ?:
-                    childFragmentManager
-                        ?.fragments
-                        ?.asReversed()
-                        ?.firstOrNull {
-                            it is EmulationFragment &&
-                                it.isAdded &&
-                            it.view != null &&
-                            !it.isRemoving
-                        } as? EmulationFragment
+        val worker = model.session?.worker
+        if (worker == null && !hasEmulationSession) {
+            swap.nativeStopped = true
+        }
+        if (fragment != null) {
+            fragment.stopForRomSwap()
+        } else if (model.session != null) {
+            model.session?.stop()
+        } else if (!swap.nativeStopped) {
+            NativeLibrary.stopEmulation()
+        }
 
-                val hasSessionForSwap = hasEmulationSession || stoppingFragmentForSwap != null
-
-                if (!hasSessionForSwap) {
-                    romSwapNativeStopped = true
-                    romSwapThreadStopped = true
-                } else {
-                    if (stoppingFragmentForSwap != null) {
-                        stoppingFragmentForSwap.stopForRomSwap()
-                        stoppingFragmentForSwap.notifyWhenEmulationThreadStops {
-                            if (!isWaitingForRomSwapStop || romSwapGeneration != thisSwapGeneration) {
-                                return@notifyWhenEmulationThreadStops
-                            }
-                            romSwapThreadStopped = true
-                            Log.info("[EmulationActivity] ROM swap thread stop acknowledged")
-                            launchPendingRomSwap(force = false)
-                        }
-                    } else {
-                        Log.warning("[EmulationActivity] ROM swap stop target fragment not found; requesting native stop")
-                        romSwapThreadStopped = true
-                        NativeLibrary.stopEmulation()
-                    }
-
-                    scheduleRomSwapStopTimeout()
+        if (worker == null || !worker.isAlive) {
+            swap.workerStopped = true
+        } else {
+            Thread({
+                worker.join()
+                Handler(Looper.getMainLooper()).post {
+                    swap.workerStopped = true
+                    NativeLibrary.sEmulationActivity.get()?.launchPendingRomSwap()
                 }
-            }
-
-            launchPendingRomSwap(force = false)
+            }, "RomSwapWait").start()
+        }
+        scheduleRomSwapStopTimeout()
+        launchPendingRomSwap()
     }
 
-    private fun launchPendingRomSwap(force: Boolean) {
-        if (!isWaitingForRomSwapStop) {
-            return
+    override fun onPostResume() {
+        super.onPostResume()
+        if (emulationViewModel.pendingSwap != null) {
+            scheduleRomSwapStopTimeout()
+            launchPendingRomSwap()
         }
-        if (!force && (!romSwapNativeStopped || !romSwapThreadStopped)) {
-            return
-        }
-        val swapIntent = pendingRomSwapIntent ?: return
-        Log.info("[EmulationActivity] Launching pending ROM swap: data=${swapIntent.data}")
-        pendingRomSwapIntent = null
-        isWaitingForRomSwapStop = false
-        romSwapNativeStopped = false
-        romSwapThreadStopped = false
+    }
+
+    private fun launchPendingRomSwap() {
+        if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) return
+        val target = emulationViewModel.pendingSwap?.takeReady() ?: return
+        emulationViewModel.pendingSwap = null
         mainHandler.removeCallbacks(romSwapStopTimeoutRunnable)
-        applyGameLaunchIntent(swapIntent)
+        applyGameLaunchIntent(target)
     }
 
     private fun applyGameLaunchIntent(intent: Intent) {
         hasEmulationSession = true
         processHasEmulationSession = true
+        emulationViewModel.session = null
         emulationViewModel.setIsEmulationStopping(false)
         emulationViewModel.setEmulationStopped(false)
         setIntent(Intent(intent))
@@ -396,7 +381,25 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
+        if (emulationViewModel.drawerOpen.value) {
+            return when (event.keyCode) {
+                KeyEvent.KEYCODE_BUTTON_A -> super.dispatchKeyEvent(
+                    KeyEvent(
+                        event.downTime, event.eventTime, event.action, KeyEvent.KEYCODE_DPAD_CENTER,
+                        event.repeatCount, event.metaState, event.deviceId, event.scanCode,
+                        event.flags, event.source
+                    )
+                )
+                KeyEvent.KEYCODE_BUTTON_B -> {
+                    if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                    true
+                }
+                else -> super.dispatchKeyEvent(event)
+            }
+        }
         if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             return super.dispatchKeyEvent(event)
@@ -414,15 +417,11 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
             return super.dispatchKeyEvent(event)
         }
 
-        if (emulationViewModel.drawerOpen.value) {
-            return super.dispatchKeyEvent(event)
-        }
-
         if (isControllerInput && event.action == KeyEvent.ACTION_DOWN) {
             notifyControllerInput()
         }
 
-        return InputHandler.dispatchKeyEvent(event)
+        return InputHandler.dispatchKeyEvent(event, emulationViewModel.gameplayInput)
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
@@ -448,7 +447,7 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
             notifyControllerInput()
         }
 
-        return InputHandler.dispatchGenericMotionEvent(event)
+        return InputHandler.dispatchGenericMotionEvent(event, emulationViewModel.gameplayInput)
     }
 
     private fun notifyControllerInput() {
@@ -685,10 +684,10 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
 
     private var pictureInPictureReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent) {
-            if (intent.action == actionPlay) {
-                if (NativeLibrary.isPaused()) NativeLibrary.unpauseEmulation()
-            } else if (intent.action == actionPause) {
-                if (!NativeLibrary.isPaused()) NativeLibrary.pauseEmulation()
+            if (intent.action == actionPlay || intent.action == actionPause) {
+                val host = supportFragmentManager.findFragmentById(R.id.fragment_container) as? NavHostFragment
+                val fragment = host?.childFragmentManager?.primaryNavigationFragment as? EmulationFragment
+                fragment?.setPictureInPicturePaused(intent.action == actionPause)
             }
             if (intent.action == actionUnmute) {
                 if (BooleanSetting.AUDIO_MUTED.getBoolean()) {
@@ -747,7 +746,7 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
                         BooleanSetting.ENABLE_INPUT_OVERLAY_AUTO_HIDE.getBoolean() &&
                         !BooleanSetting.HIDE_OVERLAY_ON_CONTROLLER_INPUT.getBoolean()) {
                         fragment.handler.removeCallbacksAndMessages(null)
-                        fragment.toggleOverlay(true)
+                        fragment.revealOverlay()
                     }
                 }
                 MotionEvent.ACTION_UP -> {
@@ -769,37 +768,32 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
     }
 
     fun onEmulationStarted() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { onEmulationStarted() }
-            return
-        }
+        if (emulationViewModel.isEmulationStopping.value || !NativeLibrary.isRunning()) return
         hasEmulationSession = true
         processHasEmulationSession = true
         emulationViewModel.setEmulationStarted(true)
-        emulationViewModel.setIsEmulationStopping(false)
         emulationViewModel.setEmulationStopped(false)
-        NativeLibrary.playTimeManagerStart()
-
+        if (emulationViewModel.session?.isRunning == true) NativeLibrary.playTimeManagerStart()
     }
 
     fun onEmulationStopped(status: Int) {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { onEmulationStopped(status) }
-            return
-        }
         hasEmulationSession = false
         processHasEmulationSession = false
-        if (isWaitingForRomSwapStop) {
-            romSwapNativeStopped = true
-            Log.info("[EmulationActivity] ROM swap native stop acknowledged")
-            launchPendingRomSwap(force = false)
-        } else if (status == 0 && emulationViewModel.programChanged.value == -1) {
-            processSessionGame = null
-            finish()
-        } else if (!isWaitingForRomSwapStop) {
-            processSessionGame = null
-        }
+        val swap = emulationViewModel.pendingSwap
+        if (swap != null || status != 0) emulationViewModel.setProgramChanged(-1)
+        val changingProgram = emulationViewModel.programChanged.value != -1
         emulationViewModel.setEmulationStopped(true)
+        if (swap != null) {
+            swap.nativeStopped = true
+            launchPendingRomSwap()
+        } else if (!changingProgram) {
+            processSessionGame = null
+            emulationViewModel.session = null
+            if (status != 0) {
+                Toast.makeText(this, R.string.loader_error_video_core, Toast.LENGTH_LONG).show()
+            }
+            finish()
+        }
     }
 
     fun updateSessionGame(game: Game?) {
@@ -807,10 +801,6 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
     }
 
     fun onProgramChanged(programIndex: Int) {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { onProgramChanged(programIndex) }
-            return
-        }
         emulationViewModel.setProgramChanged(programIndex)
     }
 

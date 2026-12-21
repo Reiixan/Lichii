@@ -27,6 +27,8 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/fire_emblem_upscale.h"
+#include "video_core/legends_za_upscale.h"
+#include "video_core/scarlet_upscale.h"
 #include "video_core/nx2_compute_writes.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
@@ -43,8 +45,183 @@
 
 namespace VideoCommon {
 
+namespace {
+
+[[nodiscard]] u64 SaturatingEnd(VAddr addr, size_t size) noexcept {
+    if (size > (std::numeric_limits<u64>::max)() - addr) {
+        return (std::numeric_limits<u64>::max)();
+    }
+    return addr + size;
+}
+
+} // Anonymous namespace
+
+void ShaderCache::CoalesceRanges(std::vector<AsyncRange>& ranges) {
+    std::erase_if(ranges, [](const AsyncRange& range) { return range.size == 0; });
+    if (ranges.size() <= 1) {
+        return;
+    }
+    std::ranges::sort(ranges, [](const AsyncRange& a, const AsyncRange& b) {
+        if (a.addr != b.addr) {
+            return a.addr < b.addr;
+        }
+        return a.size < b.size;
+    });
+    size_t write = 0;
+    for (size_t read = 1; read < ranges.size(); ++read) {
+        auto& back = ranges[write];
+        const auto& next = ranges[read];
+        const u64 back_end = SaturatingEnd(back.addr, back.size);
+        if (next.addr <= back_end) {
+            const u64 next_end = SaturatingEnd(next.addr, next.size);
+            if (next_end > back_end) {
+                back.size = static_cast<size_t>(next_end - back.addr);
+            }
+        } else {
+            ranges[++write] = next;
+        }
+    }
+    ranges.resize(write + 1);
+}
+
+bool ShaderCache::AsyncTranslationActivity::Overlaps(VAddr addr, size_t size) const noexcept {
+    if (unbounded_reads) {
+        return true;
+    }
+    if (size == 0) {
+        return false;
+    }
+    const u64 end = SaturatingEnd(addr, size);
+    for (const auto& range : tracked_ranges) {
+        if (range.size == 0) {
+            continue;
+        }
+        const u64 range_end = SaturatingEnd(range.addr, range.size);
+        if (addr < range_end && range.addr < end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ShaderCache::AsyncTranslationActivity::SetCancelCallback(std::function<void()> callback) {
+    std::function<void()> immediate_cancel;
+    {
+        std::scoped_lock lock{mutex};
+        if (cpu_done) {
+            return;
+        }
+        if (stop_requested) {
+            immediate_cancel = std::move(callback);
+        } else {
+            cancel_callback = std::move(callback);
+        }
+    }
+    if (immediate_cancel) {
+        immediate_cancel();
+    }
+}
+
+void ShaderCache::AsyncTranslationActivity::ClearCancelCallback() noexcept {
+    std::function<void()> old_callback;
+    {
+        std::scoped_lock lock{mutex};
+        old_callback = std::move(cancel_callback);
+        cancel_callback = nullptr;
+    }
+}
+
+void ShaderCache::AsyncTranslationActivity::MarkCpuDone() noexcept {
+    std::function<void()> old_callback;
+    {
+        std::scoped_lock lock{mutex};
+        cpu_done = true;
+        old_callback = std::move(cancel_callback);
+        cancel_callback = nullptr;
+    }
+    cv.notify_all();
+}
+
+bool ShaderCache::AsyncTranslationActivity::IsCpuDone() const noexcept {
+    std::scoped_lock lock{mutex};
+    return cpu_done;
+}
+
+bool ShaderCache::AsyncTranslationActivity::IsInvalidated() const noexcept {
+    std::scoped_lock lock{mutex};
+    return invalidated;
+}
+
+std::shared_ptr<ShaderCache::AsyncTranslationActivity> ShaderCache::RegisterAsyncTranslation(
+    std::vector<AsyncRange> tracked_ranges, bool unbounded_reads) {
+    CoalesceRanges(tracked_ranges);
+    auto activity =
+        std::make_shared<AsyncTranslationActivity>(std::move(tracked_ranges), unbounded_reads);
+    std::scoped_lock lock{async_translations_mutex};
+    std::erase_if(async_translations,
+                  [](const auto& existing) { return existing->IsCpuDone(); });
+    async_translations.push_back(activity);
+    return activity;
+}
+
+void ShaderCache::WaitForInvalidatedAsyncTranslations(
+    std::span<const std::pair<DAddr, size_t>> ranges) {
+    std::vector<std::shared_ptr<AsyncTranslationActivity>> matches;
+    {
+        std::scoped_lock lock{async_translations_mutex};
+        std::erase_if(async_translations,
+                      [](const auto& existing) { return existing->IsCpuDone(); });
+        for (const auto& activity : async_translations) {
+            if (std::ranges::any_of(ranges, [&](const auto& range) {
+                    return activity->Overlaps(range.first, range.second);
+                })) {
+                matches.push_back(activity);
+            }
+        }
+    }
+    if (matches.empty()) {
+        return;
+    }
+    for (const auto& activity : matches) {
+        std::function<void()> cancel;
+        {
+            std::scoped_lock lock{activity->mutex};
+            activity->invalidated = true;
+            activity->stop_requested = true;
+            if (!activity->cpu_done && activity->cancel_callback) {
+                cancel = std::move(activity->cancel_callback);
+                activity->cancel_callback = nullptr;
+            }
+        }
+        if (cancel) {
+            cancel();
+        }
+    }
+    for (const auto& activity : matches) {
+        std::unique_lock lock{activity->mutex};
+        activity->cv.wait(lock, [&] { return activity->cpu_done; });
+    }
+    std::scoped_lock lock{async_translations_mutex};
+    std::erase_if(async_translations, [](const auto& existing) { return existing->IsCpuDone(); });
+}
+
+void ShaderCache::ClearAsyncTranslationCallbacks() {
+    std::vector<std::shared_ptr<AsyncTranslationActivity>> active;
+    {
+        std::scoped_lock lock{async_translations_mutex};
+        std::erase_if(async_translations,
+                      [](const auto& existing) { return existing->IsCpuDone(); });
+        active = async_translations;
+    }
+    for (const auto& activity : active) {
+        activity->ClearCancelCallback();
+    }
+}
+
 void ShaderCache::InvalidateRegion(VAddr addr, size_t size) {
     std::scoped_lock lock{invalidation_mutex};
+    const std::array<std::pair<DAddr, size_t>, 1> ranges{{{addr, size}}};
+    WaitForInvalidatedAsyncTranslations(ranges);
     InvalidatePagesInRegion(addr, size);
     RemovePendingShaders();
 }
@@ -54,6 +231,7 @@ void ShaderCache::InvalidateRegions(std::span<const std::pair<DAddr, size_t>> se
         return;
     }
     std::scoped_lock lock{invalidation_mutex};
+    WaitForInvalidatedAsyncTranslations(sequences);
     for (const auto& [addr, size] : sequences) {
         InvalidatePagesInRegion(addr, size);
     }
@@ -62,6 +240,8 @@ void ShaderCache::InvalidateRegions(std::span<const std::pair<DAddr, size_t>> se
 
 void ShaderCache::OnCacheInvalidation(VAddr addr, size_t size) {
     std::scoped_lock lock{invalidation_mutex};
+    const std::array<std::pair<DAddr, size_t>, 1> ranges{{{addr, size}}};
+    WaitForInvalidatedAsyncTranslations(ranges);
     InvalidatePagesInRegion(addr, size);
 }
 
@@ -246,12 +426,11 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
             }
             shader_info = TryGet(*cpu_shader_addr);
             if (!shader_info) {
-                if (const auto error = LookupRejection(*cpu_shader_addr, shader_addr, seen_map_serial)) {
-                    if (!native) {
-                        std::rethrow_exception(error);
+                if (LookupRejection(*cpu_shader_addr, shader_addr, seen_map_serial)) {
+                    // A rejected program skips draws without throwing again.
+                    if (native) {
+                        maxwell3d->GetNativeMacroEngine().native_execution_failed = true;
                     }
-                    // A rejected native program skips draws without throwing again.
-                    maxwell3d->GetNativeMacroEngine().native_execution_failed = true;
                     last_shaders_valid = false;
                     return false;
                 }
@@ -264,8 +443,17 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
                                             native ? shader_addr : base_addr, start_address, {},
                                             shader_cache_v2};
                     shader_info = MakeShaderInfo(env, *cpu_shader_addr);
-                } catch (const Shader::Exception&) {
+                } catch (const Shader::Exception& rejection) {
                     RememberRejection(*cpu_shader_addr, shader_addr, seen_map_serial);
+                    if (!native) {
+                        // Once per program, with the stage it is bound to (a bounded set: a game
+                        // that keeps writing new programs stops being reported, not remembered).
+                        static std::unordered_set<GPUVAddr> logged;
+                        if (logged.size() < 512 && logged.insert(shader_addr).second) {
+                            LOG_ERROR(HW_GPU, "Graphics program {:#x} for stage {} rejected: {}",
+                                      shader_addr, index, rejection.what());
+                        }
+                    }
                     // Once per program: which stage slot it is bound to, its header and the slot's
                     // registers (to tell how a pipeline with task/mesh programs is set up).
                     static std::unordered_set<GPUVAddr> described;
@@ -324,9 +512,13 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     return true;
 } catch (const Shader::Exception& error) {
     auto& native = maxwell3d->GetNativeMacroEngine();
-    if (!native.native_turing) throw;
-    native.native_execution_failed = true;
     last_shaders_valid = false;
+    if (!native.native_turing) {
+        // A program the recompiler cannot take (remembered and logged above) skips its draws, as a
+        // compute program's dispatches do. Thrown on, the error ended the GPU thread.
+        return false;
+    }
+    native.native_execution_failed = true;
     // Each rejected program is logged once (the draws that use it keep failing quietly).
     static std::unordered_set<std::string> logged;
     if (logged.insert(error.what()).second) {
@@ -431,7 +623,9 @@ bool ShaderCache::KnownComputeShaderChecks(const ShaderInfo* shader) {
              key == NetworkProgramKey || key == OutputProgramKey ||
              std::ranges::find(BaseOutputPrograms, key, &BaseOutputProgram::key) !=
                  BaseOutputPrograms.end());
-        if (network_pass || DlssContract::IsFastFusionCandidate(program_id, key) ||
+        if (network_pass || ScarletUpscale::Matches(program_id, key) ||
+            LegendsZA::Matches(program_id, key) ||
+            DlssContract::IsFastFusionCandidate(program_id, key) ||
             FireEmblemUpscale::CapturedPasses(program_id)) {
             return false;
         }

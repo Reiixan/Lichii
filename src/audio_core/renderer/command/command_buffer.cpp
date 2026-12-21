@@ -369,13 +369,24 @@ void CommandBuffer::GenerateDepopPrepareCommand(const s32 node_id, const VoiceSt
 
     cmd.enabled = was_playing;
 
+    // The depop buffer holds one entry per mix buffer, and inputs are s16.
+    // A mix buffer offset outside the depop buffer or the s16 range is marked
+    // with -1; the command skips it when it runs instead of writing out of
+    // bounds. This can be reached when the summed buffer counts of the
+    // in-use mixes exceed the depop buffer's entry count.
+    const auto depop_entries{static_cast<s64>(buffer.size())};
+    s32 index{buffer_offset};
     for (u32 i = 0; i < MaxMixBuffers; i++) {
-        cmd.inputs[i] = buffer_offset++;
+        const bool in_range{index >= 0 && index < depop_entries &&
+                            index <= (std::numeric_limits<s16>::max)()};
+        cmd.inputs[i] = in_range ? static_cast<s16>(index) : s16{-1};
+        index++;
     }
 
     cmd.previous_samples = memory_pool->Translate(CpuAddr(voice_state.previous_samples.data()),
                                                   MaxMixBuffers * sizeof(s32));
-    cmd.buffer_count = buffer_count;
+    cmd.buffer_count = buffer_count < 0 ? 0 : std::min(static_cast<u32>(buffer_count),
+                                                       static_cast<u32>(MaxMixBuffers));
     cmd.depop_buffer = memory_pool->Translate(CpuAddr(buffer.data()), buffer.size_bytes());
 
     GenerateEnd<DepopPrepareCommand>(cmd);

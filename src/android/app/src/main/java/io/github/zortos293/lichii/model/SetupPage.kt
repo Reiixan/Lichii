@@ -5,40 +5,29 @@
 
 package io.github.zortos293.lichii.model
 
+import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
+import io.github.zortos293.lichii.R
+
 data class SetupPage(
-    val iconId: Int,
-    val titleId: Int,
-    val descriptionId: Int,
-    val pageButtons: List<PageButton>? = null,
-    val pageSteps: () -> PageState = { PageState.COMPLETE },
-
-    )
-
-data class PageButton(
-    val iconId: Int,
-    val titleId: Int,
-    val descriptionId: Int,
-    val buttonAction: (callback: SetupCallback) -> Unit,
-    val buttonState: () -> ButtonState = { ButtonState.BUTTON_ACTION_UNDEFINED },
-    val isUnskippable: Boolean = false,
-    val hasWarning: Boolean = false,
-    val warningTitleId: Int = 0,
-    val warningDescriptionId: Int = 0,
-    val warningHelpLinkId: Int = 0
+    @StringRes val titleId: Int,
+    @StringRes val descriptionId: Int,
+    val showLogo: Boolean = true,
+    val pageButtons: List<PageButton> = emptyList()
 )
 
-interface SetupCallback {
-    fun onStepCompleted(pageButtonId: Int, pageFullyCompleted: Boolean)
-}
+data class PageButton(
+    @DrawableRes val iconId: Int,
+    @StringRes val titleId: Int,
+    @StringRes val descriptionId: Int,
+    val buttonAction: () -> Unit,
+    val isComplete: () -> Boolean,
+    @StringRes val completedDescriptionId: Int = R.string.done,
+    val warning: SetupWarning? = null
+)
 
-enum class PageState {
-    COMPLETE,
-    INCOMPLETE,
-    UNDEFINED
-}
-
-enum class ButtonState {
-    BUTTON_ACTION_COMPLETE,
-    BUTTON_ACTION_INCOMPLETE,
-    BUTTON_ACTION_UNDEFINED
-}
+data class SetupWarning(
+    @StringRes val titleId: Int,
+    @StringRes val descriptionId: Int,
+    @StringRes val helpLinkId: Int = 0
+)

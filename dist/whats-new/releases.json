@@ -1,5 +1,74 @@
 [
   {
+    "build": 715,
+    "date": "2026-12-16",
+    "summary": "Metroid Prime 4 Scan Visor and HDR10 improvements, Tears of the Kingdom FPS Unlock, Pokémon Scarlet Switch 2 fixes, Quick settings, Get Started onboarding, and rumble/audio fixes.",
+    "changes": [
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4, Tears of the Kingdom, and Pokémon Scarlet",
+        "body": "Fixes the Metroid Prime 4: Beyond Switch 2 Scan Visor crosshair, adds a built-in FPS Unlock for Tears of the Kingdom Switch 2 Edition, and resolves missing dialogue backgrounds, scrambled textures, and shimmering in Pokémon Scarlet on Switch 2."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Ocarina of Time, Breath of the Wild, and Mario Kart World",
+        "body": "Fixes battle music transitions above 60 FPS in Ocarina of Time, colored blocks in Breath of the Wild on macOS MoltenVK, and a render-thread deadlock reported in Mario Kart World."
+      },
+      {
+        "icon": "cpu",
+        "title": "Graphics, shaders, and Intel Arc support",
+        "body": "Adds Force 32:9 ultrawide aspect ratio, merges compatible older shader caches, enables hardware matrix operations on Intel Arc B-series GPUs, and fixes several shader translation and memory crashes."
+      },
+      {
+        "icon": "apps",
+        "title": "Get Started, Quick settings, and monthly versioning",
+        "body": "Introduces first-run Get Started onboarding, puts Quick settings and Apply recommended settings up front, lets you hide game banners or shader popups, and adopts monthly stable release labels (Lichii YYYY.MM.N)."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Controls, rumble, and audio",
+        "body": "Adds secondary button bindings, improves hot-plugged controller detection (including Sunshine and Moonlight), upgrades HD rumble handling, and fixes audio buffering."
+      }
+    ]
+  },
+  {
+    "build": 650,
+    "date": "2026-12-10",
+    "summary": "Metroid Prime 4, Zelda, and Xenoblade Switch 2 Edition fixes, faster Vulkan rendering, settings export/import, and Nextendo removal.",
+    "changes": [
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4: Beyond – Switch 2 Edition",
+        "body": "Boots past startup and plays videos cleanly. Fixes corrupted textures, missing lighting, Morph Ball visual artifacts, and shader translation issues."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Zelda Switch 2 Editions and Ocarina of Time",
+        "body": "Fixes corrupted textures and rendering issues in Breath of the Wild and Tears of the Kingdom Switch 2 Editions, with smoother 60 FPS pacing in Tears of the Kingdom. Ocarina of Time fixes volumetric fog corruption and Water Temple stalls while improving Hyrule Field performance."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Xenoblade Chronicles 3 and Switch 2 upgrades",
+        "body": "Xenoblade Chronicles 3 Switch 2 Edition now boots from upgrade packages with corrected textures. Switch 2 Edition upgrade packages mount more reliably across supported titles."
+      },
+      {
+        "icon": "cpu",
+        "title": "Faster Vulkan rendering and upscaling",
+        "body": "The dedicated Vulkan render thread is enabled by default and per-draw overhead is lower across the GPU pipeline. Fixes Vulkan resolution scaling and dynamic resolution issues, and updates FlyHigh upscaling to v0.15.3."
+      },
+      {
+        "icon": "apps",
+        "title": "Settings backup, update channels, and UI fixes",
+        "body": "Export and import all settings through a single file, and choose between Stable and Nightly update channels with in-place Linux tar.gz updates. Fixes Linux fullscreen behavior, hides non-bootable update and DLC files from the library, and resolves several stability bugs."
+      },
+      {
+        "icon": "globe",
+        "title": "Nextendo Network disabled",
+        "body": "Nextendo Network integration and UI have been disabled now that the service has shut down. Custom Host Redirect and LAN or room multiplayer remain available."
+      }
+    ]
+  },
+  {
     "build": 596,
     "date": "2026-12-08",
     "summary": "Faster Switch 2 emulation, in-app mod installs, and game fixes.",

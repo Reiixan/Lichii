@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "video_core/host_shaders/vulkan_color_clear_frag_spv.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
 #include "tests/video_core/vulkan_test_device.h"
@@ -199,6 +202,51 @@ TEST_CASE("An in-pass colour clear names the guest slot of its target",
     const auto texels = ReadTargets(h, {&slot1, &slot2});
     CHECK(texels[0] == Texel{0, 0, 0, 0});
     CHECK(texels[1] == Texel{255, 0, 0, 0});
+}
+
+namespace {
+// Whether a SPIR-V module declares an output variable of array type: Metal can't place such an
+// output at colour attachments, and MoltenVK refuses the shader.
+bool HasOutputArray(std::span<const u32> words) {
+    constexpr u32 OpTypeArray = 28;
+    constexpr u32 OpTypePointer = 32;
+    constexpr u32 OpVariable = 59;
+    constexpr u32 StorageClassOutput = 3;
+    std::vector<u32> arrays;
+    std::vector<std::pair<u32, u32>> output_pointers; // pointer type id, pointee type id
+    std::vector<u32> output_variable_types;
+    for (std::size_t at = 5; at < words.size();) {
+        const u32 count = words[at] >> 16;
+        const u32 opcode = words[at] & 0xffff;
+        REQUIRE(count != 0);
+        REQUIRE(at + count <= words.size());
+        if (opcode == OpTypeArray) {
+            arrays.push_back(words[at + 1]);
+        } else if (opcode == OpTypePointer && words[at + 2] == StorageClassOutput) {
+            output_pointers.emplace_back(words[at + 1], words[at + 3]);
+        } else if (opcode == OpVariable && words[at + 3] == StorageClassOutput) {
+            output_variable_types.push_back(words[at + 1]);
+        }
+        at += count;
+    }
+    for (const u32 type : output_variable_types) {
+        for (const auto& [pointer, pointee] : output_pointers) {
+            if (pointer == type && std::ranges::find(arrays, pointee) != arrays.end()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
+TEST_CASE("The colour clear shader declares its outputs one per attachment",
+          "[video_core][vulkan][texture_cache]") {
+    // The masked clear's fragment shader: MoltenVK refuses an output array ("'color' attribute
+    // must be made explicit"), so each output has a location of its own.
+    REQUIRE(std::size(VULKAN_COLOR_CLEAR_FRAG_SPV) > 5);
+    REQUIRE(VULKAN_COLOR_CLEAR_FRAG_SPV[0] == 0x07230203);
+    CHECK_FALSE(HasOutputArray(VULKAN_COLOR_CLEAR_FRAG_SPV));
 }
 
 TEST_CASE("A masked colour clear writes only its guest slot",

@@ -5,10 +5,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <set>
 
 #include "common/logging.h"
 #include "common/settings.h"
-#include "common/string_util.h"
 #include "core/core.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/nup_container.h"
@@ -102,29 +103,6 @@ std::unique_ptr<FileSys::NACP> BuildNacp(const NupContainer::PackageInfo& base,
     return nacp;
 }
 
-std::string DecodeVersion(u32 version) {
-    if (version == 0) {
-        return {};
-    }
-    return fmt::format("{}.{}.{}", version >> 16, (version >> 8) & 0xFF, version & 0xFF);
-}
-
-std::string PackageDisplayVersion(const NupContainer::PackageInfo& package) {
-    if (!package.display_version.empty()) {
-        return package.display_version;
-    }
-    constexpr auto offset = offsetof(FileSys::RawNACP, version_string);
-    constexpr auto size = sizeof(FileSys::RawNACP::version_string);
-    if (package.nacp.size() >= offset + size) {
-        auto version = Common::StringFromFixedZeroTerminatedBuffer(
-            reinterpret_cast<const char*>(package.nacp.data() + offset), size);
-        if (!version.empty()) {
-            return version;
-        }
-    }
-    return DecodeVersion(package.version);
-}
-
 } // namespace
 
 AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
@@ -215,9 +193,9 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
         if (update.title_id == program.title_id && !update.nacp.empty()) {
             raw_control = &update.nacp;
         }
-        display_version = PackageDisplayVersion(update);
+        display_version = update.DisplayVersion();
     } else {
-        display_version = PackageDisplayVersion(program);
+        display_version = program.DisplayVersion();
     }
     nacp_file = BuildNacp(meta, display_version, *raw_control);
     display_publisher = std::move(meta.publisher);
@@ -232,6 +210,18 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
         if (icon_file == nullptr && !meta.localized_icons.empty()) {
             icon_file = std::make_shared<FileSys::VectorVfsFile>(
                 meta.localized_icons.front().second, "icon.dat");
+        }
+    }
+    if (icon_file == nullptr) {
+        // Once per title: the game list opens a container more than once.
+        static std::mutex logged_mutex;
+        static std::set<u64> logged;
+        std::scoped_lock lock{logged_mutex};
+        if (logged.insert(base_title_id).second) {
+            LOG_WARNING(Loader,
+                        "NUP container for {:016X} carries no icon in its metadata (package {}{})",
+                        base_title_id, program_index,
+                        base_index && *base_index != program_index ? " and its base" : "");
         }
     }
 }

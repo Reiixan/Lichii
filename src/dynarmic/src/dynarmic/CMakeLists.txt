@@ -196,6 +196,8 @@ if ("x86_64" IN_LIST ARCHITECTURE)
         backend/x64/a64_emit_x64.h
         backend/x64/a64_emit_x64_memory.cpp
         backend/x64/a64_interface.cpp
+        frontend/A64/static_plan.cpp
+        frontend/A64/static_plan.h
         backend/x64/a64_jitstate.cpp
         backend/x64/a64_jitstate.h
     )

@@ -5,97 +5,61 @@
 
 package io.github.zortos293.lichii.adapters
 
-import android.text.Html
+import android.content.res.ColorStateList
 import android.view.LayoutInflater
 import android.view.ViewGroup
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.res.ResourcesCompat
-import com.google.android.material.button.MaterialButton
-import io.github.zortos293.lichii.databinding.PageSetupBinding
-import io.github.zortos293.lichii.model.PageState
-import io.github.zortos293.lichii.model.SetupCallback
-import io.github.zortos293.lichii.model.SetupPage
-import io.github.zortos293.lichii.utils.ViewUtils
-import io.github.zortos293.lichii.viewholder.AbstractViewHolder
-import android.content.res.ColorStateList
+import androidx.core.view.ViewCompat
+import androidx.core.view.isVisible
 import io.github.zortos293.lichii.R
-import io.github.zortos293.lichii.model.ButtonState
+import io.github.zortos293.lichii.databinding.PageButtonBinding
+import io.github.zortos293.lichii.databinding.PageSetupBinding
+import io.github.zortos293.lichii.model.SetupPage
+import io.github.zortos293.lichii.viewholder.AbstractViewHolder
 
-class SetupAdapter(val activity: AppCompatActivity, pages: List<SetupPage>) :
+class SetupAdapter(pages: List<SetupPage>) :
     AbstractListAdapter<SetupPage, SetupAdapter.SetupPageViewHolder>(pages) {
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SetupPageViewHolder {
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = SetupPageViewHolder(
         PageSetupBinding.inflate(LayoutInflater.from(parent.context), parent, false)
-            .also { return SetupPageViewHolder(it) }
-    }
+    )
 
-    inner class SetupPageViewHolder(val binding: PageSetupBinding) :
-        AbstractViewHolder<SetupPage>(binding), SetupCallback {
+    class SetupPageViewHolder(private val binding: PageSetupBinding) :
+        AbstractViewHolder<SetupPage>(binding) {
         override fun bind(model: SetupPage) {
-            if (model.pageSteps.invoke() == PageState.COMPLETE) {
-                onStepCompleted(0, pageFullyCompleted = true)
+            binding.intro.apply {
+                logo.isVisible = model.showLogo
+                textTitle.setText(model.titleId)
+                textDescription.setText(model.descriptionId)
+                ViewCompat.setAccessibilityHeading(textTitle, true)
             }
 
-            if (model.pageButtons != null && model.pageSteps.invoke() != PageState.COMPLETE) {
-                for (pageButton in model.pageButtons) {
-                    val pageButtonView = LayoutInflater.from(activity)
-                        .inflate(
-                            R.layout.page_button,
-                            binding.pageButtonContainer,
-                            false
-                        ) as MaterialButton
-
-                    pageButtonView.apply {
-                        id = pageButton.titleId
-                        icon = ResourcesCompat.getDrawable(
-                            activity.resources,
-                            pageButton.iconId,
-                            activity.theme
-                        )
-                        text = activity.resources.getString(pageButton.titleId)
-                    }
-
-                    pageButtonView.setOnClickListener {
-                        pageButton.buttonAction.invoke(this@SetupPageViewHolder)
-                    }
-
-                    binding.pageButtonContainer.addView(pageButtonView)
-
-                    // Disable buton add if its already completed
-                    if (pageButton.buttonState.invoke() == ButtonState.BUTTON_ACTION_COMPLETE) {
-                        onStepCompleted(pageButton.titleId, pageFullyCompleted = false)
-                    }
+            val container = binding.pageButtonContainer
+            container.isVisible = model.pageButtons.isNotEmpty()
+            binding.actionPanel?.isVisible = container.isVisible
+            if (container.childCount > model.pageButtons.size) {
+                container.removeViews(model.pageButtons.size, container.childCount - model.pageButtons.size)
+            }
+            model.pageButtons.forEachIndexed { index, button ->
+                val row = container.getChildAt(index)?.let(PageButtonBinding::bind)
+                    ?: PageButtonBinding.inflate(LayoutInflater.from(container.context), container, true)
+                row.icon.setImageResource(button.iconId)
+                row.title.setText(button.titleId)
+                val complete = button.isComplete()
+                row.root.isFocusable = !complete
+                ViewCompat.setScreenReaderFocusable(row.root, complete)
+                if (complete) {
+                    row.description.setText(button.completedDescriptionId)
+                    row.status.setImageResource(R.drawable.ic_check)
+                    row.status.imageTintList = ColorStateList.valueOf(
+                        container.context.getColor(R.color.panorama_setup_accent)
+                    )
+                    row.root.setOnClickListener(null)
+                    row.root.isClickable = false
+                } else {
+                    row.status.setImageResource(R.drawable.panorama_settings_next)
+                    row.status.imageTintList = null
+                    row.description.setText(button.descriptionId)
+                    row.root.setOnClickListener { button.buttonAction() }
                 }
-            }
-
-            binding.icon.setImageDrawable(
-                ResourcesCompat.getDrawable(
-                    activity.resources,
-                    model.iconId,
-                    activity.theme
-                )
-            )
-            binding.textTitle.text = activity.resources.getString(model.titleId)
-            binding.textDescription.text =
-                Html.fromHtml(activity.resources.getString(model.descriptionId), 0)
-        }
-
-        override fun onStepCompleted(pageButtonId: Int, pageFullyCompleted: Boolean) {
-            val button = binding.pageButtonContainer.findViewById<MaterialButton>(pageButtonId)
-
-            if (pageFullyCompleted) {
-                ViewUtils.hideView(binding.pageButtonContainer, 200)
-                ViewUtils.showView(binding.textConfirmation, 200)
-            }
-
-            if (button != null) {
-                button.isEnabled = false
-                button.animate()
-                    .alpha(0.38f)
-                    .setDuration(200)
-                    .start()
-                button.setTextColor(button.context.getColor(com.google.android.material.R.color.material_on_surface_disabled))
-                button.iconTint =
-                    ColorStateList.valueOf(button.context.getColor(com.google.android.material.R.color.material_on_surface_disabled))
             }
         }
     }

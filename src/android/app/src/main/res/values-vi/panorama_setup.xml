@@ -1,0 +1,15 @@
+<resources>
+    <string name="panorama_setup_step">Bước %1$d/%2$d</string>
+    <string name="panorama_setup_welcome">Chào mừng bạn đến với Lichii</string>
+    <string name="panorama_setup_welcome_body">Thêm trò chơi ngay hoặc thiết lập thư viện sau trong Cài đặt.</string>
+    <string name="panorama_setup_notifications">Không bắt buộc. Nhấn vào thông báo để quay lại trò chơi.</string>
+    <string name="panorama_setup_notifications_on">Bật</string>
+    <string name="panorama_setup_files">Tệp trò chơi</string>
+    <string name="panorama_setup_files_body">Chọn thư mục trò chơi và nhập các tệp cần thiết.</string>
+    <string name="panorama_setup_firmware">Một số trò chơi cần phần sụn ở dạng tệp ZIP.</string>
+    <string name="panorama_setup_games">Chọn nơi tìm trò chơi.</string>
+    <string name="panorama_setup_scaling">Không bắt buộc. Thêm Lossless.dll để tạo khung hình.</string>
+    <string name="panorama_setup_ready">Đã sẵn sàng</string>
+    <string name="panorama_setup_ready_body">Bạn có thể thêm thư mục và quản lý tệp bất cứ lúc nào trong Cài đặt.</string>
+    <string name="panorama_setup_open">Mở thư viện</string>
+</resources>

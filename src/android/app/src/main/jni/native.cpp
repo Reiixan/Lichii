@@ -217,6 +217,11 @@ void EmulationSession::SurfaceChanged() {
     m_window->OnSurfaceChanged(m_native_window);
 }
 
+std::string EmulationSession::GetGpuDriver() {
+    std::scoped_lock lock(m_mutex);
+    return IsRunning() ? m_system.GPU().Renderer().GetDeviceVendor() : std::string{};
+}
+
 void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) {
     const auto file = m_system.GetFilesystem()->OpenFile(filepath, FileSys::OpenMode::Read);
     if (!file) {
@@ -359,6 +364,10 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
         EmulationSession::GetInstance().HaltEmulation();
     });
 
+    m_is_running = true;
+    if (m_is_paused) {
+        m_system.Pause();
+    }
     OnEmulationStarted();
     return Core::SystemResultStatus::Success;
 }
@@ -372,6 +381,9 @@ void EmulationSession::ShutdownEmulation() {
     }
 
     m_is_running = false;
+    m_is_paused = false;
+    m_ready_to_run = false;
+    m_applet_id = static_cast<int>(Service::AM::AppletId::Application);
 
     // Unload user input.
     m_system.HIDCore().UnloadInputDevices();
@@ -398,14 +410,18 @@ void EmulationSession::ShutdownEmulation() {
 
 void EmulationSession::PauseEmulation() {
     std::scoped_lock lock(m_mutex);
-    m_system.Pause();
+    if (m_is_running) {
+        m_system.Pause();
+    }
     m_is_paused = true;
 }
 
 void EmulationSession::UnPauseEmulation() {
     std::scoped_lock lock(m_mutex);
-    m_system.Run();
     m_is_paused = false;
+    if (m_is_running && m_ready_to_run) {
+        m_system.Run();
+    }
 }
 
 void EmulationSession::HaltEmulation() {
@@ -415,11 +431,6 @@ void EmulationSession::HaltEmulation() {
 }
 
 void EmulationSession::RunEmulation() {
-    {
-        std::scoped_lock lock(m_mutex);
-        m_is_running = true;
-    }
-
     // Load the disk shader cache.
     if (Settings::values.use_disk_shader_cache.GetValue()) {
         LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
@@ -428,7 +439,16 @@ void EmulationSession::RunEmulation() {
         LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
     }
 
-    void(m_system.Run());
+    {
+        std::scoped_lock lock(m_mutex);
+        if (!m_is_running) {
+            return;
+        }
+        m_ready_to_run = true;
+        if (!m_is_paused) {
+            m_system.Run();
+        }
+    }
 
     if (m_system.DebuggerEnabled()) {
         m_system.InitializeDebugger();
@@ -451,9 +471,6 @@ void EmulationSession::RunEmulation() {
         if (reload_title.has_value())
             ReloadDiskShaderCache(*reload_title);
     }
-
-    // Reset current applet ID.
-    m_applet_id = static_cast<int>(Service::AM::AppletId::Application);
 }
 
 void EmulationSession::RequestDiskShaderCacheReload(u64 program_id) {
@@ -470,9 +487,11 @@ void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
 
     LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", program_id);
 
-    const bool was_paused = m_is_paused;
-
-    m_system.Pause();
+    {
+        std::scoped_lock lock(m_mutex);
+        m_ready_to_run = false;
+        m_system.Pause();
+    }
     if (!m_system.GPU().WaitForIdle()) {
         return;
     }
@@ -485,8 +504,11 @@ void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
 
     m_system.GPU().ReleaseContext();
 
-    if (!was_paused)
+    std::scoped_lock lock(m_mutex);
+    m_ready_to_run = true;
+    if (m_is_running && !m_is_paused) {
         m_system.Run();
+    }
 }
 
 Common::Android::SoftwareKeyboard::AndroidKeyboard* EmulationSession::SoftwareKeyboard() {
@@ -1049,8 +1071,7 @@ jboolean Java_io_github_zortos293_lichii_NativeLibrary_isNceSupported(JNIEnv*, j
 }
 
 jstring Java_io_github_zortos293_lichii_NativeLibrary_getGpuDriver(JNIEnv* env, jobject jobj) {
-    return Common::Android::ToJString(
-        env, EmulationSession::GetInstance().System().GPU().Renderer().GetDeviceVendor());
+    return Common::Android::ToJString(env, EmulationSession::GetInstance().GetGpuDriver());
 }
 
 jstring Java_io_github_zortos293_lichii_NativeLibrary_getCpuSummary(JNIEnv* env, jobject /*jobj*/) {
@@ -2223,6 +2244,10 @@ static std::vector<uint8_t> DecompressYaz0(const FileSys::VirtualFile& file) {
     file->ReadObject(&decoded_length, 4);
     decoded_length = Common::swap32(decoded_length);
 
+    if (file->GetSize() < 16) {
+        return std::vector<uint8_t>();
+    }
+
     std::size_t input_size = file->GetSize() - 16;
     std::vector<uint8_t> input(input_size);
     file->ReadBytes(input.data(), input_size, 16);
@@ -2252,6 +2277,9 @@ static std::vector<uint8_t> DecompressYaz0(const FileSys::VirtualFile& file) {
             uint8_t byte2 = input[input_offset++];
 
             uint32_t dist = ((byte1 & 0xF) << 8) | byte2;
+            if (dist + 1 > output_offset) {
+                return std::vector<uint8_t>();
+            }
             uint32_t position = output_offset - (dist + 1);
 
             uint32_t length = byte1 >> 4;

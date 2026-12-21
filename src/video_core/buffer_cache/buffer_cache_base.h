@@ -886,6 +886,34 @@ public:
         }
     }
 
+    /// Visits the vertex buffer slots and the index buffer bound for the last draw, with the
+    /// cached host buffer holding each range, if one does, for diagnostics. Nothing is created
+    /// or synchronized, exactly as ForEachBoundBuffer. `is_index` distinguishes the index
+    /// buffer (slot 0) from vertex streams (`slot` is the stream index).
+    template <typename Func>
+    void ForEachBoundVertexBuffer(Func&& func) {
+        const auto visit = [&](bool is_index, u32 slot, const Binding& binding) {
+            if (binding.device_addr == 0 || binding.size == 0 ||
+                binding.buffer_id == NULL_BUFFER_ID) {
+                return;
+            }
+            const Buffer* host = nullptr;
+            u32 offset = 0;
+            if (const BufferId id = page_table[binding.device_addr >> CACHING_PAGEBITS]) {
+                const Buffer& buffer = slot_buffers[id];
+                if (buffer.IsInBounds(binding.device_addr, binding.size)) {
+                    host = &buffer;
+                    offset = buffer.Offset(binding.device_addr);
+                }
+            }
+            func(is_index, slot, binding, host, offset);
+        };
+        for (u32 index = 0; index < NUM_VERTEX_BUFFERS; ++index) {
+            visit(false, index, v_buffer[index]);
+        }
+        visit(true, 0, channel_state->index_buffer);
+    }
+
     /// Return true when a region is registered on the cache
     [[nodiscard]] bool IsRegionRegistered(DAddr addr, size_t size);
 
@@ -1283,7 +1311,9 @@ private:
     [[nodiscard]] Binding StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index, bool is_written,
                                                bool native_pointer = false,
                                                bool table_pointer = false,
-                                               bool compute = false, bool sized = false) const;
+                                               bool compute = false, bool sized = false,
+                                               std::optional<u64> resolved_addr = std::nullopt,
+                                               std::optional<u64> resolved_size = std::nullopt) const;
 
     void TraceTablePointer(bool compute, size_t stage, size_t ssbo_index, u32 cbuf_index,
                            u32 cbuf_offset, u32 indirect_offset, GPUVAddr holder,
@@ -1837,6 +1867,20 @@ private:
         size_t first_extra_copy{};
         /// Recorded right after a GPU write, before any read (RecordEarlyDownloads)
         bool early{};
+
+        void AddCopyRange(DAddr begin, u64 size, bool speculative) {
+            min_addr = (std::min)(min_addr, begin);
+            max_end = (std::max)(max_end, begin + size);
+            write_ranges.Add(begin, size);
+            if (!speculative) {
+                clean_ranges.Add(begin, size);
+                return;
+            }
+            if (!speculative_clean_ranges) {
+                speculative_clean_ranges.emplace();
+            }
+            speculative_clean_ranges->Add(begin, size);
+        }
     };
     bool ResolvePendingReadDownload(ReadDownload& download);
     /// Oldest first, and written to guest memory in that order: none lands over newer bytes.

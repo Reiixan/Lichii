@@ -642,11 +642,15 @@ void FrameDump::NoteDispatchSampled(u64 shader_hash, std::span<const Sampled> te
 bool FrameDump::NoteBuffers(bool compute, std::span<const u64> shader_hashes,
                             std::span<BoundBuffer> buffers) {
     bool recorded = false;
+    static constexpr std::array<const char*, 4> types{"uniform", "storage", "vertex", "index"};
     for (BoundBuffer& buffer : buffers) {
-        const size_t program = compute ? 0 : buffer.stage + 1;
+        // Vertex and index buffers belong to the draw, so they take the vertex shader's hash.
+        const size_t program =
+            compute ? 0 : (buffer.buffer_kind >= 2 ? 1 : buffer.stage + 1);
         const u64 shader = program < shader_hashes.size() ? shader_hashes[program] : 0;
-        const std::tuple<u64, bool, u32, u64, u32> key{shader, buffer.storage, buffer.index,
-                                                       buffer.device_addr, buffer.size};
+        const std::tuple<u64, bool, u32, u64, u32, u32> key{shader,        buffer.storage,
+                                                           buffer.index,  buffer.device_addr,
+                                                           buffer.size,   buffer.buffer_kind};
         if (std::ranges::find(seen_buffers, key) != seen_buffers.end()) {
             continue;
         }
@@ -657,7 +661,8 @@ bool FrameDump::NoteBuffers(bool compute, std::span<const u64> shader_hashes,
         const bool from_host = buffer.guest.empty();
         std::string tags = fmt::format(
             R"("kind":"buffer",{},"stage":{},"shader":"{:016x}","type":"{}","index":{},"written":{},"gpu_addr":"{:#x}","device_addr":"{:#x}","bound_size":{},"size":{},"gpu_modified":{},"source":"{}")",
-            owner, buffer.stage, shader, buffer.storage ? "storage" : "uniform", buffer.index,
+            owner, buffer.stage, shader,
+            types[std::min<size_t>(buffer.buffer_kind, types.size() - 1)], buffer.index,
             buffer.written, buffer.gpu_addr, buffer.device_addr, buffer.bound_size, buffer.size,
             buffer.gpu_modified, from_host ? "host" : "guest");
         if (!from_host) {

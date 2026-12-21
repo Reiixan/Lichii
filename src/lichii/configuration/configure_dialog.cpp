@@ -32,10 +32,9 @@
 #include <QPainterPath>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QRadioButton>
 #include <QRegularExpression>
-#include <QScrollArea>
 #include <QScopedValueRollback>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStackedWidget>
@@ -71,6 +70,8 @@
 #include "lichii/configuration/vibration_strengths.h"
 #include "lichii/hotkeys.h"
 #include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/menu.h"
+#include "lichii/spotlight/quick_settings.h"
 #include "lichii/spotlight/settings_get_started.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
@@ -220,27 +221,6 @@ protected:
 
 private:
     QProgressBar* source;
-};
-
-class VisibilityFollower final : public QObject {
-public:
-    VisibilityFollower(QWidget* source_, QWidget* target_)
-        : QObject(target_), source{source_}, target{target_} {
-        target->setVisible(!source->isHidden());
-        source->installEventFilter(this);
-    }
-
-protected:
-    bool eventFilter(QObject* watched, QEvent* event) override {
-        if (event->type() == QEvent::ShowToParent || event->type() == QEvent::HideToParent) {
-            target->setVisible(!source->isHidden());
-        }
-        return QObject::eventFilter(watched, event);
-    }
-
-private:
-    QWidget* source;
-    QWidget* target;
 };
 
 class ToggleSegments final : public QWidget {
@@ -470,6 +450,9 @@ void ConfigureDialog::ApplyConfiguration() {
     }
     if (input_initialized) {
         input_tab->ApplyConfiguration();
+        if (rumble_mode) {
+            Settings::values.enable_renhdrum.SetValue(rumble_mode->currentIndex() == 1);
+        }
         ConfigurationShared::ApplyVibrationSliders(
             Settings::values.players,
             std::span<const int>(vibration_strength.constData(),
@@ -556,8 +539,32 @@ void ConfigureDialog::reject() {
 void ConfigureDialog::OnLanguageChanged(const QString& locale) {
     emit LanguageChanged(locale);
     ApplyConfiguration();
-    reopen_requested = true;
+    follow_up = FollowUp::Reopen;
     accept();
+}
+
+void ConfigureDialog::SetGameScope(const QString& title, std::function<void()> open) {
+    auto* scope = settings_page->ScopeButton();
+    auto* menu = new Spotlight::Menu(scope);
+    menu->AddHeading(tr("Defaults for every game"), Spotlight::Menu::Heading::Label);
+    menu->addAction(Spotlight::Icon(u"check", Color::Accent(), 16), tr("Global settings"));
+    if (open) {
+        auto* game =
+            menu->addAction(Spotlight::Icon(u"game-controller", Color::MenuInk(), 16), title);
+        connect(game, &QAction::triggered, this, [this, open = std::move(open)] {
+            accept();
+            open();
+        });
+    } else {
+        menu->AddHeading(tr("Select a game in the library to edit its settings."),
+                         Spotlight::Menu::Heading::Label);
+    }
+    connect(scope, &QAbstractButton::clicked, menu,
+            [scope, menu] { menu->popup(scope->mapToGlobal(QPoint(0, scope->height()))); });
+}
+
+void ConfigureDialog::ShowProfiles() {
+    settings_page->SetTab(system_category, tr("Profiles"));
 }
 
 void ConfigureDialog::BuildSettings() {
@@ -574,24 +581,56 @@ void ConfigureDialog::BuildSettings() {
     settings_page->SetFooter(ui->footer);
     connect(settings_page, &SettingsPage::BackRequested, this, &QDialog::accept);
 
-    const int general = settings_page->AddCategory(
-        tr("General"), tr("How Lichii behaves, and where your games are"),
-        QStringLiteral("sliders-horizontal"), Color::Accent());
-    const int system_page =
-        settings_page->AddCategory(tr("System"), tr("The console your games think they run on"),
-                                   QStringLiteral("hard-drives"), Tints::Green());
-    const int cpu =
-        settings_page->AddCategory(tr("CPU"), tr("How Lichii runs game code. We recommend Auto."),
-                                   QStringLiteral("cpu"), Tints::Blue());
-    const int graphics = settings_page->AddCategory(
-        tr("Graphics"), tr("Preset first; everything else follows it unless you change it"),
-        QStringLiteral("monitor"), Tints::Gold());
+    const int quick = settings_page->AddQuickCategory();
+    const int graphics =
+        settings_page->AddCategory(tr("Graphics"), {}, QStringLiteral("monitor"), Tints::Gold());
+    system_category =
+        settings_page->AddCategory(tr("System"), {}, QStringLiteral("hard-drives"), Tints::Green());
+    const int cpu = settings_page->AddCategory(tr("CPU"), {}, QStringLiteral("cpu"), Tints::Blue());
     const int audio =
-        settings_page->AddCategory(tr("Audio"), tr("What you hear and where it plays"),
-                                   QStringLiteral("speaker-high"), Tints::Blue());
-    const int controls = settings_page->AddCategory(
-        tr("Controls"), tr("One controller per player; hotkeys work with keyboard and pad"),
-        QStringLiteral("game-controller"), Tints::Lavender());
+        settings_page->AddCategory(tr("Audio"), {}, QStringLiteral("speaker-high"), Tints::Blue());
+    controls_category = settings_page->AddCategory(
+        tr("Controls"), {}, QStringLiteral("game-controller"), Tints::Lavender());
+    settings_page->AddDivider();
+    general_category = settings_page->AddCategory(tr("General"), {}, QStringLiteral("gear-six"),
+                                                  Color::TextSoft());
+    const int controls = controls_category;
+    const int general = general_category;
+    const int hotkeys = settings_page->AddCategory(tr("Hotkeys"), {}, QStringLiteral("keyboard"),
+                                                   Color::AccentLight());
+    const int diagnostics =
+        settings_page->AddCategory(tr("Diagnostics"), {}, QStringLiteral("bug"), Tints::Gold());
+    auto* reset = general_tab->findChild<QPushButton*>(QStringLiteral("button_reset_defaults"));
+    settings_page->ResetButton()->setEnabled(!system.IsPoweredOn() && reset->isEnabled());
+    connect(settings_page->ResetButton(), &QAbstractButton::clicked, reset,
+            &QAbstractButton::click);
+    settings_page->SetProfileWidget(profile_tab->CreateSwitcher([this] { ShowProfiles(); }));
+    settings_page->SetBuilder(quick, [this, quick, graphics] {
+        auto* review = new Spotlight::PillButton(tr("Save & review"), {},
+                                                 Spotlight::PillButton::Kind::Accent);
+        review->setProperty("spotlightManageRow", true);
+        review->setEnabled(!system.IsPoweredOn());
+        auto* detail = SettingsPage::AddRow(
+            settings_page->AddSection(quick), tr("Apply recommended settings"),
+            review->isEnabled()
+                ? tr("Saves your edits first. If you apply, all games use these settings instead "
+                     "of their own.")
+                : tr("Stop the game to apply recommended settings."),
+            QStringLiteral("magic-wand"), Tints::Lavender(), review);
+        review->setAccessibleDescription(detail->text());
+        const auto key = QStringLiteral("recommended_settings");
+        SettingsPage::RowOf(detail)->setProperty("settingKey", key);
+        settings_page->SetSearchAliases(key, {tr("best settings")});
+        connect(review, &QAbstractButton::clicked, this, [this] {
+            follow_up = FollowUp::ReviewRecommendedSettings;
+            accept();
+        });
+        Spotlight::AddQuickSettings(
+            settings_page, quick, graphics_tab.get(), graphics_extensions_tab.get(),
+            system_tab.get(), false,
+            [this, graphics] { settings_page->SetTab(graphics, tr("Frame rate")); },
+            [this, graphics] { settings_page->SetTab(graphics, tr("Advanced graphics")); });
+    });
 
     for (QWidget* page :
          std::initializer_list<QWidget*>{general_tab.get(), ui_tab.get(), web_tab.get()}) {
@@ -602,11 +641,11 @@ void ConfigureDialog::BuildSettings() {
              {general, [this] { return general_tab.get(); }, tr("General")},
              {general, [this] { return ui_tab.get(); }, tr("UI")},
              {general, [this] { return web_tab.get(); }, tr("Web")},
-             {general, [this] { return debug_tab_tab.get(); }, tr("Debug")},
-             {system_page, [this] { return system_tab.get(); }, tr("System")},
-             {system_page, [this] { return network_tab.get(); }, tr("Network")},
-             {system_page, [this] { return filesystem_tab.get(); }, tr("Filesystem")},
-             {system_page, [this] { return applets_tab.get(); }, tr("Applets")},
+             {diagnostics, [this] { return debug_tab_tab.get(); }, tr("Debug")},
+             {system_category, [this] { return system_tab.get(); }, tr("System")},
+             {system_category, [this] { return network_tab.get(); }, tr("Network")},
+             {system_category, [this] { return filesystem_tab.get(); }, tr("Filesystem")},
+             {system_category, [this] { return applets_tab.get(); }, tr("Applets")},
              {cpu, [this] { return cpu_tab.get(); }, tr("CPU")},
              {audio, [this] { return audio_tab.get(); }, tr("Audio")},
          }) {
@@ -615,27 +654,30 @@ void ConfigureDialog::BuildSettings() {
 
     settings_page->SetBuilder(general,
                               [this, general, controls] { BuildGeneral(general, controls); });
-    settings_page->SetBuilder(system_page, [this, system_page] { BuildSystem(system_page); });
+    settings_page->SetBuilder(system_category, [this] { BuildSystem(system_category); });
 
     using Spotlight::AdvancedSection;
     settings_page->SetAdvancedSections(
         cpu,
         {
             AdvancedSection{
-                tr("General"),
                 {},
-                0,
+                {},
                 {QStringLiteral("cpu_accuracy|%1|%2")
                      .arg(tr("Accuracy"), tr("Auto, Accurate, Unsafe or Paranoid. Unsafe trades "
                                              "accuracy for speed.")),
                  QStringLiteral("cpu_ticks|%1|%2")
-                     .arg(tr("Custom CPU ticks"), tr("Off uses the game’s timing"))},
+                     .arg(tr("Custom CPU ticks"), tr("Off uses the game’s timing")),
+                 QStringLiteral("cpu_backend|%1").arg(tr("Backend")),
+#ifdef ARCHITECTURE_x86_64
+                 QStringLiteral("static_cpu|%1|%2")
+                     .arg(tr("Compile CPU code at startup"),
+                          tr("For 64-bit games with shared multicore Dynarmic. Uses more time and memory at startup.")),
+#endif
+                 QStringLiteral("yield_backoff|%1|%2")
+                     .arg(tr("Back off spinning threads"),
+                          tr("Gives the host CPU core away when a guest thread spins on empty yields"))},
                 tr("CPU")},
-            AdvancedSection{tr("CPU backend"),
-                            {},
-                            0,
-                            {QStringLiteral("cpu_backend|%1").arg(tr("Backend"))},
-                            tr("CPU")},
         },
         {QStringLiteral("cpuopt_unsafe_host_mmu"), QStringLiteral("cpuopt_unsafe_unfuse_fma"),
          QStringLiteral("cpuopt_unsafe_reduce_fp_error"),
@@ -658,9 +700,8 @@ void ConfigureDialog::BuildSettings() {
     settings_page->SetAdvancedSections(
         audio,
         {AdvancedSection{
-            tr("Audio"),
             {},
-            0,
+            {},
             {QStringLiteral("output_engine|%1|%2")
                  .arg(tr("Output engine"), tr("Auto picks an available audio backend")),
              QStringLiteral("output_device|%1").arg(tr("Output device")),
@@ -672,85 +713,81 @@ void ConfigureDialog::BuildSettings() {
             tr("Audio")}},
         {QStringLiteral("sound_index")});
 
+    settings_page->SetBuilder(hotkeys, [this, hotkeys] { BuildShortcuts(hotkeys); });
+    settings_page->SetBuilder(diagnostics, [this, diagnostics] { BuildDiagnostics(diagnostics); });
     SetupGraphics(graphics);
     SetupControls(controls);
-    settings_page->SetCategory(general);
+    settings_page->SetCategory(quick);
 }
 
 void ConfigureDialog::SetupGraphics(int graphics) {
     using Spotlight::AdvancedSection;
-    const QString main = tr("Graphics");
-    const QString advanced = tr("Advanced");
-    const QString extras = tr("Extras");
-    QStringList removed_settings{
-        QStringLiteral("game_dlss_network"),
-        QStringLiteral("nvidia_dlss"),
-        QStringLiteral("amd_fsr4"),
-        QStringLiteral("anti_aliasing"),
-        QStringLiteral("ocarina_fsr"),
-        QStringLiteral("oot_anti_aliasing"),
-        QStringLiteral("mkw_30fps"),
-        QStringLiteral("mkw_60fps"),
-        QStringLiteral("mkw_60fps_fallback"),
-        QStringLiteral("mkw_dynamic_fps"),
-        QStringLiteral("hyrule_dynamic_fps"),
-        QStringLiteral("hyrule_30fps"),
-        QStringLiteral("frame_gen_dump_flow"),
-        QStringLiteral("use_asynchronous_gpu_emulation"),
-        QStringLiteral("bg_button"),
-        QStringLiteral("use_disk_shader_cache"),
-        QStringLiteral("use_vulkan_driver_pipeline_cache"),
-        QStringLiteral("barrier_feedback_loops"),
-        QStringLiteral("vertex_input_dynamic_state"),
-        QStringLiteral("async_presentation"),
-        QStringLiteral("native_compute_write_mark"),
-        QStringLiteral("skip_unbuilt_mesh_draws"),
-        QStringLiteral("gpu_unswizzle_texture_size"),
-        QStringLiteral("gpu_unswizzle_stream_size"),
-        QStringLiteral("gpu_unswizzle_chunk_size"),
-        QStringLiteral("frame_pacing_mode")};
+    const QString main = tr("Picture");
+    const QString frame_rate = tr("Frame rate");
+    const QString textures = tr("Textures & video");
+    const QString effects = tr("Effects");
+    const QString advanced = tr("Advanced graphics");
+    const QString extras = tr("Vulkan");
+    QStringList removed_settings{QStringLiteral("resolution_setup"),
+                                 QStringLiteral("fps_limit"),
+                                 QStringLiteral("game_dlss_network"),
+                                 QStringLiteral("nvidia_dlss"),
+                                 QStringLiteral("amd_fsr4"),
+                                 QStringLiteral("anti_aliasing"),
+                                 QStringLiteral("ocarina_fsr"),
+                                 QStringLiteral("oot_anti_aliasing"),
+                                 QStringLiteral("mkw_30fps"),
+                                 QStringLiteral("mkw_60fps"),
+                                 QStringLiteral("mkw_60fps_fallback"),
+                                 QStringLiteral("mkw_dynamic_fps"),
+                                 QStringLiteral("hyrule_dynamic_fps"),
+                                 QStringLiteral("hyrule_30fps"),
+                                 QStringLiteral("frame_gen_dump_flow"),
+                                 QStringLiteral("use_asynchronous_gpu_emulation"),
+                                 QStringLiteral("bg_button"),
+                                 QStringLiteral("use_disk_shader_cache"),
+                                 QStringLiteral("use_vulkan_driver_pipeline_cache"),
+                                 QStringLiteral("barrier_feedback_loops"),
+                                 QStringLiteral("vertex_input_dynamic_state"),
+                                 QStringLiteral("async_presentation"),
+                                 QStringLiteral("native_compute_write_mark"),
+                                 QStringLiteral("gpu_unswizzle_texture_size"),
+                                 QStringLiteral("gpu_unswizzle_stream_size"),
+                                 QStringLiteral("gpu_unswizzle_chunk_size")};
 #ifndef _WIN32
     removed_settings.append(QStringLiteral("frame_gen_flyhigh_gpu_priority"));
 #endif
     settings_page->SetAdvancedSections(
         graphics,
         {
-            AdvancedSection{tr("Preset"), {}, 0, {QStringLiteral("graphics_preset")}, main},
-            AdvancedSection{
-                tr("API settings"),
-                {},
-                0,
-                {QStringLiteral("backend|%1|%2")
-                     .arg(tr("Graphics API"), tr("Vulkan. OpenGL only for Switch 1 games on broken "
-                                                 "drivers.")),
-                 QStringLiteral("vulkan_device|%1").arg(tr("GPU"))},
-                main},
-            AdvancedSection{tr("Picture"),
+            AdvancedSection{{},
                             {},
-                            0,
-                            {QStringLiteral("resolution_setup"),
+                            {QStringLiteral("graphics_preset"), QStringLiteral("resolution_setup"),
                              QStringLiteral("scaling_filter|%1").arg(tr("Scaling filter")),
                              QStringLiteral(">fsr_sharpening_slider|%1").arg(tr("RCAS sharpness")),
                              QStringLiteral("anti_aliasing"),
                              QStringLiteral("aspect_ratio|%1").arg(tr("Aspect ratio")),
                              QStringLiteral("fullscreen_mode|%1").arg(tr("Fullscreen mode")),
-                             QStringLiteral("fullscreen_on_start")},
+                             QStringLiteral("fullscreen_on_start"),
+                             QStringLiteral("backend|%1|%2")
+                                 .arg(tr("Graphics API"), tr("OpenGL is for Switch 1 only.")),
+                             QStringLiteral("vulkan_device|%1").arg(tr("GPU"))},
                             main},
             AdvancedSection{
-                tr("Frame rate"),
                 {},
-                0,
+                {},
                 {QStringLiteral("fps_limit|%1|%2").arg(tr("Max FPS"), tr("Auto follows the game")),
                  QStringLiteral("nx2_frame_rate_limit|%1|%2")
                      .arg(tr("Display refresh rate"),
-                          tr("The refresh rate games are told the screen runs at "
-                             "(Switch 2)")),
+                          tr("Refresh rate reported to Switch 2 games, not a second FPS cap.")),
+                 QStringLiteral("frame_pacing_mode|%1|%2")
+                     .arg(tr("Frame pacing override"),
+                          tr("Overrides the host presenter. Auto follows Max FPS.")),
                  QStringLiteral("use_vsync|%1").arg(tr("VSync"))},
-                main},
+                frame_rate},
             AdvancedSection{
                 tr("Upscaling"),
                 {},
-                1,
                 {QStringLiteral("game_upscaling"),
                  QStringLiteral("nvidia_dlss_quality|%1").arg(tr("NVIDIA DLSS quality")),
                  QStringLiteral("nvidia_dlss_preset|%1").arg(tr("NVIDIA DLSS model preset")),
@@ -759,10 +796,13 @@ void ConfigureDialog::SetupGraphics(int graphics) {
             AdvancedSection{
                 tr("Frame generation"),
                 {},
-                1,
-                {QStringLiteral("frame_gen"),
+                {QStringLiteral("frame_gen|%1|%2")
+                     .arg(tr("Frame generation"), tr("Adds frames between rendered frames")),
+                 QStringLiteral("frame_gen_type|%1").arg(tr("Type")),
+                 QStringLiteral("frame_gen_multiplier|%1").arg(tr("Multiplier")),
                  QStringLiteral("frame_gen_target_rate|%1|%2")
-                     .arg(tr("Target frame rate"), tr("Off uses the multiplier")),
+                     .arg(tr("Target frame rate"),
+                          tr("Frame generation only. 0 uses the multiplier.")),
                  QStringLiteral("frame_gen_flow_scale_auto|%1|%2")
                      .arg(tr("Flow scale"), tr("With Auto off, set the scale manually")),
                  QStringLiteral(">frame_gen_flow_scale"),
@@ -773,28 +813,17 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                      .arg(tr("Precise motion"), tr("FlyHigh only. More GPU time per pair")),
                  QStringLiteral("frame_gen_flyhigh_gpu_priority|%1|%2")
                      .arg(tr("GPU priority"), tr("FlyHigh only. Windows only"))},
-                main},
+                frame_rate},
             AdvancedSection{
-                tr("HDR"),
                 {},
-                1,
-                {QStringLiteral("hdr_mode|%1|%2")
-                     .arg(tr("HDR output"), tr("Needs an HDR-capable display and Vulkan")),
-                 QStringLiteral("hdr_swapchain|%1").arg(tr("HDR format")),
-                 QStringLiteral("hdr_reference_white|%1").arg(tr("Reference white")),
-                 QStringLiteral("hdr_peak_luminance|%1").arg(tr("Peak brightness"))},
-                main},
-            AdvancedSection{
-                tr("Post-processing"),
                 {},
-                1,
-                {QStringLiteral("post_shader_enabled|%1").arg(tr("Post-processing effects"))},
-                main},
-            AdvancedSection{
-                tr("Accuracy"),
-                {},
-                0,
-                {QStringLiteral("gpu_accuracy|%1|%2")
+                {QStringLiteral("use_asynchronous_shaders|%1|%2")
+                     .arg(tr("Async shader compilation"),
+                          tr("Less stutter, but objects may briefly disappear.")),
+                 QStringLiteral("skip_cpu_inner_invalidation|%1|%2")
+                     .arg(tr("Skip CPU inner invalidation"),
+                          tr("Reduces CPU work but can cause games to hang.")),
+                 QStringLiteral("gpu_accuracy|%1|%2")
                      .arg(tr("GPU mode"), tr("The first thing to try for missing effects")),
                  QStringLiteral("dma_accuracy|%1").arg(tr("DMA accuracy")),
                  QStringLiteral("gpu_fence_behavior|%1").arg(tr("GPU fence behaviour"))},
@@ -802,68 +831,72 @@ void ConfigureDialog::SetupGraphics(int graphics) {
             AdvancedSection{
                 tr("Shaders"),
                 {},
-                0,
                 {QStringLiteral("precache_shaders|%1")
                      .arg(tr("Precache shaders before a game starts")),
                  QStringLiteral("build_all_cached_shaders|%1|%2")
                      .arg(tr("Build all cached shaders first"), tr("Longer start, fewer hitches")),
                  QStringLiteral("native_async_draws|%1")
                      .arg(tr("Switch 2 draws with unbuilt shaders")),
-                 QStringLiteral(">native_pipeline_wait_ms|%1").arg(tr("Wait per frame"))},
+                 QStringLiteral(">native_pipeline_wait_ms|%1").arg(tr("Wait per frame")),
+                 QStringLiteral("skip_unbuilt_mesh_draws|%1")
+                     .arg(tr("Skip Switch 2 mesh draws with unbuilt shaders"))},
                 advanced},
             AdvancedSection{tr("Textures and memory"),
                             {},
-                            0,
                             {QStringLiteral("accelerate_astc|%1").arg(tr("ASTC decoding")),
                              QStringLiteral("astc_recompression|%1").arg(tr("ASTC recompression")),
                              QStringLiteral("vram_usage_mode|%1").arg(tr("VRAM use")),
                              QStringLiteral("max_anisotropy|%1").arg(tr("Anisotropic filtering"))},
-                            advanced},
+                            textures},
             AdvancedSection{tr("Video"),
                             {},
-                            1,
                             {QStringLiteral("nvdec_emulation|%1").arg(tr("Video decoding (NVDEC)")),
                              QStringLiteral("use_video_framerate|%1")
                                  .arg(tr("Match video playback frame rate"))},
-                            advanced},
+                            textures},
             AdvancedSection{
                 tr("Sync and pacing"),
                 {},
-                1,
                 {QStringLiteral("sync_memory_operations|%1").arg(tr("Sync memory operations")),
                  QStringLiteral("use_reactive_flushing|%1").arg(tr("Reactive flushing")),
                  QStringLiteral("enable_buffer_history|%1").arg(tr("Buffer history")),
                  QStringLiteral("enable_compute_pipelines|%1|%2")
                      .arg(tr("Compute pipelines"), tr("Intel Vulkan driver only"))},
                 advanced},
-            AdvancedSection{tr("Performance"),
-                            {},
-                            1,
-                            {QStringLiteral("force_max_clock|%1|%2")
-                                 .arg(tr("Force maximum GPU clocks"), tr("Uses more power")),
-                             QStringLiteral("render_thread|%1|%2")
-                                 .arg(tr("Render thread"),
-                                      tr("Splits Vulkan recording onto a separate core"))},
-                            advanced},
+            AdvancedSection{
+                tr("Performance"),
+                {},
+                {QStringLiteral("force_max_clock|%1|%2")
+                     .arg(tr("Force maximum GPU clocks"), tr("Uses more power")),
+                 QStringLiteral("render_thread|%1|%2")
+                     .arg(tr("Render thread"), tr("Splits Vulkan recording onto a separate core"))},
+                advanced},
             AdvancedSection{
                 tr("Hacks"),
                 tr("Changing these from their default may cause issues"),
-                0,
-                {QStringLiteral("use_asynchronous_shaders|%1|%2")
-                     .arg(tr("Don't wait for shaders still compiling"),
-                          tr("Less stutter, brief missing objects")),
-                 QStringLiteral("skip_cpu_inner_invalidation|%1")
-                     .arg(tr("Skip CPU inner invalidation")),
-                 QStringLiteral("fix_bloom_effects|%1|%2")
+                {QStringLiteral("fix_bloom_effects|%1|%2")
                      .arg(tr("Fix bloom effects"), tr("For games with incorrect bloom")),
                  QStringLiteral("gpu_unswizzle_enabled|%1").arg(tr("GPU unswizzle")),
                  QStringLiteral("pin_gpu_threads|%1")
                      .arg(tr("Pin GPU threads to their own cores"))},
-                extras},
+                advanced},
+            AdvancedSection{
+                tr("HDR"),
+                {},
+                {QStringLiteral("hdr_mode|%1|%2")
+                     .arg(tr("HDR output"), tr("Needs an HDR-capable display and Vulkan")),
+                 QStringLiteral("hdr_swapchain|%1").arg(tr("HDR format")),
+                 QStringLiteral("hdr_reference_white|%1").arg(tr("Reference white")),
+                 QStringLiteral("hdr_peak_luminance|%1").arg(tr("Peak brightness"))},
+                effects},
+            AdvancedSection{
+                tr("Post-processing"),
+                {},
+                {QStringLiteral("post_shader_enabled|%1").arg(tr("Post-processing effects"))},
+                effects},
             AdvancedSection{
                 tr("Vulkan extensions"),
                 {},
-                1,
                 {QStringLiteral("dyna_state|%1|%2")
                      .arg(tr("Extended dynamic state"), tr("Unavailable on macOS")),
                  QStringLiteral("mesh_shaders|%1").arg(tr("Mesh shaders")),
@@ -885,18 +918,18 @@ void ConfigureDialog::SetupControls(int controls) {
         const auto key = [i](const char* name) {
             return QStringLiteral("player%1_%2").arg(i + 1).arg(QLatin1String(name));
         };
-        sections.append({chip,
+        sections.append({{},
                          {},
-                         0,
-                         {key("connected"), key("type"), key("device"), key("profile"), key("map")},
+                         {key("connected"), key("type"), key("device"), key("direct_joycons"),
+                          key("profile"), key("map")},
                          chip});
         sections.append({tr("Vibration"),
                          {},
-                         0,
-                         {key("vibration"), key("vibration_strength"), key("vibration_options")},
+                         {key("vibration"), key("rumble_mode"), key("vibration_strength"),
+                          key("vibration_options")},
                          chip});
-        sections.append({tr("Console mode"), {}, 1, {key("console_mode")}, chip});
-        sections.append({tr("Motion"), {}, 1, {key("motion"), key("motion_touch")}, chip});
+        sections.append({tr("Console mode"), {}, {key("console_mode")}, chip});
+        sections.append({tr("Motion"), {}, {key("motion"), key("motion_touch")}, chip});
     }
     const QString advanced = tr("Advanced");
     QStringList colours;
@@ -904,12 +937,10 @@ void ConfigureDialog::SetupControls(int controls) {
         colours.append(QStringLiteral("joycon_colours_%1").arg(i + 1));
     }
     sections.append({tr("Joy-Con colours"),
-                     tr("Left body, left buttons, right body, right buttons"), 0, colours,
-                     advanced});
+                     tr("Left body, left buttons, right body, right buttons"), colours, advanced});
     sections.append(
         {tr("Emulated devices"),
          {},
-         0,
          {QStringLiteral("keyboard_enabled|%1").arg(tr("Keyboard")),
           QStringLiteral("mouse_enabled|%1").arg(tr("Mouse")),
           QStringLiteral("joycon2_mouse_left|%1|%2")
@@ -922,7 +953,6 @@ void ConfigureDialog::SetupControls(int controls) {
          advanced});
     sections.append({tr("Other"),
                      {},
-                     1,
                      {QStringLiteral("emulate_analog_keyboard|%1")
                           .arg(tr("Emulate analog with keyboard input")),
                       QStringLiteral("enable_raw_input|%1|%2")
@@ -933,6 +963,8 @@ void ConfigureDialog::SetupControls(int controls) {
                       QStringLiteral("controller_navigation|%1").arg(tr("Controller navigation")),
                       QStringLiteral("enable_joycon_driver|%1|%2")
                           .arg(tr("Direct Joy-Con driver"), tr("Requires restarting Lichii")),
+                      QStringLiteral("enable_joycon2link_direct|%1|%2")
+                          .arg(tr("JoyCon2Link Direct"), tr("Requires restarting Lichii")),
                       QStringLiteral("enable_procon_driver|%1|%2")
                           .arg(tr("Direct Pro Controller driver"),
                                tr("Experimental. Requires restarting Lichii.")),
@@ -944,7 +976,6 @@ void ConfigureDialog::SetupControls(int controls) {
     const QString microphone = tr("Microphone");
     sections.append({microphone,
                      {},
-                     0,
                      {QStringLiteral("microphone_device"), QStringLiteral("microphone_volume"),
                       QStringLiteral("microphone_level")},
                      microphone});
@@ -954,7 +985,7 @@ void ConfigureDialog::SetupControls(int controls) {
 
 void ConfigureDialog::BuildSystem(int system_page) {
     using Spotlight::AdvancedSection;
-    const auto system_tab_name = tr("System");
+    const auto system_tab_name = tr("Console");
     const auto profiles_tab_name = tr("Profiles");
     const auto network_tab_name = tr("Network");
     const auto filesystem_tab_name = tr("Filesystem");
@@ -966,9 +997,8 @@ void ConfigureDialog::BuildSystem(int system_page) {
     settings_page->SetAdvancedSections(
         system_page,
         {
-            AdvancedSection{tr("System"),
+            AdvancedSection{{},
                             {},
-                            0,
                             {QStringLiteral("use_docked_mode"),
                              QStringLiteral("language_index|%1|%2")
                                  .arg(tr("Language"), tr("The language games use")),
@@ -981,11 +1011,10 @@ void ConfigureDialog::BuildSystem(int system_page) {
                              QStringLiteral("fast_gpu_time|%1").arg(tr("GPU clocks"))},
                             system_tab_name},
             AdvancedSection{
-                tr("Core"),
                 {},
-                1,
+                {},
                 {QStringLiteral("speed_limit|%1|%2")
-                     .arg(tr("Limit speed"), tr("100% is full speed")),
+                     .arg(tr("Game speed"), tr("100% is full speed")),
                  QStringLiteral("turbo_speed_limit|%1").arg(tr("Turbo speed")),
                  QStringLiteral("slow_speed_limit|%1").arg(tr("Slow speed")),
                  QStringLiteral("sync_core_speed|%1").arg(tr("Synchronise core speed")),
@@ -994,26 +1023,23 @@ void ConfigureDialog::BuildSystem(int system_page) {
                  QStringLiteral("memory_layout_mode|%1|%2")
                      .arg(tr("Memory layout"),
                           tr("Switch 1 games. Switch 2 games always get 12 GB."))},
-                system_tab_name},
+                tr("Core")},
 
             AdvancedSection{tr("Users"),
                             system.IsPoweredOn()
                                 ? tr("Changes reach the running game after it restarts")
                                 : QString{},
-                            0,
                             {QStringLiteral("profiles")},
                             profiles_tab_name,
                             add_profile},
             AdvancedSection{tr("When a game starts"),
                             {},
-                            0,
                             {QStringLiteral("select_user_on_boot")},
                             profiles_tab_name},
 
             AdvancedSection{
                 tr("General"),
                 {},
-                0,
                 {QStringLiteral("network_interface"),
                  QStringLiteral("airplane_mode|%1|%2")
                      .arg(tr("Airplane mode"), tr("Games see no network at all")),
@@ -1022,7 +1048,6 @@ void ConfigureDialog::BuildSystem(int system_page) {
                 network_tab_name},
             AdvancedSection{tr("Host redirect"),
                             tr("Unavailable while a game runs"),
-                            0,
                             {QStringLiteral("online_service_redirect"),
                              QStringLiteral(">redirect_hosts|%1").arg(tr("Host names")),
                              QStringLiteral(">redirect_server|%1").arg(tr("Server address")),
@@ -1034,20 +1059,17 @@ void ConfigureDialog::BuildSystem(int system_page) {
 
             AdvancedSection{tr("Storage directories"),
                             tr("Moving these does not move the files"),
-                            0,
                             {QStringLiteral("nand_directory_edit|%1").arg(tr("NAND")),
                              QStringLiteral("sdmc_directory_edit|%1").arg(tr("SD card")),
                              QStringLiteral("save_directory_edit|%1").arg(tr("Save data"))},
                             filesystem_tab_name},
             AdvancedSection{tr("Patch manager"),
                             {},
-                            0,
                             {QStringLiteral("load_path_edit|%1").arg(tr("Mod load root"))},
                             filesystem_tab_name},
             AdvancedSection{
                 tr("Caching"),
                 {},
-                1,
                 {QStringLiteral("cache_game_list|%1").arg(tr("Cache game list metadata")),
                  QStringLiteral("reset_game_list_cache")},
                 filesystem_tab_name},
@@ -1055,7 +1077,6 @@ void ConfigureDialog::BuildSystem(int system_page) {
             AdvancedSection{
                 tr("Applet mode preference"),
                 tr("Lichii's own version of each console applet, or the real one"),
-                0,
                 {QStringLiteral("cabinet_applet_mode|%1").arg(tr("Amiibo editor")),
                  QStringLiteral("controller_applet_mode|%1").arg(tr("Controller configuration")),
                  QStringLiteral("error_applet_mode|%1").arg(tr("Error")),
@@ -1096,29 +1117,8 @@ void ConfigureDialog::BuildSystem(int system_page) {
          QStringLiteral("nextendo_add")});
 
     EnsureInput();
-    auto* docked = input_tab->findChild<QRadioButton*>(QStringLiteral("radioDocked"));
-    auto* handheld = input_tab->findChild<QRadioButton*>(QStringLiteral("radioUndocked"));
-    auto* mode = new Spotlight::SegmentedControl({tr("Docked"), tr("Handheld")},
-                                                 Spotlight::SegmentedControl::Kind::Accent, 38);
-    const auto sync_mode = [mode, docked, handheld] {
-        const QSignalBlocker blocker(mode);
-        mode->SetCurrentIndex(docked->isChecked() ? 0 : 1);
-        mode->setEnabled(docked->isEnabled() || handheld->isEnabled());
-    };
-    sync_mode();
-    connect(docked, &QAbstractButton::toggled, mode, sync_mode);
-    connect(input_tab.get(), &ConfigureInput::DockedStateChanged, mode, sync_mode);
-    connect(mode, &Spotlight::SegmentedControl::CurrentChanged, this,
-            [docked, handheld, sync_mode](int index) {
-                auto* source = index == 0 ? docked : handheld;
-                if (source->isEnabled()) {
-                    source->click();
-                }
-                sync_mode();
-            });
     settings_page->AddAdvancedRow(system_page, QStringLiteral("use_docked_mode"),
-                                  tr("Console mode"), tr("Docked runs at the higher resolution"),
-                                  mode);
+                                  tr("Console mode"), {}, input_tab->BindConsoleMode());
 
     auto* language = SettingsPage::Editor(system_tab.get(), Settings::values.language_index);
     auto* region = SettingsPage::Editor(system_tab.get(), Settings::values.region_index);
@@ -1189,7 +1189,7 @@ void ConfigureDialog::RebuildProfiles() {
     const int current = Settings::values.current_user.GetValue();
     for (int row = 0; row < model->rowCount(); ++row) {
         const QStandardItem* user = model->item(row);
-        const QStringList lines = user->text().split(QChar::fromLatin1('\n'));
+        const QString name = user->text();
         auto* control = new QWidget;
         auto* layout = new QHBoxLayout(control);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -1204,22 +1204,43 @@ void ConfigureDialog::RebuildProfiles() {
                     [this, row] { profile_tab->SelectUserAt(row); });
             layout->addWidget(use);
         }
-        auto* more = new Spotlight::CircleButton(QStringLiteral("dots-three"), 32);
-        more->setAccessibleName(tr("More for %1").arg(lines.value(0)));
-        auto* menu = new QMenu(more);
-        menu->addAction(tr("Edit name and picture"), this,
-                        [this, row] { profile_tab->EditUserAt(row); });
-        menu->addAction(tr("Delete"), this, [this, row] { profile_tab->ConfirmDeleteUserAt(row); });
-        connect(more, &QAbstractButton::clicked, menu,
-                [menu, more] { menu->popup(more->mapToGlobal(QPoint(0, more->height()))); });
-        layout->addWidget(more);
-        SettingsPage::AddRow(profile_rows, lines.value(0), lines.value(1), QStringLiteral("user"),
-                             Tints::Lavender(), control, {}, user->icon().pixmap(64, 64));
+        auto* edit = new Spotlight::CircleButton(QStringLiteral("pencil-simple"), 36);
+        edit->setAccessibleName(tr("Edit %1").arg(name));
+        edit->setToolTip(tr("Edit name and picture"));
+        connect(edit, &QAbstractButton::clicked, this,
+                [this, row] { profile_tab->EditUserAt(row); });
+        layout->addWidget(edit);
+        SettingsPage::AddRow(profile_rows, name, {}, QStringLiteral("user"), Tints::Lavender(),
+                             control, {}, user->icon().pixmap(64, 64));
     }
     add_profile->setEnabled(profile_tab->CanAddUser());
 }
 
-void ConfigureDialog::BuildShortcuts(int general) {
+void ConfigureDialog::BuildShortcuts(int hotkeys) {
+    auto* hotkey_actions = new QWidget;
+    hotkey_actions->setProperty("spotlightTransparent", true);
+    auto* hotkey_actions_layout = new QHBoxLayout(hotkey_actions);
+    hotkey_actions_layout->setContentsMargins(0, 0, 0, 0);
+    hotkey_actions_layout->setSpacing(8);
+    auto* clear_all = new Spotlight::PillButton(tr("Clear all"));
+    connect(clear_all, &QAbstractButton::clicked, this, [this] { hotkeys_tab->ClearAll(); });
+    hotkey_actions_layout->addWidget(clear_all);
+    auto* restore = new Spotlight::PillButton(tr("Restore defaults"),
+                                              QStringLiteral("arrow-counter-clockwise"));
+    connect(restore, &QAbstractButton::clicked, this, [this] { hotkeys_tab->RestoreDefaults(); });
+    hotkey_actions_layout->addWidget(restore);
+
+    settings_page->SetAdvancedSections(
+        hotkeys, {
+                     {{},
+                      {},
+                      {QStringLiteral("hotkeys_display"), QStringLiteral("hotkeys_renderdoc")},
+                      tr("Display & speed")},
+                     {{}, {}, {QStringLiteral("hotkeys_playing")}, tr("Playing"), hotkey_actions},
+                     {{}, {}, {QStringLiteral("hotkeys_window")}, tr("Window & library")},
+                     {{}, {}, {QStringLiteral("hotkeys_multiplayer")}, tr("Multiplayer & TAS")},
+                 });
+
     static const std::vector<std::pair<QString, int>> order{
         {QStringLiteral("Continue/Pause Emulation"), 0},
         {QStringLiteral("Stop Emulation"), 0},
@@ -1233,6 +1254,7 @@ void ConfigureDialog::BuildShortcuts(int general) {
         {QStringLiteral("Toggle Mouse Panning"), 0},
         {QStringLiteral("Change Adapting Filter"), 1},
         {QStringLiteral("Change Docked Mode"), 1},
+        {QStringLiteral("Toggle JoyCon2Link Join/Split"), 1},
         {QStringLiteral("Change GPU Mode"), 1},
         {QStringLiteral("Toggle Framerate Limit"), 1},
         {QStringLiteral("Toggle Turbo Speed"), 1},
@@ -1251,7 +1273,6 @@ void ConfigureDialog::BuildShortcuts(int general) {
         {QStringLiteral("TAS Record"), 3},
         {QStringLiteral("Toggle Renderdoc Capture"), 4},
     };
-    // The groups' slots in General: Playing, Display, Window and library, Multiplayer, Debug.
     const std::array<QString, 5> keys{
         QStringLiteral("hotkeys_playing"), QStringLiteral("hotkeys_display"),
         QStringLiteral("hotkeys_window"), QStringLiteral("hotkeys_multiplayer"),
@@ -1353,7 +1374,7 @@ void ConfigureDialog::BuildShortcuts(int general) {
                     [this, action] { hotkeys_tab->RestoreAction(action); });
             SettingsPage::AddRow(rows, action.data().toString(), {}, {}, {}, control);
         }
-        settings_page->AddAdvancedWidget(general, keys[group], list, {});
+        settings_page->AddAdvancedWidget(hotkeys, keys[group], list, {});
     }
 }
 
@@ -1432,11 +1453,10 @@ void ConfigureDialog::ApplyPreset(const PresetSources& sources, int selection) {
 
 void ConfigureDialog::BuildGeneral(int general, int controls) {
     using Spotlight::AdvancedSection;
-    const auto general_tab_name = tr("General");
-    const auto hotkeys_tab_name = tr("Hotkeys");
-    const auto ui_tab_name = tr("UI");
+    const auto general_tab_name = tr("Behaviour");
+    const auto library = tr("Library");
+    const auto ui_tab_name = tr("Interface");
     const auto web_tab_name = tr("Web");
-    const auto debug_tab_name = tr("Debug");
 
     auto* add_game = new Spotlight::PillButton(tr("Add folder"), QStringLiteral("plus"));
     connect(add_game, &QAbstractButton::clicked, this, &ConfigureDialog::AddGameFolder);
@@ -1445,52 +1465,12 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
     auto* add_update = new Spotlight::PillButton(tr("Add folder"), QStringLiteral("plus"));
     connect(add_update, &QAbstractButton::clicked, add_external, &QAbstractButton::click);
 
-    auto* hotkey_actions = new QWidget;
-    hotkey_actions->setProperty("spotlightTransparent", true);
-    auto* hotkey_actions_layout = new QHBoxLayout(hotkey_actions);
-    hotkey_actions_layout->setContentsMargins(0, 0, 0, 0);
-    hotkey_actions_layout->setSpacing(8);
-    auto* clear_all = new Spotlight::PillButton(tr("Clear all"));
-    connect(clear_all, &QAbstractButton::clicked, this, [this] { hotkeys_tab->ClearAll(); });
-    hotkey_actions_layout->addWidget(clear_all);
-    auto* restore = new Spotlight::PillButton(tr("Restore defaults"),
-                                              QStringLiteral("arrow-counter-clockwise"));
-    connect(restore, &QAbstractButton::clicked, this, [this] { hotkeys_tab->RestoreDefaults(); });
-    hotkey_actions_layout->addWidget(restore);
-
     QStringList removed{
         QStringLiteral("select_user_on_boot"),
         QStringLiteral("gui_hide_backend_warning"),
         QStringLiteral("theme_combobox"),
         QStringLiteral("folder_icon_size_combobox"),
         QStringLiteral("toggle_discordrpc"),
-        QStringLiteral("enable_nsight_aftermath"),
-        QStringLiteral("enable_shader_feedback"),
-        QStringLiteral("disable_loop_safety_checks"),
-        QStringLiteral("disable_buffer_reorder"),
-        QStringLiteral("quest_flag"),
-        QStringLiteral("use_dev_keys"),
-        QStringLiteral("use_debug_asserts"),
-        QStringLiteral("disable_web_applet"),
-        QStringLiteral("enable_all_controllers"),
-        QStringLiteral("use_auto_stub"),
-        QStringLiteral("dump_audio_commands"),
-        QStringLiteral("reporting_services"),
-        QStringLiteral("serial_battery_edit"),
-        QStringLiteral("serial_board_edit"),
-        QStringLiteral("debug_knobs_spinbox"),
-        QStringLiteral("cpuopt_page_tables"),
-        QStringLiteral("cpuopt_block_linking"),
-        QStringLiteral("cpuopt_return_stack_buffer"),
-        QStringLiteral("cpuopt_fast_dispatcher"),
-        QStringLiteral("cpuopt_context_elimination"),
-        QStringLiteral("cpuopt_const_prop"),
-        QStringLiteral("cpuopt_misc_ir"),
-        QStringLiteral("cpuopt_reduce_misalign_checks"),
-        QStringLiteral("cpuopt_fastmem"),
-        QStringLiteral("cpuopt_fastmem_exclusives"),
-        QStringLiteral("cpuopt_recompile_exclusives"),
-        QStringLiteral("cpuopt_ignore_memory_aborts"),
     };
 #ifndef ENABLE_UPDATE_CHECKER
     removed.append(QStringLiteral("check_for_updates"));
@@ -1504,7 +1484,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
 #endif
 #ifndef _WIN32
     removed.append(QStringLiteral("enable_screenshot_save_as"));
-    removed.append(QStringLiteral("toggle_console"));
 #endif
 
     settings_page->SetAdvancedSections(
@@ -1513,7 +1492,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
             AdvancedSection{
                 tr("General"),
                 {},
-                0,
                 {QStringLiteral("confirmStop|%1|%2")
                      .arg(tr("Ask before stopping a game"),
                           tr("Unsaved progress is lost when a game stops")),
@@ -1523,6 +1501,12 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("hideInactiveMouse|%1|%2")
                      .arg(tr("Hide the mouse when idle"),
                           tr("Over the game window, after a few seconds")),
+                 QStringLiteral("show_fullscreen_hint|%1|%2")
+                     .arg(tr("Show fullscreen controls hint"),
+                          tr("How to open the in-game menu and leave fullscreen")),
+                 QStringLiteral("show_shader_toast|%1|%2")
+                     .arg(tr("Show shader building popup in fullscreen"),
+                          tr("When turned off, exit fullscreen and expand the in-game bar if collapsed to view shader progress")),
                  QStringLiteral("system_title_bar|%1|%2")
                      .arg(tr("Use system title bar"),
                           tr("Your desktop draws the title bar. Restart Lichii to apply.")),
@@ -1534,7 +1518,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
             AdvancedSection{
                 tr("Updates"),
                 {},
-                0,
                 {QStringLiteral("check_for_updates|%1")
                      .arg(tr("Check for updates when Lichii starts")),
                  QStringLiteral("update_channel|%1|%2")
@@ -1544,57 +1527,30 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
 #endif
             AdvancedSection{tr("Game folders"),
                             tr("Lichii scans these for games"),
-                            0,
                             {QStringLiteral("game_dirs")},
-                            general_tab_name,
+                            library,
                             add_game},
             AdvancedSection{tr("External content"),
                             tr("Updates and DLC without installing them"),
-                            0,
                             {QStringLiteral("external_content_dirs"),
                              QStringLiteral("ext_content_from_game_dirs")},
-                            general_tab_name,
+                            library,
                             add_update},
             AdvancedSection{
                 tr("Reset"),
                 {},
-                0,
                 {QStringLiteral("button_reset_defaults|%1|%2")
                      .arg(tr("Reset all settings"), tr("Also removes every game’s own settings")),
                  QStringLiteral("get_started")},
                 general_tab_name},
 
-            AdvancedSection{tr("Playing"),
-                            {},
-                            0,
-                            {QStringLiteral("hotkeys_playing")},
-                            hotkeys_tab_name,
-                            hotkey_actions},
-            AdvancedSection{tr("Display, speed and audio"),
-                            {},
-                            1,
-                            {QStringLiteral("hotkeys_display")},
-                            hotkeys_tab_name},
-            AdvancedSection{tr("Window and library"),
-                            {},
-                            0,
-                            {QStringLiteral("hotkeys_window")},
-                            hotkeys_tab_name},
-            AdvancedSection{tr("Multiplayer and TAS"),
-                            {},
-                            1,
-                            {QStringLiteral("hotkeys_multiplayer")},
-                            hotkeys_tab_name},
-
             AdvancedSection{tr("General"),
                             {},
-                            0,
                             {QStringLiteral("theme_look"), QStringLiteral("background_tone"),
                              QStringLiteral("language_combobox")},
                             ui_tab_name},
             AdvancedSection{tr("Screenshots"),
                             {},
-                            0,
                             {QStringLiteral("screenshot_path_edit"),
                              QStringLiteral("enable_screenshot_save_as|%1|%2")
                                  .arg(tr("Ask where to save"), tr("Windows")),
@@ -1603,95 +1559,32 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
             AdvancedSection{
                 tr("Game list"),
                 {},
-                1,
                 {QStringLiteral("row_1_text_combobox|%1").arg(tr("First line")),
                  QStringLiteral("row_2_text_combobox|%1").arg(tr("Second line")),
                  QStringLiteral("show_add_ons|%1").arg(tr("Add-ons column")),
                  QStringLiteral("show_size|%1").arg(tr("Size column")),
                  QStringLiteral("show_types|%1").arg(tr("Format column")),
                  QStringLiteral("show_play_time|%1").arg(tr("Play time column")),
+                 QStringLiteral("show_library_banner|%1|%2")
+                     .arg(tr("Show game banner"),
+                          tr("Banner and background artwork above the library")),
                  QStringLiteral("steamgriddb_auto_art|%1|%2")
                      .arg(tr("Download artwork automatically"),
                           tr("Banners and missing icons from SteamGridDB")),
                  QStringLiteral("steamgriddb_api_key|%1|%2")
                      .arg(tr("SteamGridDB API key"), tr("Optional: not needed for artwork")),
                  QStringLiteral("iidb_api_key")},
-                ui_tab_name},
+                library},
 
             AdvancedSection{
                 tr("Lichii Web Service"),
                 tr("Used when you host or join a public room"),
-                0,
                 {QStringLiteral("edit_username|%1|%2").arg(tr("Username"), tr("4–20 characters")),
                  QStringLiteral("edit_token")},
                 web_tab_name},
             AdvancedSection{
-                tr("Mod Store"), {}, 0, {QStringLiteral("edit_mod_store_api_url")}, web_tab_name},
+                tr("Mod Store"), {}, {QStringLiteral("edit_mod_store_api_url")}, web_tab_name},
 
-            AdvancedSection{
-                tr("Logging"),
-                {},
-                0,
-                {QStringLiteral("open_log_button"),
-                 QStringLiteral("log_filter_edit|%1").arg(tr("Log filter")),
-                 QStringLiteral("gpu_log_level|%1").arg(tr("GPU logging level")),
-                 QStringLiteral("extended_logging|%1|%2")
-                     .arg(tr("Extended logging"), tr("Resets when Lichii closes")),
-                 QStringLiteral("flush_line|%1|%2")
-                     .arg(tr("Write the log on every line"), tr("Keeps the log after a crash")),
-                 QStringLiteral("toggle_console|%1|%2")
-                     .arg(tr("Show the log in a console"), tr("Windows")),
-                 QStringLiteral("censor_username|%1").arg(tr("Hide your user name in logs")),
-                 QStringLiteral("fs_access_log|%1|%2").arg(tr("FS access log"), tr("For modders"))},
-                debug_tab_name},
-            AdvancedSection{tr("Debugger"),
-                            {},
-                            0,
-                            {QStringLiteral("toggle_gdbstub|%1|%2")
-                                 .arg(tr("GDB stub"), tr("Lets a debugger attach to the game")),
-                             QStringLiteral(">gdbport_spinbox|%1").arg(tr("Port"))},
-                            debug_tab_name},
-            AdvancedSection{tr("Homebrew"),
-                            {},
-                            0,
-                            {QStringLiteral("homebrew_args_edit|%1").arg(tr("Arguments"))},
-                            debug_tab_name},
-            AdvancedSection{
-                tr("Graphics"),
-                {},
-                1,
-                {QStringLiteral("enable_graphics_debugging|%1|%2")
-                     .arg(tr("Vulkan validation"), tr("Needs the Vulkan SDK; slows everything")),
-                 QStringLiteral("enable_renderdoc_hotkey|%1").arg(tr("RenderDoc hotkey")),
-                 QStringLiteral("hotkeys_renderdoc"),
-                 QStringLiteral("dump_guest_shaders|%1").arg(tr("Dump guest shaders")),
-                 QStringLiteral("gpu_log_shader_dumps|%1").arg(tr("Dump SPIR-V shaders")),
-                 QStringLiteral("dump_macros|%1").arg(tr("Dump Maxwell macros")),
-                 QStringLiteral("disable_macro_jit|%1").arg(tr("Disable macro JIT")),
-                 QStringLiteral("disable_macro_hle|%1").arg(tr("Disable macro HLE"))},
-                debug_tab_name},
-            AdvancedSection{
-                tr("Driver workarounds"),
-                tr("Change only when support asks"),
-                1,
-                {QStringLiteral("use_disk_shader_cache"),
-                 QStringLiteral("use_vulkan_driver_pipeline_cache"),
-                 QStringLiteral("barrier_feedback_loops"),
-                 QStringLiteral("vertex_input_dynamic_state"), QStringLiteral("async_presentation"),
-                 QStringLiteral("native_compute_write_mark"),
-                 QStringLiteral("skip_unbuilt_mesh_draws"),
-                 QStringLiteral("gpu_unswizzle_texture_size"),
-                 QStringLiteral("gpu_unswizzle_stream_size"),
-                 QStringLiteral("gpu_unswizzle_chunk_size"), QStringLiteral("frame_pacing_mode")},
-                debug_tab_name},
-            AdvancedSection{
-                tr("Advanced"),
-                {},
-                1,
-                {QStringLiteral("perform_vulkan_check|%1").arg(tr("Check Vulkan at startup")),
-                 QStringLiteral("cpuopt_unsafe_host_mmu"), QStringLiteral("dump_path_edit"),
-                 QStringLiteral(">dump_nso"), QStringLiteral(">dump_exefs")},
-                debug_tab_name},
         },
         removed);
 
@@ -1798,6 +1691,7 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
         connect(this, &ConfigureDialog::GraphicsPresetChanged, preset_holder, sync);
         sync();
     }
+    get_started_presets = presets;
     auto* get_started = new Spotlight::PillButton(tr("Open"));
     connect(get_started, &QAbstractButton::clicked, this,
             [this, controls, presets] { OpenGetStarted(controls, presets); });
@@ -1805,7 +1699,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                                   tr("Run the first-start setup again: keys, firmware, folders"),
                                   get_started);
 
-    BuildShortcuts(general);
 
     auto* view = ui_tab.get();
     auto* theme = view->findChild<QComboBox*>(QStringLiteral("theme_combobox"));
@@ -1929,11 +1822,108 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                                       tr("API base URL"),
                                       tr("Where the Mod Store downloads mods from"), field);
     }
+}
 
+void ConfigureDialog::BuildDiagnostics(int diagnostics) {
+    using Spotlight::AdvancedSection;
+    QStringList removed{
+        QStringLiteral("enable_nsight_aftermath"),
+        QStringLiteral("enable_shader_feedback"),
+        QStringLiteral("disable_loop_safety_checks"),
+        QStringLiteral("disable_buffer_reorder"),
+        QStringLiteral("quest_flag"),
+        QStringLiteral("use_dev_keys"),
+        QStringLiteral("use_debug_asserts"),
+        QStringLiteral("disable_web_applet"),
+        QStringLiteral("enable_all_controllers"),
+        QStringLiteral("use_auto_stub"),
+        QStringLiteral("dump_audio_commands"),
+        QStringLiteral("reporting_services"),
+        QStringLiteral("serial_battery_edit"),
+        QStringLiteral("serial_board_edit"),
+        QStringLiteral("debug_knobs_spinbox"),
+        QStringLiteral("cpuopt_page_tables"),
+        QStringLiteral("cpuopt_block_linking"),
+        QStringLiteral("cpuopt_return_stack_buffer"),
+        QStringLiteral("cpuopt_fast_dispatcher"),
+        QStringLiteral("cpuopt_context_elimination"),
+        QStringLiteral("cpuopt_const_prop"),
+        QStringLiteral("cpuopt_misc_ir"),
+        QStringLiteral("cpuopt_reduce_misalign_checks"),
+        QStringLiteral("cpuopt_fastmem"),
+        QStringLiteral("cpuopt_fastmem_exclusives"),
+        QStringLiteral("cpuopt_recompile_exclusives"),
+        QStringLiteral("cpuopt_ignore_memory_aborts"),
+    };
+#ifndef _WIN32
+    removed.append(QStringLiteral("toggle_console"));
+#endif
+    settings_page->SetAdvancedSections(
+        diagnostics,
+        {
+            AdvancedSection{
+                {},
+                {},
+                {QStringLiteral("open_log_button"),
+                 QStringLiteral("log_filter_edit|%1").arg(tr("Log filter")),
+                 QStringLiteral("gpu_log_level|%1").arg(tr("GPU logging level")),
+                 QStringLiteral("extended_logging|%1|%2")
+                     .arg(tr("Extended logging"), tr("Resets when Lichii closes")),
+                 QStringLiteral("flush_line|%1|%2")
+                     .arg(tr("Write the log on every line"), tr("Keeps the log after a crash")),
+                 QStringLiteral("toggle_console|%1|%2")
+                     .arg(tr("Show the log in a console"), tr("Windows")),
+                 QStringLiteral("censor_username|%1").arg(tr("Hide your user name in logs")),
+                 QStringLiteral("fs_access_log|%1|%2").arg(tr("FS access log"), tr("For modders"))},
+                tr("Logging")},
+            AdvancedSection{tr("Debugger"),
+                            {},
+                            {QStringLiteral("toggle_gdbstub|%1|%2")
+                                 .arg(tr("GDB stub"), tr("Lets a debugger attach to the game")),
+                             QStringLiteral(">gdbport_spinbox|%1").arg(tr("Port"))},
+                            tr("Logging")},
+            AdvancedSection{tr("Homebrew"),
+                            {},
+                            {QStringLiteral("homebrew_args_edit|%1").arg(tr("Arguments"))},
+                            tr("Logging")},
+            AdvancedSection{
+                {},
+                {},
+                {QStringLiteral("enable_graphics_debugging|%1|%2")
+                     .arg(tr("Vulkan validation"), tr("Needs the Vulkan SDK; slows everything")),
+                 QStringLiteral("enable_renderdoc_hotkey|%1").arg(tr("RenderDoc hotkey")),
+                 QStringLiteral("dump_guest_shaders|%1").arg(tr("Dump guest shaders")),
+                 QStringLiteral("gpu_log_shader_dumps|%1").arg(tr("Dump SPIR-V shaders")),
+                 QStringLiteral("dump_macros|%1").arg(tr("Dump Maxwell macros")),
+                 QStringLiteral("disable_macro_jit|%1").arg(tr("Disable macro JIT")),
+                 QStringLiteral("disable_macro_hle|%1").arg(tr("Disable macro HLE"))},
+                tr("Graphics debug")},
+            AdvancedSection{tr("Driver workarounds"),
+                            tr("Change only when support asks"),
+                            {QStringLiteral("use_disk_shader_cache"),
+                             QStringLiteral("use_vulkan_driver_pipeline_cache"),
+                             QStringLiteral("barrier_feedback_loops"),
+                             QStringLiteral("vertex_input_dynamic_state"),
+                             QStringLiteral("async_presentation"),
+                             QStringLiteral("native_compute_write_mark"),
+                             QStringLiteral("gpu_unswizzle_texture_size"),
+                             QStringLiteral("gpu_unswizzle_stream_size"),
+                             QStringLiteral("gpu_unswizzle_chunk_size")},
+                            tr("Driver workarounds")},
+            AdvancedSection{
+                {},
+                {},
+                {QStringLiteral("perform_vulkan_check|%1").arg(tr("Check Vulkan at startup")),
+                 QStringLiteral("cpuopt_unsafe_host_mmu"), QStringLiteral("dump_path_edit"),
+                 QStringLiteral(">dump_nso"), QStringLiteral(">dump_exefs")},
+                tr("Advanced")},
+        },
+        removed);
     if (auto* open =
             debug_tab_tab->findChild<QAbstractButton*>(QStringLiteral("open_log_button"))) {
-        settings_page->AddAdvancedRow(general, QStringLiteral("open_log_button"), tr("Log folder"),
-                                      {}, SettingsPage::BindButton(open, tr("Open")));
+        settings_page->AddAdvancedRow(diagnostics, QStringLiteral("open_log_button"),
+                                      tr("Log folder"), {},
+                                      SettingsPage::BindButton(open, tr("Open")));
     }
     const auto graphics_editor =
         [this](const Settings::BasicSetting& setting) -> ConfigurationShared::Widget* {
@@ -1954,25 +1944,21 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
              {&values.vertex_input_dynamic_state, tr("Vertex input dynamic state"), {}},
              {&values.async_presentation, tr("Asynchronous presentation"), {}},
              {&values.native_compute_write_mark, tr("Switch 2 compute write mark"), {}},
-             {&values.skip_unbuilt_mesh_draws,
-              tr("Skip Switch 2 mesh draws with unbuilt shaders"),
-              {}},
              {&values.gpu_unswizzle_texture_size, tr("GPU unswizzle texture size"), {}},
              {&values.gpu_unswizzle_stream_size, tr("GPU unswizzle stream size"), {}},
              {&values.gpu_unswizzle_chunk_size, tr("GPU unswizzle chunk size"), {}},
-             {&values.frame_pacing_mode, tr("Frame pacing override"),
-              tr("Overrides Max FPS on the host presenter; Auto follows Max FPS")},
          }) {
         if (auto* editor = graphics_editor(*setting)) {
             if (auto* control = SettingsPage::BindSetting(editor)) {
-                settings_page->AddAdvancedRow(general, QString::fromStdString(setting->GetLabel()),
-                                              title, detail, control);
+                settings_page->AddAdvancedRow(diagnostics,
+                                              QString::fromStdString(setting->GetLabel()), title,
+                                              detail, control);
             }
         }
     }
     if (auto* host_mmu = SettingsPage::Editor(cpu_tab.get(), values.cpuopt_unsafe_host_mmu)) {
         settings_page->AddAdvancedRow(
-            general, QStringLiteral("cpuopt_unsafe_host_mmu"), tr("Host MMU emulation"),
+            diagnostics, QStringLiteral("cpuopt_unsafe_host_mmu"), tr("Host MMU emulation"),
             tr("CPU fastmem, used with Unsafe CPU accuracy"), SettingsPage::BindSetting(host_mmu));
     }
     auto* filesystem = filesystem_tab.get();
@@ -1986,13 +1972,13 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                 filesystem->findChild<QAbstractButton*>(QStringLiteral("dump_path_button"))) {
             layout->addWidget(SettingsPage::BindButton(change, tr("Change")));
         }
-        settings_page->AddAdvancedRow(general, QStringLiteral("dump_path_edit"), tr("Dump root"),
-                                      {}, control);
+        settings_page->AddAdvancedRow(diagnostics, QStringLiteral("dump_path_edit"),
+                                      tr("Dump root"), {}, control);
     }
     for (const auto& [name, title] : {std::pair{"dump_nso", tr("Dump decompressed NSOs")},
                                       std::pair{"dump_exefs", tr("Dump ExeFS")}}) {
         if (auto* check = filesystem->findChild<QCheckBox*>(QLatin1String(name))) {
-            settings_page->AddAdvancedRow(general, QString::fromLatin1(name), title, {},
+            settings_page->AddAdvancedRow(diagnostics, QString::fromLatin1(name), title, {},
                                           SettingsPage::BindToggle(check));
         }
     }
@@ -2039,23 +2025,7 @@ void ConfigureDialog::BuildGraphics(int graphics) {
         sync();
     }
 
-    if (auto* resolution = SettingsPage::Editor(gfx, values.resolution_setup)) {
-        auto* detail = settings_page->AddAdvancedRow(graphics, QStringLiteral("resolution_setup"),
-                                                     tr("Resolution"), {},
-                                                     SettingsPage::BindSetting(resolution));
-        const auto describe = [detail, combo = resolution->combobox] {
-            Settings::ResolutionScalingInfo info{};
-            Settings::TranslateResolutionInfo(
-                static_cast<Settings::ResolutionSetup>(combo->currentData().toUInt()), info);
-            detail->setText(tr("%1× native · %2p handheld / %3p docked")
-                                .arg(info.up_factor)
-                                .arg(qRound(720 * info.up_factor))
-                                .arg(qRound(1080 * info.up_factor)));
-            detail->show();
-        };
-        describe();
-        connect(resolution->combobox, &QComboBox::currentIndexChanged, detail, describe);
-    }
+    Spotlight::AddPictureAndFpsRows(settings_page, graphics, gfx, false);
     if (auto* aa = SettingsPage::Editor(gfx, values.anti_aliasing); aa && aa->combobox) {
         QStringList names;
         for (int i = 0; i < aa->combobox->count(); ++i) {
@@ -2098,32 +2068,6 @@ void ConfigureDialog::BuildGraphics(int graphics) {
             new ToggleSegments(upscalers));
     }
 
-    if (auto* frame = SettingsPage::Editor(gfx, values.frame_gen); frame && frame->checkbox) {
-        auto* control = new QWidget;
-        auto* layout = new QHBoxLayout(control);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(10);
-        for (const auto& [setting, name] :
-             {std::pair<const Settings::BasicSetting*, QString>{&values.frame_gen_type, tr("Type")},
-              {&values.frame_gen_multiplier, tr("Multiplier")}}) {
-            auto* editor = SettingsPage::Editor(gfx, *setting);
-            if (editor == nullptr) {
-                continue;
-            }
-            auto* column = new QWidget;
-            column->setProperty("spotlightTransparent", true);
-            auto* column_layout = new QVBoxLayout(column);
-            column_layout->setContentsMargins(0, 0, 0, 0);
-            column_layout->setSpacing(6);
-            column_layout->addWidget(SettingsPage::Text(name, 12, 600, true));
-            column_layout->addWidget(SettingsPage::BindSetting(editor));
-            new VisibilityFollower(editor, column);
-            layout->addWidget(column, 0, Qt::AlignBottom);
-        }
-        layout->addWidget(SettingsPage::BindSetting(frame), 0, Qt::AlignBottom);
-        settings_page->AddAdvancedRow(graphics, QStringLiteral("frame_gen"), tr("Frame generation"),
-                                      {}, control);
-    }
 }
 
 void ConfigureDialog::EnsureInput() {
@@ -2159,10 +2103,14 @@ void ConfigureDialog::BuildControls(int category) {
     };
     auto* vibration_group = input_tab->findChild<QGroupBox*>(QStringLiteral("vibrationGroup"));
     auto* vibration_button = input_tab->findChild<QPushButton*>(QStringLiteral("vibrationButton"));
+#ifdef HAVE_RENHDRUM
+    rumble_mode = new QComboBox(vibration_group);
+    rumble_mode->hide();
+    rumble_mode->addItems({tr("Standard"), tr("HD rumble (RenHDrum)")});
+    rumble_mode->setCurrentIndex(Settings::values.enable_renhdrum.GetValue() ? 1 : 0);
+#endif
     auto* motion_group = input_tab->findChild<QGroupBox*>(QStringLiteral("motionGroup"));
     auto* motion_button = input_tab->findChild<QPushButton*>(QStringLiteral("motionButton"));
-    auto* docked = input_tab->findChild<QRadioButton*>(QStringLiteral("radioDocked"));
-    auto* handheld = input_tab->findChild<QRadioButton*>(QStringLiteral("radioUndocked"));
     QList<QSlider*> vibration_sliders;
     for (int i = 0; i < 8; ++i) {
         const auto key = [i](const char* name) {
@@ -2183,9 +2131,26 @@ void ConfigureDialog::BuildControls(int category) {
             SettingsPage::BindCombo(device, {}, {}, [player = input_tab->Player(i)] {
                 emit player->RefreshInputDevices();
             }));
-        settings_page->AddAdvancedRow(category, key("profile"), tr("Profile"), {},
-                                      SettingsPage::BindCombo(profile, tr("None")));
-        auto* map_buttons = SettingsPage::Manage();
+        if (i == 0) {
+            if (auto* actions = input_tab->DirectJoyConActions()) {
+                settings_page->AddAdvancedRow(category, key("direct_joycons"), tr("JoyCon2Link Direct"),
+                                              {}, actions);
+            }
+        }
+        auto* profiles = new QWidget;
+        auto* profile_layout = new QHBoxLayout(profiles);
+        profile_layout->setContentsMargins(0, 0, 0, 0);
+        profile_layout->setSpacing(8);
+        for (const auto& [button, label] :
+             {std::pair{QStringLiteral("buttonProfilesNew"), tr("New profile")},
+              std::pair{QStringLiteral("buttonProfilesSave"), tr("Save profile")}}) {
+            profile_layout->addWidget(
+                SettingsPage::BindButton(pages[i]->findChild<QPushButton*>(button), label));
+        }
+        profile_layout->addWidget(SettingsPage::BindCombo(profile, tr("None")));
+        settings_page->AddAdvancedRow(category, key("profile"), tr("Player %1 profile").arg(i + 1),
+                                      {}, profiles);
+        auto* map_buttons = SettingsPage::Manage(tr("Configure"));
         connect(map_buttons, &QAbstractButton::clicked, this, [this, i, mapping, input_tabs] {
             input_tabs->setCurrentIndex(i);
             settings_page->SetCategory(mapping);
@@ -2194,6 +2159,15 @@ void ConfigureDialog::BuildControls(int category) {
 
         settings_page->AddAdvancedRow(category, key("vibration"), tr("Vibration"),
                                       tr("All players"), SettingsPage::BindToggle(vibration_group));
+        if (rumble_mode) {
+            auto* mode = SettingsPage::BindCombo(rumble_mode);
+            mode->setToolTip(tr("RenHDrum drives DualSense haptics over USB or Bluetooth. "
+                                "Use only one wired DualSense. Switch 2 Pro HD rumble, Xbox One S "
+                                "motor translation and Steam Controller (2026) grips are experimental. "
+                                "Other controllers use standard rumble."));
+            settings_page->AddAdvancedRow(category, key("rumble_mode"), tr("Rumble mode"),
+                                          tr("All players · Standard fallback per controller"), mode);
+        }
         auto* vibration = new QWidget;
         vibration->setProperty("spotlightTransparent", true);
         auto* vibration_layout = new QHBoxLayout(vibration);
@@ -2221,25 +2195,8 @@ void ConfigureDialog::BuildControls(int category) {
                                       tr("Per-controller strength and tests"),
                                       configure(vibration_group, vibration_button));
 
-        auto* mode = new Spotlight::SegmentedControl({tr("Docked"), tr("Handheld")},
-                                                     Spotlight::SegmentedControl::Kind::Accent, 38);
-        const auto sync_mode = [mode, docked, handheld] {
-            const QSignalBlocker blocker(mode);
-            mode->SetCurrentIndex(docked->isChecked() ? 0 : 1);
-            mode->setEnabled(docked->isEnabled() || handheld->isEnabled());
-        };
-        sync_mode();
-        connect(docked, &QAbstractButton::toggled, mode, sync_mode);
-        connect(input_tab.get(), &ConfigureInput::DockedStateChanged, mode, sync_mode);
-        connect(mode, &Spotlight::SegmentedControl::CurrentChanged, this,
-                [docked, handheld, sync_mode](int index) {
-                    auto* source = index == 0 ? docked : handheld;
-                    if (source->isEnabled()) {
-                        source->click();
-                    }
-                    sync_mode();
-                });
-        settings_page->AddAdvancedRow(category, key("console_mode"), tr("Console mode"), {}, mode);
+        settings_page->AddAdvancedRow(category, key("console_mode"), tr("Console mode"), {},
+                                      input_tab->BindConsoleMode());
 
         settings_page->AddAdvancedRow(category, key("motion"), tr("Motion"), tr("All players"),
                                       SettingsPage::BindToggle(motion_group));
@@ -2263,15 +2220,8 @@ void ConfigureDialog::BuildControls(int category) {
     settings_page->SetBuilder(mapping, [this, mapping] {
         settings_page->AddBlock(mapping, input_tab->MappingPage(), tr("Map buttons"));
     });
-    connect(input_tab.get(), &ConfigureInput::AdvancedRequested, this, [this, category] {
-        settings_page->SetCategory(category);
-        for (auto* chip : settings_page->findChildren<QAbstractButton*>()) {
-            if (chip->isCheckable() && chip->isVisible() && chip->text() == tr("Advanced")) {
-                chip->click();
-                break;
-            }
-        }
-    });
+    connect(input_tab.get(), &ConfigureInput::AdvancedRequested, this,
+            [this, category] { settings_page->SetTab(category, tr("Advanced")); });
 
     auto* advanced = pages[8];
     for (int i = 0; i < 8; ++i) {
@@ -2472,10 +2422,16 @@ void ConfigureDialog::AddGameFolder() {
     }
 }
 
-void ConfigureDialog::OpenGetStarted(int controls, const QList<PresetCard*>& presets) {
+bool ConfigureDialog::RunGetStarted(QWidget* wizard_parent) {
+    settings_page->SetCategory(general_category);
+    return OpenGetStarted(controls_category, get_started_presets, wizard_parent);
+}
+
+bool ConfigureDialog::OpenGetStarted(int controls, const QList<PresetCard*>& presets,
+                                     QWidget* wizard_parent) {
     EnsureInput();
     const auto* player = input_tab->Player(0);
-    Spotlight::GetStarted wizard(this, system,
+    Spotlight::GetStarted wizard(wizard_parent ? wizard_parent : this, system,
                                  {
                                      .game_folders =
                                          [this] {
@@ -2500,5 +2456,7 @@ void ConfigureDialog::OpenGetStarted(int controls, const QList<PresetCard*>& pre
         settings_page->SetCategory(controls);
         input_tab->PlayerTabs()->setCurrentIndex(0);
         settings_page->SetCategory(mapping_page);
+        return true;
     }
+    return false;
 }

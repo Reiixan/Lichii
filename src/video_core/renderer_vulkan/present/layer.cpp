@@ -88,6 +88,34 @@ Layer::~Layer() {
     ReleaseRawImages();
 }
 
+Layer::DirectSource Layer::PrepareDirectSource(const Device& device,
+                                               RasterizerVulkan& rasterizer, size_t image_index,
+                                               const Tegra::FramebufferConfig& framebuffer) {
+    // As ConfigureDraw does for an HDR frame, which skips anti-aliasing, post-processing and
+    // upscaling.
+    const auto texture_info = rasterizer.AccelerateDisplay(
+        framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride);
+    const u32 texture_width = texture_info ? texture_info->width : framebuffer.width;
+    const u32 texture_height = texture_info ? texture_info->height : framebuffer.height;
+
+    RefreshResources(device, framebuffer);
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Wait(resource_ticks[image_index]);
+    // The caller records its draw before anything flushes the scheduler.
+    resource_ticks[image_index] = scheduler.CurrentTick();
+
+    if (!texture_info) {
+        CreateRawImage(device, framebuffer, image_index);
+        UpdateRawImage(framebuffer, image_index);
+    }
+    const auto crop = Tegra::NormalizeCrop(framebuffer, texture_width, texture_height);
+    return DirectSource{
+        .image = texture_info ? texture_info->image : *raw_images[image_index],
+        .image_view = texture_info ? texture_info->image_view : *raw_image_views[image_index],
+        .region = {crop.left, crop.top, crop.right, crop.bottom},
+    };
+}
+
 void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
                           VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                           VkSampler sampler, size_t image_index,
