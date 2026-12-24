@@ -10,6 +10,8 @@ class QAbstractButton;
 
 namespace Spotlight {
 
+class PromptCard;
+
 /// A confirmation card over the dimmed window: title, text, Cancel and an accent action pill.
 /// exec() returns Accepted for the action. Enter confirms, Escape cancels and the arrow keys move
 /// between the pills, so controller navigation can drive it with key events.
@@ -32,6 +34,7 @@ private:
     void FitParent();
 
     QWidget* card;
+    PromptCard* prompt = nullptr;
     QAbstractButton* cancel_button;
     QAbstractButton* action_button;
 };

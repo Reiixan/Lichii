@@ -20,7 +20,6 @@ class QNetworkAccessManager;
 class QNetworkReply;
 class QPlainTextEdit;
 class QPushButton;
-class QTabBar;
 class QTabWidget;
 
 namespace CompatibilityReporting {
@@ -110,7 +109,7 @@ private:
     QLabel* page_label;
     QLabel* page_hint;
     bool validation_shown{};
-    QTabBar* pages;
+    QWidget* pages;
     QTabWidget* tabs;
     QPlainTextEdit* preview;
 };

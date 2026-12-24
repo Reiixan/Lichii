@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QPainter>
 #include <QVBoxLayout>
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -79,7 +80,8 @@ protected:
         const QRectF bounds = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
         painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Text(), 1) : Qt::NoPen);
         painter.setBrush(fill);
-        painter.drawRoundedRect(bounds, Radius::Pill(height), Radius::Pill(height));
+        const auto radius = Radius::Pill(IsBigPictureActive() ? QWidget::height() : height);
+        painter.drawRoundedRect(bounds, radius, radius);
         QRect text_rect = rect();
         if (!icon.isEmpty()) {
             const int x = (width() - 24 - fontMetrics().horizontalAdvance(text())) / 2;
@@ -114,7 +116,9 @@ inline QVBoxLayout* Layout(QDialog& dialog, int width, int spacing = 20) {
     layout->setContentsMargins(padding, padding, padding, padding);
     layout->setSpacing(spacing);
     layout->setSizeConstraint(QLayout::SetMinimumSize);
-    layout->addStrut(width - 2 * padding);
+    if (!IsBigPictureActive()) {
+        layout->addStrut(width - 2 * padding);
+    }
     dialog.setFixedWidth(width + dialog.contentsMargins().left() +
                          dialog.contentsMargins().right());
     return layout;
@@ -130,7 +134,11 @@ inline QLabel* Header(QDialog& dialog, QVBoxLayout& layout, const QString& title
     copy->setSpacing(4);
     auto* heading = Text(title, 22, 400);
     heading->setFont(DisplayFont(22));
-    heading->setFixedHeight(26);
+    if (IsBigPictureActive()) {
+        heading->setWordWrap(true);
+    } else {
+        heading->setFixedHeight(26);
+    }
     copy->addWidget(heading);
     auto* description = Text(subtitle, 14, 400, Color::TextSecondary());
     description->setWordWrap(true);
@@ -155,10 +163,13 @@ public:
             const QString& action, const QString& cancel = {},
             const QString& icon = QStringLiteral("warning-circle"),
             const QColor& tint = QColor(0xff, 0xd3, 0x7a))
-        : Dialog(parent, Chrome::Content) {
+        : Dialog(parent, Chrome::Message) {
         setWindowTitle(heading);
         auto* layout = Layout(*this, width, 18);
         auto* header = new QHBoxLayout;
+        if (IsBigPictureActive()) {
+            header->setDirection(QBoxLayout::TopToBottom);
+        }
         header->setSpacing(16);
         QColor fill = tint;
         fill.setAlpha(tint == Color::Accent() ? 0x24 : 0x1f);
@@ -177,14 +188,19 @@ public:
 
         auto* footer = new QHBoxLayout;
         footer->setSpacing(10);
-        footer->addStretch();
+        if (IsPhoneDialog()) {
+            footer->setDirection(QBoxLayout::BottomToTop);
+        } else {
+            footer->addStretch();
+        }
         if (!cancel.isEmpty()) {
             cancel_button = new Button(cancel, ButtonKind::Control);
             footer->addWidget(cancel_button);
             connect(cancel_button, &QAbstractButton::clicked, this, &QDialog::reject);
         }
-        action_button =
-            new Button(action, cancel_button ? ButtonKind::Destructive : ButtonKind::Accent);
+        const auto destructive =
+            IsBigPictureActive() ? ButtonKind::SoftDestructive : ButtonKind::Destructive;
+        action_button = new Button(action, cancel_button ? destructive : ButtonKind::Accent);
         footer->addWidget(action_button);
         layout->addLayout(footer);
         connect(action_button, &QAbstractButton::clicked, this, &QDialog::accept);

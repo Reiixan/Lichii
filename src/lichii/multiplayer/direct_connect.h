@@ -14,6 +14,10 @@ namespace Ui {
 class DirectConnect;
 }
 
+namespace Multiplayer {
+class RoomForm;
+}
+
 namespace Core {
 class System;
 }
@@ -26,6 +30,7 @@ public:
     ~DirectConnectWindow();
 
     void RetranslateUi();
+    void PrepareForShow();
 
 signals:
     /**
@@ -45,6 +50,7 @@ private:
 
     QFutureWatcher<void>* watcher;
     std::unique_ptr<Ui::DirectConnect> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
     Validation validation;
     Core::System& system;
 };

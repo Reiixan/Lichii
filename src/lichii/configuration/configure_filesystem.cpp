@@ -4,12 +4,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <filesystem>
-#include <QFileDialog>
+#include <QDir>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/settings.h"
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_compat.h"
 #include "qt_common/util/game.h"
@@ -122,10 +124,11 @@ void ConfigureFilesystem::SetDirectory(DirectoryTarget target, QLineEdit* edit) 
 
     QString str;
     if (target == DirectoryTarget::Gamecard) {
-        str = QFileDialog::getOpenFileName(this, caption, QFileInfo(edit->text()).dir().path(),
-                                           QStringLiteral("NX Gamecard;*.xci"));
+        str = QtCommon::FilePicker::ChooseOpenFile(this, caption,
+                                                    QFileInfo(edit->text()).dir().path(),
+                                                    QStringLiteral("NX Gamecard;*.xci"));
     } else {
-        str = QFileDialog::getExistingDirectory(this, caption, edit->text());
+        str = QtCommon::FilePicker::GetExistingDirectory(this, caption, edit->text());
     }
 
     if (str.isNull() || str.isEmpty()) {
@@ -154,7 +157,7 @@ void ConfigureFilesystem::SetSaveDirectory() {
     msgBox.exec();
 
     if (msgBox.clickedButton() == customButton) {
-        QString new_path = QFileDialog::getExistingDirectory(
+        QString new_path = QtCommon::FilePicker::GetExistingDirectory(
             this, tr("Select Save Data Directory..."), current_path);
 
         if (new_path.isNull() || new_path.isEmpty()) {

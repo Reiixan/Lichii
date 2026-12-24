@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_helper.h"
@@ -43,8 +47,9 @@ void HADD2(TranslatorVisitor& v, u64 insn, Merge merge, bool ftz, bool sat, bool
         rhs = v.ir.FPSaturate(rhs);
     }
     if (promotion) {
-        lhs = v.ir.FPConvert(16, lhs);
-        rhs = v.ir.FPConvert(16, rhs);
+        const auto control = HalfResultControl(v.env);
+        lhs = v.ir.FPConvert(16, lhs, control);
+        rhs = v.ir.FPConvert(16, rhs, control);
     }
     v.X(hadd2.dest_reg, MergeResult(v.ir, hadd2.dest_reg, lhs, rhs, merge));
 }

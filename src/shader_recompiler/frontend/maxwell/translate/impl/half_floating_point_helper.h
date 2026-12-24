@@ -1,9 +1,14 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #include "common/common_types.h"
 #include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/ir/modifiers.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 
 namespace Shader::Maxwell {
@@ -27,6 +32,10 @@ enum class HalfPrecision : u64 {
     FTZ = 1,
     FMZ = 2,
 };
+
+inline IR::FpControl HalfResultControl(const Environment& env) {
+    return {.rounding = env.IsNativeProgram() ? IR::FpRounding::DontCare : IR::FpRounding::RZ};
+}
 
 IR::FmzMode HalfPrecision2FmzMode(HalfPrecision precision);
 

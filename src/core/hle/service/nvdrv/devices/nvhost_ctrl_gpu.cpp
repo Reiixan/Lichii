@@ -247,11 +247,30 @@ void ApplyNx2Characteristics(GC& gc) {
 // allocator from the u32 at 0xb4, but only when the TSG interface version (0x72) is above 0xa and
 // flags bits 8 and 22 are set; otherwise every TSG gets one subcontext and a second queue's
 // NvRmGpuTSGSubcontextCreate fails (0x11), leaving that NVN queue without command memory.
+// The u32s at 0xb8 and 0xbc report supported graphics (WFI/GFXP) and compute (WFI/CTA/CILP)
+// preemption modes; Switch 2's Vulkan driver validates SetPreemptionModes against them during
+// vkCreateDevice and aborts channel creation if they are missing.
 void ApplyNx2CharacteristicsTail(std::span<u8> block) {
+    constexpr size_t Switch1CharacteristicsSize = 0xa0;
+    if (block.size() > Switch1CharacteristicsSize) {
+        std::fill(block.begin() + Switch1CharacteristicsSize, block.end(), u8{0});
+    }
     constexpr size_t MaxSubcontextsOffset = 0xb4;
     constexpr u32 MaxSubcontexts = 64; // Ampere VEIDs per TSG
     if (block.size() >= MaxSubcontextsOffset + sizeof(MaxSubcontexts)) {
         std::memcpy(block.data() + MaxSubcontextsOffset, &MaxSubcontexts, sizeof(MaxSubcontexts));
+    }
+    constexpr size_t GraphicsPreemptionOffset = 0xb8;
+    constexpr u32 GraphicsPreemptionModes = 0x3; // WFI | GFXP
+    if (block.size() >= GraphicsPreemptionOffset + sizeof(GraphicsPreemptionModes)) {
+        std::memcpy(block.data() + GraphicsPreemptionOffset, &GraphicsPreemptionModes,
+                    sizeof(GraphicsPreemptionModes));
+    }
+    constexpr size_t ComputePreemptionOffset = 0xbc;
+    constexpr u32 ComputePreemptionModes = 0x7; // WFI | CTA | CILP
+    if (block.size() >= ComputePreemptionOffset + sizeof(ComputePreemptionModes)) {
+        std::memcpy(block.data() + ComputePreemptionOffset, &ComputePreemptionModes,
+                    sizeof(ComputePreemptionModes));
     }
 }
 

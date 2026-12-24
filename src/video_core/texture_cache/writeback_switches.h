@@ -15,9 +15,8 @@ inline constexpr u64 FireEmblemFortunesWeaveProgramId = 0x04007EF01F8AE000ULL;
 /// Titles whose collector and join write-backs and stale-page uploads are on: they sample
 /// GPU-written images the collector would drop, which otherwise show recycled host memory
 /// (The Duskbloods' rainbow-noise characters, Kirby's garbled loading text, #2422, Fortune's
-/// Weave's striped sky and white bloom after menus, #1951). OpenGL gets no write-backs (its
-/// staging maps cannot wait for the GPU); Fortune's Weave is off there entirely, stale-page
-/// uploads included.
+/// Weave's striped sky and white bloom after menus, #1951). Fortune's Weave write-backs are
+/// enabled on Vulkan only.
 [[nodiscard]] constexpr bool WritebackDefault(u64 program_id, Settings::RendererBackend backend) {
     return program_id == DuskbloodsNetworkTestProgramId ||
            program_id == KirbyForgottenLandNs2eProgramId ||

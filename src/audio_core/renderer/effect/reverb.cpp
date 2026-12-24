@@ -86,7 +86,7 @@ void ReverbInfo::InitializeResultState(EffectResultState& result_state) {}
 void ReverbInfo::UpdateResultState(EffectResultState& cpu_state, EffectResultState& dsp_state) {}
 
 CpuAddr ReverbInfo::GetWorkbuffer(s32 index) {
-    return GetSingleBuffer(index);
+    return GetSingleBuffer();
 }
 
 } // namespace AudioCore::Renderer

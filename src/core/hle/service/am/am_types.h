@@ -93,7 +93,8 @@ enum class AppletId : u32 {
     LoginShare = 0x18,
     WebAuth = 0x19,
     MyPage = 0x1A,
-    Lhub = 0x35
+    Lhub = 0x35,
+    Nx2Web = 0x1000032, // Switch 2 web pages, such as a game's own offline HTML documents
 };
 
 enum class AppletProgramId : u64 {

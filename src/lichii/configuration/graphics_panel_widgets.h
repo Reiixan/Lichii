@@ -17,6 +17,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -89,6 +90,14 @@ inline QHBoxLayout* Heading(const QString& title, const QString& subtitle = {},
 
 inline QVBoxLayout* DialogLayout(QDialog* dialog, const QString& title, int card_width,
                                  const QString& subtitle = {}, const QString& icon = {}) {
+    if (Spotlight::IsBigPictureActive()) {
+        dialog->setAccessibleName(title);
+        dialog->setWindowTitle(title);
+        Spotlight::AdoptFormDialog(dialog, card_width, icon, subtitle);
+        auto* root = new QVBoxLayout(dialog);
+        root->setContentsMargins(0, 0, 0, 0);
+        return root;
+    }
     Spotlight::AdoptDialogChrome(dialog, false);
     dialog->setAccessibleName(title);
     dialog->resize(card_width + 48, dialog->height());

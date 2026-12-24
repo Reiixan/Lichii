@@ -62,23 +62,47 @@ void Maxwell3D::DrawManager::ProcessMethodCall(Maxwell3D& maxwell3d, u32 method,
     case MAXWELL3D_REG_INDEX(index_buffer8_first):
         return DrawIndexSmall(maxwell3d, argument);
     case MAXWELL3D_REG_INDEX(draw_inline_index):
-        SetInlineIndexBuffer(maxwell3d, argument);
+        SetInlineIndexBuffer(argument);
         break;
     case MAXWELL3D_REG_INDEX(inline_index_2x16.even):
-        SetInlineIndexBuffer(maxwell3d, maxwell3d.regs.inline_index_2x16.even);
-        SetInlineIndexBuffer(maxwell3d, maxwell3d.regs.inline_index_2x16.odd);
+        SetInlineIndexBuffer(maxwell3d.regs.inline_index_2x16.even);
+        SetInlineIndexBuffer(maxwell3d.regs.inline_index_2x16.odd);
         break;
     case MAXWELL3D_REG_INDEX(inline_index_4x8.index0):
-        SetInlineIndexBuffer(maxwell3d, maxwell3d.regs.inline_index_4x8.index0);
-        SetInlineIndexBuffer(maxwell3d, maxwell3d.regs.inline_index_4x8.index1);
-        SetInlineIndexBuffer(maxwell3d, maxwell3d.regs.inline_index_4x8.index2);
-        SetInlineIndexBuffer(maxwell3d, maxwell3d.regs.inline_index_4x8.index3);
+        SetInlineIndexBuffer(maxwell3d.regs.inline_index_4x8.index0);
+        SetInlineIndexBuffer(maxwell3d.regs.inline_index_4x8.index1);
+        SetInlineIndexBuffer(maxwell3d.regs.inline_index_4x8.index2);
+        SetInlineIndexBuffer(maxwell3d.regs.inline_index_4x8.index3);
         break;
     case MAXWELL3D_REG_INDEX(vertex_array_instance_first):
         DrawArrayInstanced(maxwell3d, maxwell3d.regs.vertex_array_instance_first.topology.Value(), maxwell3d.regs.vertex_array_instance_first.start.Value(), maxwell3d.regs.vertex_array_instance_first.count.Value(), false);
         break;
     case MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent): {
         DrawArrayInstanced(maxwell3d, maxwell3d.regs.vertex_array_instance_subsequent.topology.Value(), maxwell3d.regs.vertex_array_instance_subsequent.start.Value(), maxwell3d.regs.vertex_array_instance_subsequent.count.Value(), true);
+        break;
+    }
+    case MAXWELL3D_REG_INDEX(inline_draw.index_count): {
+        const u32 instances = (maxwell3d.regs.inline_draw.mode & 0x200) != 0
+                                  ? maxwell3d.regs.inline_draw.instance_count
+                                  : 1U;
+        if (argument != 0 && instances != 0) {
+            maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+            DrawIndex(maxwell3d, maxwell3d.regs.draw.topology,
+                      maxwell3d.regs.inline_draw.index_first, argument,
+                      maxwell3d.regs.global_base_vertex_index,
+                      maxwell3d.regs.global_base_instance_index, instances);
+        }
+        break;
+    }
+    case MAXWELL3D_REG_INDEX(inline_draw.vertex_count): {
+        const u32 instances = (maxwell3d.regs.inline_draw.mode & 0x200) != 0
+                                  ? maxwell3d.regs.inline_draw.instance_count
+                                  : 1U;
+        if (argument != 0 && instances != 0) {
+            DrawArray(maxwell3d, maxwell3d.regs.draw.topology,
+                      maxwell3d.regs.inline_draw.vertex_first, argument,
+                      maxwell3d.regs.global_base_instance_index, instances);
+        }
         break;
     }
     case MAXWELL3D_REG_INDEX(draw_texture.src_y0): {
@@ -187,7 +211,7 @@ void Maxwell3D::DrawManager::DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D
     ProcessDrawIndirect(maxwell3d);
 }
 
-void Maxwell3D::DrawManager::SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index) {
+void Maxwell3D::DrawManager::SetInlineIndexBuffer(u32 index) {
     draw_state.inline_index_draw_indexes.push_back(u8(index & 0x000000ff));
     draw_state.inline_index_draw_indexes.push_back(u8((index & 0x0000ff00) >> 8));
     draw_state.inline_index_draw_indexes.push_back(u8((index & 0x00ff0000) >> 16));

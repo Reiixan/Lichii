@@ -74,7 +74,7 @@ void LightLimiterInfo::UpdateResultState(EffectResultState& cpu_state,
 }
 
 CpuAddr LightLimiterInfo::GetWorkbuffer(s32 index) {
-    return GetSingleBuffer(index);
+    return GetSingleBuffer();
 }
 
 } // namespace AudioCore::Renderer

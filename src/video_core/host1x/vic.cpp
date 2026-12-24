@@ -136,16 +136,16 @@ void Vic::Execute() noexcept {
                     }
                     switch (frame->GetPixelFormat()) {
                     case AV_PIX_FMT_YUV420P:
-                        ReadY8__V8U8_N420(slot_config, regs.surfaces[i], std::move(frame), true);
+                        ReadY8__V8U8_N420(slot_config, std::move(frame), true);
                         break;
                     case AV_PIX_FMT_NV12:
-                        ReadY8__V8U8_N420(slot_config, regs.surfaces[i], std::move(frame), false);
+                        ReadY8__V8U8_N420(slot_config, std::move(frame), false);
                         break;
                     default:
                         UNIMPLEMENTED_MSG("Unimplemented slot pixel format {}", u32(slot_config.surface_config.slot_pixel_format.Value()));
                         break;
                     }
-                    Blend(config, slot_config, config.output_surface_config.out_pixel_format);
+                    Blend(config, slot_config);
                     decoded_frame = true;
                 } else {
                     LOG_TRACE(HW_GPU, "Vic {} failed to get frame with offset {:#X}", id, luma_offset);
@@ -184,7 +184,7 @@ void Vic::Execute() noexcept {
     }
 }
 
-void Vic::ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool interlaced) noexcept {
+void Vic::ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool interlaced) noexcept {
     auto const out_luma_width = slot.surface_config.slot_surface_width + 1;
     auto const out_luma_height = (slot.surface_config.slot_surface_height + 1) * (interlaced ? 2 : 1);
     auto const out_luma_stride = out_luma_width;
@@ -379,7 +379,7 @@ void Vic::ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const P
     }
 }
 
-void Vic::ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool top_field) noexcept {
+void Vic::ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool top_field) noexcept {
     if(planar) {
         auto const out_luma_width{slot.surface_config.slot_surface_width + 1};
         auto const out_luma_height{(slot.surface_config.slot_surface_height + 1) * 2};
@@ -449,20 +449,20 @@ void Vic::ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const Pl
             break;
         }
     } else {
-        ReadProgressiveY8__V8U8_N420(slot, offsets, std::move(frame), planar, true);
+        ReadProgressiveY8__V8U8_N420(slot, std::move(frame), planar, true);
     }
 }
 
-void Vic::ReadY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar) noexcept {
+void Vic::ReadY8__V8U8_N420(const SlotStruct& slot, std::shared_ptr<const FFmpeg::Frame> frame, bool planar) noexcept {
     switch (slot.config.frame_format) {
     case DxvhadFrameFormat::Progressive:
-        ReadProgressiveY8__V8U8_N420(slot, offsets, std::move(frame), planar, false);
+        ReadProgressiveY8__V8U8_N420(slot, std::move(frame), planar, false);
         break;
     case DxvhadFrameFormat::TopField:
-        ReadInterlacedY8__V8U8_N420(slot, offsets, std::move(frame), planar, true);
+        ReadInterlacedY8__V8U8_N420(slot, std::move(frame), planar, true);
         break;
     case DxvhadFrameFormat::BottomField:
-        ReadInterlacedY8__V8U8_N420(slot, offsets, std::move(frame), planar, false);
+        ReadInterlacedY8__V8U8_N420(slot, std::move(frame), planar, false);
         break;
     default:
         LOG_ERROR(HW_GPU, "Unknown deinterlace format {}", s32(slot.config.frame_format.Value()));
@@ -470,7 +470,7 @@ void Vic::ReadY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets
     }
 }
 
-void Vic::Blend(const ConfigStruct& config, const SlotStruct& slot, VideoPixelFormat format) noexcept {
+void Vic::Blend(const ConfigStruct& config, const SlotStruct& slot) noexcept {
     auto const add_one = [](u32 const v) -> u32 {
         return v + u32(v > 0);
     };
@@ -516,8 +516,7 @@ void Vic::Blend(const ConfigStruct& config, const SlotStruct& slot, VideoPixelFo
     rect_left = fit->rect_left;
     rect_right = fit->rect_right;
 
-    [[maybe_unused]] auto const work_width = u32((std::max)(0, s32(source_right) - s32(source_left)));
-    [[maybe_unused]] auto const work_height = u32((std::max)(0, s32(source_bottom) - s32(source_top)));
+    auto const work_height = u32((std::max)(0, s32(source_bottom) - s32(source_top)));
 
     // TODO Alpha blending. No games I've seen use more than a single surface or supply an alpha
     // below max, so it's ignored for now.

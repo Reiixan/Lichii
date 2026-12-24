@@ -63,9 +63,6 @@ private:
     f32 GetGyroValue(s16 raw_value, const MotionSensorCalibration& cal,
                      GyroSensitivity sensitivity) const;
 
-    /// Returns a raw motion value from a buffer
-    s16 GetRawIMUValues(size_t sensor, size_t axis, const InputReportActive& input) const;
-
     /// Returns motion data from a buffer
     MotionData GetMotionInput(const InputReportActive& input,
                               const MotionStatus& motion_status) const;

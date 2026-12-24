@@ -1,0 +1,7 @@
+{
+  "name": "bug-reports-dashboard-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test --test-concurrency=1 --test-timeout=240000" },
+  "devDependencies": { "axe-core": "4.14.1", "playwright-core": "1.66.1" }
+}

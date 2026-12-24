@@ -4,6 +4,8 @@
 #include "ui_configure_debug_controller.h"
 #include "lichii/configuration/configure_debug_controller.h"
 #include "lichii/configuration/configure_input_player.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/dialog.h"
 
 ConfigureDebugController::ConfigureDebugController(QWidget* parent,
                                                    InputCommon::InputSubsystem* input_subsystem,
@@ -15,6 +17,15 @@ ConfigureDebugController::ConfigureDebugController(QWidget* parent,
     ui->setupUi(this);
 
     ui->controllerLayout->addWidget(debug_controller);
+    if (Spotlight::IsBigPictureActive()) {
+        Spotlight::AdoptDialogChrome(this);
+        const bool phone = Spotlight::FormFactorForSize(parent->window()->size()) ==
+                           Spotlight::BigPictureFormFactor::Phone;
+        debug_controller->SetBindingListVisible(phone);
+        if (phone) {
+            ui->horizontalLayout->setDirection(QBoxLayout::TopToBottom);
+        }
+    }
 
     connect(ui->clear_all_button, &QPushButton::clicked, this,
             [this] { debug_controller->ClearAll(); });

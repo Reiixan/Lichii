@@ -341,11 +341,6 @@ f32 JoyconPoller::GetGyroValue(s16 raw, const MotionSensorCalibration& cal,
     return value;
 }
 
-s16 JoyconPoller::GetRawIMUValues(std::size_t sensor, size_t axis,
-                                  const InputReportActive& input) const {
-    return input.motion_input[(sensor * 3) + axis];
-}
-
 MotionData JoyconPoller::GetMotionInput(const InputReportActive& input,
                                         const MotionStatus& motion_status) const {
     MotionData motion{};

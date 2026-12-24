@@ -358,13 +358,8 @@ struct Values {
                                                   Category::Renderer, Specialization::Scalar};
     SwitchableSetting<u16, true> hdr_peak_luminance{linkage, 0, 0, 10000, "hdr_peak_luminance",
                                                  Category::Renderer, Specialization::Scalar};
-    SwitchableSetting<RendererBackend, true> renderer_backend{linkage,
-#if defined(__sun__) || defined(__managarm__)
-        RendererBackend::OpenGL_GLSL,
-#else
-        RendererBackend::Vulkan,
-#endif
-        "backend", Category::Renderer};
+    SwitchableSetting<RendererBackend, true> renderer_backend{linkage, RendererBackend::Vulkan,
+                                                              "backend", Category::Renderer};
     SwitchableSetting<u32> vulkan_device{linkage, 0, "vulkan_device", Category::Renderer, Specialization::RuntimeList};
 
     // Graphics Settings
@@ -1267,7 +1262,6 @@ bool SkipCpuInnerInvalidation();
 AstcRecompression GetAstcRecompression();
 void SetAstcRecompressionOverride(std::optional<AstcRecompression> recompression);
 
-bool IsOpenGL();
 
 bool IsDockedMode();
 

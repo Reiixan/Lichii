@@ -19,6 +19,7 @@
 #endif
 
 #include "lichii/game/iidb_client.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
@@ -130,9 +131,14 @@ public:
                                                       devicePixelRatioF()));
         auto* link_row = new QHBoxLayout;
         link_row->setSpacing(6);
-        link_row->addWidget(get_key);
-        link_row->addWidget(get_key_icon);
-        link_row->addStretch(1);
+        if (IsPhoneDialog()) {
+            link_row->addWidget(get_key_icon);
+            link_row->addWidget(get_key, 1);
+        } else {
+            link_row->addWidget(get_key);
+            link_row->addWidget(get_key_icon);
+            link_row->addStretch(1);
+        }
         layout->addLayout(link_row);
 
         auto* field = new QVBoxLayout;
@@ -142,6 +148,9 @@ public:
         Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
         edit = new QLineEdit(this);
         edit->setEchoMode(QLineEdit::Password);
+        if (Spotlight::IsBigPictureActive()) {
+            edit->setFocus();
+        }
         edit->setMaxLength(513);
         edit->setFixedHeight(40);
         QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
@@ -183,7 +192,11 @@ public:
         auto* close = new QPushButton(tr("Close"), this);
         buttons->addWidget(forget);
         buttons->addWidget(test);
-        buttons->addStretch(1);
+        if (IsPhoneDialog()) {
+            buttons->setDirection(QBoxLayout::TopToBottom);
+        } else {
+            buttons->addStretch(1);
+        }
         buttons->addWidget(use);
         buttons->addWidget(close);
         for (auto* button : {forget, test, use, close}) {
@@ -193,7 +206,7 @@ public:
         }
         test->setToolTip(test_hint);
         auto status_size_policy = test_status->sizePolicy();
-        status_size_policy.setRetainSizeWhenHidden(true);
+        status_size_policy.setRetainSizeWhenHidden(!IsPhoneDialog());
         test_status->setSizePolicy(status_size_policy);
         layout->setSizeConstraint(QLayout::SetMinimumSize);
         layout->addLayout(buttons);

@@ -32,8 +32,7 @@ Alarm::~Alarm() {
 }
 
 Alarms::Alarms(Core::System& system, StandardSteadyClockCore& steady_clock, PowerStateRequestManager& power_state_request_manager)
-    : m_system{system}
-    , m_ctx{system, "Psc:Alarms"}
+    : m_ctx{system, "Psc:Alarms"}
     , m_steady_clock{steady_clock}
     , m_power_state_request_manager{power_state_request_manager}
     , m_event{m_ctx.CreateEvent("Psc:Alarms:Event")}
@@ -55,7 +54,7 @@ Result Alarms::Enable(Kernel::KernelCore& kernel, Alarm& alarm, s64 time) {
     time_ns = Common::AlignUp(time_ns, one_second_ns);
     alarm.SetAlertTime(time_ns);
 
-    Insert(kernel, alarm);
+    Insert(alarm);
     R_RETURN(UpdateClosestAndSignal(kernel));
 }
 
@@ -65,7 +64,7 @@ void Alarms::Disable(Kernel::KernelCore& kernel, Alarm& alarm) {
         return;
     }
 
-    Erase(kernel, alarm);
+    Erase(alarm);
     UpdateClosestAndSignal(kernel);
 }
 
@@ -80,7 +79,7 @@ void Alarms::CheckAndSignal(Kernel::KernelCore& kernel) {
         if (m_steady_clock.GetRawTime() >= alarm.GetAlertTime()) {
             alarm.Signal(kernel);
             alarm.Lock();
-            Erase(kernel, alarm);
+            Erase(alarm);
 
             m_power_state_request_manager.UpdatePendingPowerStateRequestPriority(
                 alarm.GetPriority());
@@ -103,7 +102,7 @@ bool Alarms::GetClosestAlarm(Alarm** out_alarm) {
     return alarm != nullptr;
 }
 
-void Alarms::Insert(Kernel::KernelCore& kernel, Alarm& alarm) {
+void Alarms::Insert(Alarm& alarm) {
     // Alarms are sorted by alert time, then priority
     auto it{m_alarms.begin()};
     while (it != m_alarms.end()) {
@@ -119,7 +118,7 @@ void Alarms::Insert(Kernel::KernelCore& kernel, Alarm& alarm) {
     m_alarms.push_back(alarm);
 }
 
-void Alarms::Erase(Kernel::KernelCore& kernel, Alarm& alarm) {
+void Alarms::Erase(Alarm& alarm) {
     m_alarms.erase(m_alarms.iterator_to(alarm));
 }
 

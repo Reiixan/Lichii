@@ -136,7 +136,6 @@ private:
 
     // Helper functions
     void WriteToLog(const std::string& message);
-    void RotateLogFile();
     std::string FormatTimestamp(std::chrono::microseconds timestamp) const;
     std::string FormatMemorySize(u64 bytes) const;
 

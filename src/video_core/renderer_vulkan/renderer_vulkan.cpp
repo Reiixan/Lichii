@@ -16,6 +16,7 @@
 #include "common/display_hdr.h"
 #include "common/logging.h"
 #include <ranges>
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
@@ -288,6 +289,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         VideoCommon::GpuSplit::Get().LendRender([&] { Composite(framebuffers); });
         return;
     }
+    const Common::Nx2Activity::WorkScope compositing{Common::Nx2Activity::Work::Composite};
     const bool trace = Common::DkbFrameTrace::Enabled();
     const auto entered = trace ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};

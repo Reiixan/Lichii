@@ -2,7 +2,7 @@
 
 Non-exhaustive list of known drivers bugs.
 
-See also: [Dolphin emulator](hhttps://github.com/dolphin-emu/dolphin/blob/cdbea8867df3d0a6fc375e78726dae95612fb1fd/Source/Core/VideoCommon/DriverDetails.h#L84) own list of driver bugs (which are also included here).
+See also: [Dolphin emulator](https://github.com/dolphin-emu/dolphin/blob/cdbea8867df3d0a6fc375e78726dae95612fb1fd/Source/Core/VideoCommon/DriverDetails.h#L84) own list of driver bugs (which are also included here).
 
 ## Vulkan
 
@@ -105,10 +105,3 @@ Other: List of driver IDs:
 - Juice (Remote GPU): `VK_DRIVER_ID_JUICE_PROPRIETARY`.
 - Venus (Virtio GPU): `VK_DRIVER_ID_MESA_VENUS`.
 - Dozen (Vulkan on DirectX): `VK_DRIVER_ID_MESA_DOZEN`.
-
-## OpenGL
-
-| Vendor/GPU | OS | Drivers | Version | Bug |
-|---|---|---|---|---|
-| All | Android | All | ? | In OpenGL, multi-threaded shader pre-compilation sometimes crashes. |
-| All | All | Mesa | ? | https://github.com/KhronosGroup/glslang/pull/2646 |

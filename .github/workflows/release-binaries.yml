@@ -175,6 +175,9 @@ jobs:
       # Baked into the binaries: the update checker compares release tags against it.
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
+      # Report a Bug sends to this server. Only published stable and nightly builds get it; forks
+      # and test runs leave it empty, and then a report is only saved on the PC.
+      LICHII_BUG_REPORT_URL: ${{ inputs.publish_release && github.ref == 'refs/heads/nx2' && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
@@ -555,6 +558,8 @@ jobs:
           if [ -s "$RUNNER_TEMP/cmake-probes.cmake" ]; then
             probe_args=(-C "$RUNNER_TEMP/cmake-probes.cmake")
           fi
+          # Line tables for src/ (-g1, -gline-tables-only) don't change the generated code. The
+          # package step moves them into the symbols artifact (docs/nx2/symbols.md).
           flags=(
             -DCMAKE_BUILD_TYPE=Release
             -DBUILD_TESTING=OFF
@@ -571,9 +576,10 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG"
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL"
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL"
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES"
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }}
-            -DUSE_DISCORD_PRESENCE=OFF
+            -DUSE_DISCORD_PRESENCE=ON
             -DUSE_CCACHE=ON
           )
           if [ '${{ matrix.pgo }}' = 'true' ]; then
@@ -585,7 +591,7 @@ jobs:
             # do not reload the profile or emit thousands of irrelevant missing-profile warnings.
             strip_n=$(( $(printf '%s' "$PWD" | tr -cd / | wc -c) + 1 ))
             gcc_dir="/usr/lib/gcc/$(gcc -dumpmachine)/$PGO_GCC_MAJOR"
-            src_opts="-mllvm -static-func-strip-dirname-prefix=$strip_n"
+            src_opts="-gline-tables-only -mllvm -static-func-strip-dirname-prefix=$strip_n"
             link_flags="-B/usr/lib/llvm-$PGO_LLVM_VERSION/bin -fuse-ld=lld"
             if [ '${{ inputs.pgo_train }}' = true ]; then
               src_opts+=" -fprofile-generate -fprofile-update=atomic"
@@ -610,7 +616,7 @@ jobs:
               "-DLICHII_SRC_COMPILE_OPTIONS=$src_opts"
             )
           else
-            flags+=(-DUSE_FASTER_LINKER=ON)
+            flags+=(-DUSE_FASTER_LINKER=ON -DLICHII_SRC_COMPILE_OPTIONS=-g1)
           fi
           # Which standard library the build compiles against (docs/CI.md, Linux PGO profile). For
           # the PGO entry it must be the pinned GCC's: anything else stops the job.
@@ -689,9 +695,10 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
-            -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_DISCORD_PRESENCE=ON \
             -DUSE_CCACHE=ON \
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
             -DCMAKE_JOB_POOLS:STRING=link=1 \
@@ -732,10 +739,12 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
-            -DUSE_DISCORD_PRESENCE=OFF \
-            -DUSE_CCACHE=ON
+            -DUSE_DISCORD_PRESENCE=ON \
+            -DUSE_CCACHE=ON \
+            -DLICHII_SRC_COMPILE_OPTIONS=-gline-tables-only
 
       - name: Export CMake feature probes
         if: github.ref == 'refs/heads/nx2' && steps.probe-cache.outputs.cache-hit != 'true'
@@ -932,6 +941,10 @@ jobs:
           set -euo pipefail
           test -x build/release/bin/lichii
           test -x build/release/bin/eden-cli
+          mkdir -p build/release/symbols
+          for program in lichii eden-cli; do
+            objcopy --only-keep-debug "build/release/bin/$program" "build/release/symbols/$program.debug"
+          done
           strip build/release/bin/lichii build/release/bin/eden-cli
           tools="$RUNNER_TEMP/linuxdeploy"
           mkdir -p "$tools"
@@ -1031,9 +1044,13 @@ jobs:
               throw "build/release/bin/$file was not produced"
             }
           }
-          # Symbols ship as their own artifact, not in the release zip.
+          # Symbols ship as their own artifact, not in the release zip. Reading a .pdb needs its
+          # program too.
           New-Item -ItemType Directory -Force build/release/symbols | Out-Null
           Move-Item build/release/bin/*.pdb build/release/symbols/
+          foreach ($pdb in Get-ChildItem build/release/symbols/*.pdb) {
+            Copy-Item "build/release/bin/$($pdb.BaseName).exe" build/release/symbols/
+          }
           windeployqt --release --no-translations build/release/bin/lichii.exe
           if (Get-ChildItem -Recurse build/release/bin -Filter 'GFSDK_*') {
             throw 'build/release/bin holds Nsight Aftermath files, which must not ship'
@@ -1059,6 +1076,12 @@ jobs:
           cmp dist/nx2_switches.txt "$app/Contents/Resources/nx2_switches.txt"
           test ! -e "$app/Contents/MacOS/nx2_switches.txt"
           python3 tools/nx2/test_switches.py SwitchDiscovery.test_signed_macos_resources_and_precedence
+          # strip -S then drops only the debug map that points at the build's object files.
+          mkdir -p build/release/symbols
+          for program in "$app/Contents/MacOS/lichii" build/release/bin/eden-cli; do
+            dsymutil --flat -o "build/release/symbols/$(basename "$program").debug" "$program"
+            strip -S "$program"
+          done
           cp build/release/bin/eden-cli "$app/Contents/MacOS/eden-cli"
           macdeployqt=$(command -v macdeployqt || echo "$(brew --prefix qttools)/bin/macdeployqt")
           "$macdeployqt" "$app" \
@@ -1172,6 +1195,22 @@ jobs:
           fi
           ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg"
 
+      # Commits are built more than once, so the artifact is named after the program's own build ID,
+      # PDB GUID or Mach-O UUID too. tools/nx2/symbolize.py finds it (docs/nx2/symbols.md).
+      - name: Match symbols to the packaged programs
+        id: symbols
+        shell: bash
+        run: |
+          case '${{ matrix.platform }}' in
+            linux*) shipped=lichii/usr/bin ;;
+            windows*) shipped=build/release/bin ;;
+            macos*) shipped=build/release/bin/lichii.app/Contents/MacOS ;;
+          esac
+          if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then py=python; else py=python3; fi
+          id=$("$py" tools/nx2/symbolize.py --match build/release/symbols "$shipped")
+          echo "id=${id//[^0-9a-f]/}" >> "$GITHUB_OUTPUT"
+          ls -la build/release/symbols
+
       # The artifact is the bin folder itself: GitHub zips artifacts on download, and uploading a
       # zip gave a zip inside a zip. The release job zips it once for the release.
       - name: Upload Windows binary
@@ -1183,11 +1222,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload Windows symbols
-        if: startsWith(matrix.platform, 'windows')
+      # 90 days is GitHub's maximum for a public repository.
+      - name: Upload symbols
         uses: actions/upload-artifact@v7
         with:
-          name: symbols-${{ matrix.platform }}${{ inputs.nsight_aftermath && '-aftermath' || '' }}${{ inputs.pgo_train && '-instrumented' || '' }}-${{ github.sha }}
+          name: symbols-${{ matrix.platform }}${{ inputs.nsight_aftermath && '-aftermath' || '' }}${{ inputs.pgo_train && '-instrumented' || '' }}-${{ github.sha }}-${{ steps.symbols.outputs.id }}
           path: build/release/symbols/
           if-no-files-found: error
           retention-days: 90
@@ -1217,6 +1256,34 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  # Players keep a stable build for longer than the 90 days GitHub keeps artifacts and runs. A
+  # draft release costs nothing, has no size limit and is hidden from everyone without push access.
+  archive-symbols:
+    name: Archive stable symbols
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && !inputs.nightly && github.ref == 'refs/heads/nx2'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the archive script
+        uses: actions/checkout@v5
+        with:
+          path: ci-src
+          sparse-checkout: tools/ci
+          persist-credentials: false
+
+      - name: Download symbols
+        uses: actions/download-artifact@v7
+        with:
+          pattern: symbols-*-${{ github.sha }}-*
+          path: symbols
+
+      - name: Add them to the symbols draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci-src/tools/ci/archive-symbols.sh "build-$GITHUB_RUN_NUMBER" "$GITHUB_SHA" symbols
 
   # Publishes every binary as a GitHub pre-release once every platform built: on pushes to
   # nx2-experimental, and on manual runs unless "Publish the binaries as a GitHub release" is

@@ -12,6 +12,10 @@ Linux ARM64 PGO installations with the fallback updater (starting with build 116
 
 A published nightly shows the run time, for example `Nightly · 15 Dec 2026 · 12:50 UTC`. A manual run with publishing off shows `Test build N`. These labels don't change the updater's `build-N` or `nightly` tag. Use **Help → About** for the tag and commit.
 
+### Symbols
+
+Every run keeps the symbols of its programs as an artifact for 90 days, and a published stable build also adds them to the unpublished `symbols` draft release. See [Symbols of released builds](nx2/symbols.md).
+
 ## Nightly builds
 
 To publish the latest `nx2` commit now, open [Actions → nightly](https://github.com/zortos293/Lichii/actions/workflows/nightly.yml), choose **Run workflow**, keep `nx2` and the default options, then click **Run workflow**. This rebuilds even an unchanged or previously failed commit. Open the run summary for a link to the `release-binaries` run. Check its **Publish release** job to confirm publication.

@@ -19,6 +19,7 @@
 
 #include "common/display_hdr.h"
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/thread.h"
@@ -376,6 +377,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         .pResults = nullptr,
     };
     const WaitScope waiting{*this, "vkQueuePresentKHR", image_index, scheduler.CurrentTick()};
+    const Common::Nx2Activity::WorkScope presenting{Common::Nx2Activity::Work::Present};
     const auto use_lock = LockForUse();
     std::scoped_lock lock{scheduler.submit_mutex};
     bool accepted = false;
@@ -389,6 +391,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
             LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
         }
         accepted = true;
+        Common::Nx2Activity::NoteHostPresent();
         break;
     case PresentResult::OutOfDate:
     case PresentResult::NotQueued:

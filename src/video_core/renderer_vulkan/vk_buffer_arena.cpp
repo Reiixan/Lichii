@@ -152,11 +152,12 @@ BufferArena::~BufferArena() {
              "immediate buffer side paths; {} buffer side records outside the arena (must be 0)",
              played_records, plays, direct_records, immediates.load(std::memory_order_relaxed),
              outside_records.load(std::memory_order_relaxed));
-    if (unlend_seen) {
+    if (unlend_seen || clock.OutOfOrderMaps() != 0) {
         LOG_INFO(Render_Vulkan,
                  "Buffer arena clock: must be 0: {} stamps taken on GPURender outside a lent call, "
-                 "{} collected batches whose stamp moved before the post",
-                 unowned_stamps, moved_collects);
+                 "{} collected batches whose stamp moved before the post, {} batches mapped out of "
+                 "order",
+                 unowned_stamps, moved_collects, clock.OutOfOrderMaps());
     }
 }
 

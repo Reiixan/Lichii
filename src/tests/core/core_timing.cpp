@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <bitset>
@@ -99,6 +100,70 @@ TEST_CASE("CoreTiming RescheduleEvent removes every duplicate of the event type"
 
     CHECK_FALSE(timing.Advance().has_value());
     CHECK(calls == 1);
+}
+
+TEST_CASE("CoreTiming one-shot rearm preserves external wakes and deadline order",
+          "[core][core_timing][one_shot_rearm]") {
+    using namespace std::chrono_literals;
+    using namespace Core::Timing;
+    using Clock = std::chrono::steady_clock;
+
+    const bool reschedule = GENERATE(false, true);
+    CAPTURE(reschedule);
+    Common::Event armed, queued, done;
+    int calls = 0;
+    int earlier_calls = 0;
+    bool self_wake = false;
+    bool external_wake = false;
+    bool earlier_first = false;
+    std::shared_ptr<EventType> repeat;
+    CoreTiming timing;
+    timing.SetMulticore(true);
+    timing.Initialize([] {});
+
+    const auto earlier = CreateEvent(
+        "earlier", [&](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
+            ++earlier_calls;
+            earlier_first = calls == 1;
+            return std::nullopt;
+        });
+    repeat = CreateEvent(
+        "repeat", [&](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
+            if (++calls >= 3) {
+                done.Set();
+                return std::nullopt;
+            }
+            // Discard the initial or competing signal while the host timer owns dispatch.
+            timing.event.Reset();
+            if (reschedule) {
+                timing.RescheduleEvent(1ms, repeat);
+            } else {
+                timing.ScheduleEvent(1ms, repeat);
+            }
+            self_wake |= timing.event.IsSet();
+            if (calls == 1) {
+                armed.Set();
+                external_wake = queued.WaitUntil(Clock::now() + 5s) && timing.event.IsSet();
+            }
+            return std::nullopt;
+        });
+
+    timing.ScheduleEvent(0ns, repeat);
+    timing.Pause(false);
+    const bool ready = armed.WaitUntil(Clock::now() + 5s);
+    // Absolute zero stays earlier than the rearm even if this test thread is descheduled.
+    timing.ScheduleEvent(0ns, earlier, true);
+    queued.Set();
+    const bool finished = done.WaitUntil(Clock::now() + 5s);
+    timing.Reset();
+
+    REQUIRE(ready);
+    REQUIRE(finished);
+    CHECK(calls == 3);
+    CHECK(earlier_calls == 1);
+    CHECK(earlier_first);
+    CHECK(external_wake);
+    CHECK_FALSE(self_wake);
 }
 
 TEST_CASE("CoreTiming[BasicOrder]", "[core]") {

@@ -14,6 +14,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScrollArea>
+#include <QScroller>
 #include <QStandardItemModel>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -108,6 +109,15 @@ public:
         setCheckable(true);
     }
 
+    void SetMetrics(int height_px, int font_px, bool compact_dot) {
+        chip_height = height_px;
+        font_size = font_px;
+        use_dot = compact_dot;
+        setFixedHeight(chip_height);
+        updateGeometry();
+        update();
+    }
+
     void Set(QStringList parts_) {
         parts = std::move(parts_);
         updateGeometry();
@@ -115,14 +125,27 @@ public:
     }
 
     QSize sizeHint() const override {
-        const QFontMetrics bold(Font(13, 600));
-        const QFontMetrics regular(Font(13, 500));
+        const QFontMetrics bold(Font(font_size, 600));
+        const QFontMetrics regular(Font(font_size, 500));
+        if (use_dot) {
+            const int pad = chip_height >= 44 ? 19 : 13;
+            const int gap = chip_height >= 44 ? 11 : 8;
+            const int dot = chip_height >= 44 ? 10 : 7;
+            int width = pad + dot + gap;
+            for (int i = 0; i < parts.size(); ++i) {
+                if (i > 0) {
+                    width += gap + regular.horizontalAdvance(QStringLiteral("·")) + gap;
+                }
+                width += (i == 0 ? bold : regular).horizontalAdvance(parts[i]);
+            }
+            return {width + pad, chip_height};
+        }
         int width = 12 + 15 + 8 + bold.horizontalAdvance(Lead());
         for (const QString& part : parts) {
             width += 8 + regular.horizontalAdvance(QStringLiteral("·")) + 8 +
                      regular.horizontalAdvance(part);
         }
-        return {width + 8 + 14 + 10, 34};
+        return {width + 8 + 14 + 10, chip_height};
     }
 
 protected:
@@ -131,13 +154,39 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent()) : QPen(Color::Ink(0x26), 1));
+        const qreal radius = height() / 2.0;
+        painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent()) : QPen(Color::Stroke(), 1));
         painter.setBrush(isChecked() || isDown() ? Color::Ink(0x24)
                          : underMouse()          ? Color::ControlHover()
                                                  : Color::Fill());
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 17, 17);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        if (IsBigPictureActive() && HasKeyboardFocus(this)) {
+            PaintBigPictureFocusRing(painter, QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0),
+                                     radius);
+        }
+        if (use_dot) {
+            const int pad = chip_height >= 44 ? 19 : 13;
+            const int gap = chip_height >= 44 ? 11 : 8;
+            const int dot = chip_height >= 44 ? 10 : 7;
+            PaintDot(painter, {pad + dot / 2.0, height() / 2.0}, dot, true);
+            int x = pad + dot + gap;
+            const auto draw = [&](const QString& text, const QFont& font, const QColor& color) {
+                painter.setFont(font);
+                painter.setPen(color);
+                painter.drawText(QRect{x, 0, width() - x, height()}, Qt::AlignVCenter, text);
+                x += painter.fontMetrics().horizontalAdvance(text) + gap;
+            };
+            for (int i = 0; i < parts.size(); ++i) {
+                if (i > 0) {
+                    draw(QStringLiteral("·"), Font(font_size, 400), Separator());
+                }
+                draw(parts[i], Font(font_size, i == 0 ? 600 : 500),
+                     i == 0 ? Color::Text() : Color::TextSoft());
+            }
+            return;
+        }
         const qreal ratio = devicePixelRatioF();
-        painter.drawPixmap(12, 10, IconPixmap(u"globe", 15, Live(), ratio));
+        painter.drawPixmap(12, (height() - 15) / 2, IconPixmap(u"globe", 15, Live(), ratio));
         int x = 35;
         const auto draw = [&](const QString& text, const QFont& font, const QColor& color) {
             painter.setFont(font);
@@ -145,12 +194,12 @@ protected:
             painter.drawText(QRect{x, 0, width(), height()}, Qt::AlignVCenter, text);
             x += painter.fontMetrics().horizontalAdvance(text) + 8;
         };
-        draw(Lead(), Font(13, 600), Color::Text());
+        draw(Lead(), Font(font_size, 600), Color::Text());
         for (const QString& part : parts) {
-            draw(QStringLiteral("·"), Font(13, 400), Separator());
-            draw(part, Font(13, 500), Ink());
+            draw(QStringLiteral("·"), Font(font_size, 400), Separator());
+            draw(part, Font(font_size, 500), Ink());
         }
-        painter.drawPixmap(width() - 24, 10,
+        painter.drawPixmap(width() - 24, (height() - 14) / 2,
                            IconPixmap(isChecked() ? u"caret-down" : u"caret-up", 14,
                                       Color::TextSecondary(), ratio));
     }
@@ -168,6 +217,9 @@ private:
     }
 
     QStringList parts;
+    int chip_height = 34;
+    int font_size = 13;
+    bool use_dot = false;
 };
 
 struct PopoverRow {
@@ -178,6 +230,245 @@ struct PopoverRow {
     // The library entry that plays it, 0 when the library has none.
     u64 program_id{};
     QPixmap icon;
+};
+
+struct OnlineLayout {
+    BigPictureFormFactor factor;
+    qreal scale;
+
+    int Pixels(int tv, int tablet, int phone) const {
+        return factor == BigPictureFormFactor::TV      ? qRound(tv * scale)
+               : factor == BigPictureFormFactor::Phone ? phone
+                                                       : tablet;
+    }
+};
+
+class OnlineGameButton final : public QAbstractButton {
+public:
+    OnlineGameButton(const PopoverRow& game, OnlineLayout layout, QWidget* parent)
+        : QAbstractButton(parent), metrics(layout), art(game.icon), players(Count(game.players)) {
+        setFixedHeight(metrics.Pixels(76, 52, 56));
+        setText(game.name);
+        setEnabled(game.program_id != 0);
+        setFocusPolicy(isEnabled() ? Qt::StrongFocus : Qt::NoFocus);
+        setCursor(isEnabled() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        const auto membership =
+            isEnabled() ? NextendoLive::tr("In library") : NextendoLive::tr("Not in your library");
+        const auto lobbies = !NextendoLive::Instance().HasDetails()
+                                 ? NextendoLive::tr("Lobbies not shown")
+                             : game.lobbies ? Lobbies(game.lobbies)
+                                            : NextendoLive::tr("No lobbies open");
+        detail = membership + QStringLiteral(" · ") + lobbies;
+        setAccessibleDescription(detail + QStringLiteral(" · ") + players);
+        if (!game.friends.empty()) {
+            setToolTip(NextendoLive::tr("Friends playing: %1")
+                           .arg(game.friends.join(QStringLiteral(", "))));
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        if (hasFocus() || (isEnabled() && underMouse())) {
+            const int radius = metrics.Pixels(19, 13, 14);
+            painter.setPen(hasFocus() ? QPen(Color::Accent(), metrics.Pixels(3, 2, 2)) : Qt::NoPen);
+            painter.setBrush(hasFocus() ? Color::Pick(0x2a1620, 0xffe4ed) : Color::RowHover());
+            painter.drawRoundedRect(QRectF(rect()).adjusted(2, 2, -2, -2), radius, radius);
+        }
+        const int gap = metrics.Pixels(15, 10, 10);
+        const int side = metrics.Pixels(52, 36, 40);
+        const QRect icon(gap, (height() - side) / 2, side, side);
+        if (art.isNull()) {
+            ArtworkImage::PaintMissingArt(painter, icon, side / 6);
+        } else {
+            ArtworkImage::PaintIcon(painter, icon, art, side / 6);
+        }
+        painter.setFont(Font(metrics.Pixels(20, 14, 14), 600));
+        painter.setPen(Live());
+        painter.drawText(rect().adjusted(0, 0, -gap, 0), Qt::AlignRight | Qt::AlignVCenter,
+                         players);
+        const int left = icon.right() + 1 + gap;
+        const int available =
+            width() - 2 * gap - left - painter.fontMetrics().horizontalAdvance(players);
+        const auto line = [&](const QString& label, int size, int weight, QColor color, int top) {
+            painter.setFont(Font(size, weight));
+            painter.setPen(color);
+            painter.drawText(QRect(left, top, available, height() / 2),
+                             Qt::AlignLeft | Qt::AlignVCenter,
+                             painter.fontMetrics().elidedText(label, Qt::ElideRight, available));
+        };
+        line(text(), metrics.Pixels(21, 15, 15), 600, Color::Text(), gap / 2);
+        line(detail, metrics.Pixels(17, 11, 11), 400, Color::TextSoft(), (height() - gap) / 2);
+    }
+
+private:
+    OnlineLayout metrics;
+    QPixmap art;
+    QString players;
+    QString detail;
+};
+
+class OnlineGamesPanel final : public QWidget {
+public:
+    OnlineGamesPanel(const std::vector<PopoverRow>& rows, GameList* games, OnlineLayout layout,
+                     QWidget* parent)
+        : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint),
+          metrics(layout), phone(metrics.factor == BigPictureFormFactor::Phone) {
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_DeleteOnClose);
+        setAttribute(Qt::WA_NoMouseReplay);
+        const auto* owner = parent->window();
+        const int pad = metrics.Pixels(48, 28, 20);
+        const int gap = metrics.Pixels(22, 14, 14);
+        setFixedWidth(std::min(owner->width(), metrics.Pixels(760, 460, owner->width())));
+        auto* column = new QVBoxLayout(this);
+        column->setContentsMargins(pad, phone ? 10 : pad, pad, phone ? 34 : pad);
+        column->setSpacing(gap);
+        if (phone) {
+            auto* handle = new QWidget(this);
+            handle->setFixedSize(40, 5);
+            handle->setStyleSheet(
+                QStringLiteral("background: rgba(255,255,255,76); border-radius: 2px;"));
+            column->addWidget(handle, 0, Qt::AlignHCenter);
+        }
+        const auto& live = NextendoLive::Instance();
+        const auto totals = live.GetTotals();
+        auto* header = new QHBoxLayout;
+        auto* heading = new QVBoxLayout;
+        heading->setSpacing(4);
+        auto* title = new QLabel(NextendoLive::tr("Games online now"), this);
+        title->setFont(DisplayFont(metrics.Pixels(40, 26, 24)));
+        heading->addWidget(title);
+        auto* summary =
+            new QLabel(NextendoLive::tr("%1 players · %2 games with servers · sorted by players")
+                           .arg(Count(totals.players), Count(totals.games)),
+                       this);
+        summary->setFont(Font(metrics.Pixels(20, 14, 14)));
+        summary->setProperty("spotlightInk", QStringLiteral("secondary"));
+        summary->setWordWrap(true);
+        heading->addWidget(summary);
+        header->addLayout(heading, 1);
+        if (!phone) {
+            auto* dismiss = new CircleButton(QStringLiteral("x"), metrics.Pixels(48, 32, 32), this);
+            dismiss->setAccessibleName(NextendoLive::tr("Close"));
+            connect(dismiss, &QAbstractButton::clicked, this, &QWidget::close);
+            header->addWidget(dismiss, 0, Qt::AlignTop);
+        }
+        column->addLayout(header);
+        auto* filter =
+            new SegmentedControl({NextendoLive::tr("All"), NextendoLive::tr("My library")},
+                                 SegmentedControl::Kind::Light, metrics.Pixels(54, 36, 34), this);
+        filter->setFont(Font(metrics.Pixels(20, 14, 13), 500));
+        filter->setAttribute(Qt::WA_StyledBackground);
+        filter->setStyleSheet(QStringLiteral("background: rgba(255,255,255,20); "
+                                             "border: 1px solid rgba(255,255,255,46); "
+                                             "border-radius: %1px;")
+                                  .arg(filter->sizeHint().height() / 2));
+        column->addWidget(filter);
+        auto* scroll = new QScrollArea(this);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { "
+                                             "background: transparent; border: none; }"));
+        QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
+        auto* content = new QWidget(scroll);
+        auto* list = new QVBoxLayout(content);
+        list->setContentsMargins(0, 0, 0, 0);
+        list->setSpacing(gap);
+        list->setSizeConstraint(QLayout::SetMinAndMaxSize);
+        OnlineGameButton* initial = nullptr;
+        for (const auto& game : rows) {
+            auto* row = new OnlineGameButton(game, metrics, content);
+            list->addWidget(row);
+            if (game.program_id != 0) {
+                connect(row, &QAbstractButton::clicked, this, [this, games, id = game.program_id] {
+                    close();
+                    games->SelectProgram(id);
+                });
+                if (initial == nullptr) {
+                    initial = row;
+                }
+            }
+        }
+        scroll->setWidget(content);
+        column->addWidget(scroll);
+        auto* empty = new QLabel(NextendoLive::tr("None of your games has Nextendo servers"), this);
+        empty->setFont(Font(metrics.Pixels(20, 14, 14), 500));
+        empty->setProperty("spotlightInk", QStringLiteral("secondary"));
+        empty->setWordWrap(true);
+        column->addWidget(empty);
+        auto* footer = new QWidget(this);
+        auto* footer_row = new QHBoxLayout(footer);
+        footer_row->setContentsMargins(0, 0, 0, 0);
+        const auto seconds = live.SecondsSinceUpdate();
+        auto* stamp = new QLabel((seconds < 5 ? NextendoLive::tr("Updated just now")
+                                              : NextendoLive::tr("Updated %1 s ago").arg(seconds)) +
+                                     QStringLiteral(" · nextendo.network"),
+                                 footer);
+        stamp->setFont(Font(metrics.Pixels(17, 11, 11)));
+        stamp->setProperty("spotlightInk", QStringLiteral("muted"));
+        stamp->setWordWrap(true);
+        footer_row->addWidget(stamp, 1);
+        auto* status =
+            new PillButton(NextendoLive::tr("Open status page"), QStringLiteral("arrow-square-out"),
+                           PillButton::Kind::Control, metrics.Pixels(48, 32, 34), footer);
+        status->setFont(Font(metrics.Pixels(21, 15, 15), 600));
+        connect(status, &QAbstractButton::clicked, this, [this] {
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://nextendo.network/status")));
+            close();
+        });
+        footer_row->addWidget(status);
+        column->addWidget(footer);
+        const auto apply_filter = [this, owner, list, scroll, empty, footer, column,
+                                   gap](int index) {
+            int visible = 0;
+            for (int i = 0; i < list->count(); ++i) {
+                auto* row = list->itemAt(i)->widget();
+                const bool show = index == 0 || row->isEnabled();
+                row->setVisible(show);
+                visible += show;
+            }
+            empty->setVisible(visible == 0);
+            footer->setVisible(visible != 0);
+            scroll->setVisible(visible != 0);
+            scroll->setFixedHeight(0);
+            const int room =
+                owner->height() - column->totalHeightForWidth(width()) - (phone ? 0 : gap * 2);
+            const int rows_height = visible * (metrics.Pixels(76, 52, 56) + gap) - gap;
+            scroll->setFixedHeight(std::max(0, std::min(rows_height, room)));
+            setFixedHeight(column->totalHeightForWidth(width()));
+            const int x = metrics.Pixels(96, 48, 0);
+            const int y =
+                phone ? owner->height() - height()
+                      : std::min(metrics.Pixels(260, 200, 0), owner->height() - height() - gap);
+            move(owner->mapToGlobal(QPoint{x, std::max(0, y)}));
+        };
+        connect(filter, &SegmentedControl::CurrentChanged, this, apply_filter);
+        apply_filter(0);
+        if (initial) {
+            initial->setFocus(Qt::TabFocusReason);
+        } else {
+            filter->setFocus(Qt::TabFocusReason);
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(phone ? Qt::NoPen : QPen(Color::Stroke(), 1));
+        painter.setBrush(Color::DialogSolid());
+        const int radius = metrics.Pixels(33, 22, 24);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, phone ? radius : -0.5),
+                                radius, radius);
+    }
+
+private:
+    OnlineLayout metrics;
+    bool phone;
 };
 
 // The rows of the status popover: one 52 px row per game, divided by a hairline.
@@ -502,7 +793,8 @@ public:
 
 protected:
     void paintEvent(QPaintEvent*) override {
-        QPainter(this).fillRect(rect(), Color::WithAlpha(Color::DialogScrim(), 0x59));
+        QPainter(this).fillRect(
+            rect(), Color::WithAlpha(Color::DialogScrim(), IsBigPictureActive() ? 0x99 : 0x59));
     }
 };
 
@@ -847,6 +1139,28 @@ NextendoBar::NextendoBar(GameList* games_, QWidget* parent)
     Refresh();
 }
 
+void NextendoBar::SetFormFactor(BigPictureFormFactor factor, qreal next_scale) {
+    const qreal clamped = std::clamp(next_scale, 0.72, 2.0);
+    if (form_factor == factor && qFuzzyCompare(tv_scale, clamped)) {
+        return;
+    }
+    form_factor = factor;
+    tv_scale = clamped;
+    auto* row = static_cast<QHBoxLayout*>(layout());
+    auto* network_chip = static_cast<NetworkChip*>(chip);
+    if (factor == BigPictureFormFactor::Desktop) {
+        row->setContentsMargins(40, 10, 40, 20);
+        network_chip->SetMetrics(34, 13, false);
+    } else if (factor == BigPictureFormFactor::TV) {
+        row->setContentsMargins(0, 0, 0, 0);
+        network_chip->SetMetrics(qRound(48.0 * tv_scale), qRound(20.0 * tv_scale), true);
+    } else {
+        row->setContentsMargins(0, 0, 0, 0);
+        network_chip->SetMetrics(32, 13, true);
+    }
+    updateGeometry();
+}
+
 void NextendoBar::Refresh() {
     const auto& live = NextendoLive::Instance();
     setVisible(live.Available());
@@ -861,6 +1175,9 @@ void NextendoBar::Refresh() {
 
 void NextendoBar::ShowGames() {
     const auto& live = NextendoLive::Instance();
+    if (IsBigPictureActive() && !live.Available()) {
+        return;
+    }
     std::unordered_map<const NextendoLive::Game*, const QStandardItem*> library;
     const std::function<void(const QStandardItem*)> walk = [&](const QStandardItem* parent) {
         for (int row = 0; row < parent->rowCount(); ++row) {
@@ -890,9 +1207,16 @@ void NextendoBar::ShowGames() {
         }
         rows.push_back(std::move(row));
     }
-    auto* popover = new GamesPopover(
-        std::move(rows), [games = games](u64 program_id) { games->SelectProgram(program_id); },
-        this);
+    QWidget* popover;
+    if (IsBigPictureActive()) {
+        popover = new OnlineGamesPanel(rows, games, {form_factor, tv_scale}, this);
+    } else {
+        popover = new GamesPopover(
+            std::move(rows), [games = games](u64 program_id) { games->SelectProgram(program_id); },
+            this);
+        const QPoint corner = chip->mapToGlobal(QPoint{0, 0});
+        popover->move(corner.x() - 16, corner.y() - 8 - popover->height() + 16);
+    }
     connect(popover, &QObject::destroyed, this, [this] {
         chip->setChecked(false);
         scrim->hide();
@@ -902,8 +1226,6 @@ void NextendoBar::ShowGames() {
     scrim->raise();
     raise();
     chip->setChecked(true);
-    const QPoint corner = chip->mapToGlobal(QPoint{0, 0});
-    popover->move(corner.x() - 16, corner.y() - 8 - popover->height() + 16);
     popover->show();
 }
 

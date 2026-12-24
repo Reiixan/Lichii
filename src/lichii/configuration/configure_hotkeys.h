@@ -21,6 +21,10 @@ namespace Ui {
 class ConfigureHotkeys;
 }
 
+namespace InputCommon {
+class InputSubsystem;
+}
+
 class HotkeyRegistry;
 class QStandardItemModel;
 
@@ -28,7 +32,8 @@ class ConfigureHotkeys : public QWidget {
     Q_OBJECT
 
 public:
-    explicit ConfigureHotkeys(Core::HID::HIDCore& hid_core_, QWidget* parent = nullptr);
+    ConfigureHotkeys(Core::HID::HIDCore& hid_core, InputCommon::InputSubsystem* input,
+                     QWidget* parent);
     ~ConfigureHotkeys() override;
 
     void ApplyConfiguration(HotkeyRegistry& registry);
@@ -76,6 +81,8 @@ private:
     Core::HID::NpadButton pressed_buttons;
 
     Core::HID::EmulatedController* controller;
+    InputCommon::InputSubsystem* input;
+    bool waiting_for_release{};
     std::unique_ptr<QTimer> timeout_timer;
     std::unique_ptr<QTimer> poll_timer;
     std::optional<std::function<void(bool)>> input_setter;

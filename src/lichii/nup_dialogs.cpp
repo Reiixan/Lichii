@@ -10,7 +10,6 @@
 #include <QCoreApplication>
 #include <QDragEnterEvent>
 #include <QDropEvent>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -38,6 +37,7 @@
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/util/icon_search.h"
+#include "qt_common/abstract/file_picker.h"
 
 namespace {
 
@@ -242,7 +242,15 @@ public:
         : QAbstractButton(parent), icon{std::move(icon_)}, filled{filled_}, button_height{height} {
         setText(text);
         setCursor(Qt::PointingHandCursor);
-        setFont(Spotlight::Font(height >= 34 ? 13 : 12, 600));
+        const Spotlight::GameDialogLayout metrics(this);
+        if (metrics.active) {
+            button_height = metrics.Px(54, metrics.phone ? 40 : 36);
+            setFixedHeight(button_height);
+            setFocusPolicy(Qt::StrongFocus);
+            setFont(Spotlight::Font(metrics.ButtonText(), 600));
+        } else {
+            setFont(Spotlight::Font(height >= 34 ? 13 : 12, 600));
+        }
     }
 
     void SetCaret(bool caret_) {
@@ -422,6 +430,9 @@ public:
         setCheckable(true);
         setCursor(Qt::PointingHandCursor);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        if (Spotlight::IsBigPictureActive()) {
+            setFocusPolicy(Qt::StrongFocus);
+        }
     }
 
     void SetDetail(const QString& detail_) {
@@ -430,7 +441,7 @@ public:
     }
 
     QSize sizeHint() const override {
-        return {280, 58};
+        return {280, Spotlight::GameDialogLayout(this).Px(84, 58)};
     }
 
 protected:
@@ -450,15 +461,19 @@ protected:
                                                  ratio));
         const int left = 14 + 18 + 12;
         const int right = width() - 14 - 16 - 12;
-        const int top = (height() - 36) / 2;
-        painter.setFont(Spotlight::Font(14, 600));
+        const Spotlight::GameDialogLayout metrics(this);
+        const int top = (height() - metrics.Px(54, 36)) / 2;
+        painter.setFont(Spotlight::Font(metrics.ButtonText(), 600));
         painter.setPen(Spotlight::Color::Text());
-        painter.drawText(QRect(left, top, right - left, 18), Qt::AlignLeft | Qt::AlignVCenter,
-                         text());
-        painter.setFont(Spotlight::Font(12, 400));
+        painter.drawText(QRect(left, top, right - left, metrics.Px(27, 18)),
+                         Qt::AlignLeft | Qt::AlignVCenter, text());
+        painter.setFont(Spotlight::Font(metrics.Px(20, 12), 400));
         painter.setPen(Spotlight::Color::TextSecondary());
-        painter.drawText(QRect(left, top + 20, right - left, 16), Qt::AlignLeft | Qt::AlignVCenter,
-                         detail);
+        painter.drawText(
+            QRect(left, top + metrics.Px(28, 20), right - left, metrics.Px(26, 16)),
+            Qt::AlignLeft | Qt::AlignVCenter,
+            metrics.active ? painter.fontMetrics().elidedText(detail, Qt::ElideRight, right - left)
+                           : detail);
         painter.drawPixmap(width() - 14 - 16, (height() - 16) / 2,
                            Spotlight::IconPixmap(isChecked() ? u"caret-up" : u"caret-down", 16,
                                                  Spotlight::Color::TextSecondary(), ratio));
@@ -481,7 +496,8 @@ private:
 class PathRow final : public QWidget {
 public:
     PathRow(QStringView icon, QWidget* parent) : QWidget(parent) {
-        setFixedHeight(40);
+        const Spotlight::GameDialogLayout metrics(this);
+        setFixedHeight(metrics.FieldHeight());
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(14, 0, 6, 0);
         layout->setSpacing(10);
@@ -489,7 +505,8 @@ public:
         glyph->setPixmap(Spotlight::IconPixmap(icon, 16, Spotlight::Color::TextSecondary(),
                                                devicePixelRatioF()));
         layout->addWidget(glyph);
-        path = new ElidedLabel(Spotlight::Font(13, 500), QColor(0xff, 0xff, 0xff, 0xb8), this);
+        path = new ElidedLabel(Spotlight::Font(metrics.active ? metrics.Text() : 13, 500),
+                               QColor(0xff, 0xff, 0xff, 0xb8), this);
         layout->addWidget(path, 1);
     }
 
@@ -517,9 +534,17 @@ private:
 
 // A field with its label above it.
 QVBoxLayout* LabeledField(const QString& label, QWidget* field) {
+    const Spotlight::GameDialogLayout metrics(field);
     auto* layout = new QVBoxLayout;
-    layout->setSpacing(8);
-    layout->addWidget(TextLabel(label, 13, 600, Spotlight::Color::TextSecondary()));
+    layout->setSpacing(metrics.active ? metrics.Px(8, 6) : 8);
+    auto* caption =
+        TextLabel(label, metrics.active ? metrics.Text() : 13, 600,
+                  metrics.active ? Spotlight::Color::Text() : Spotlight::Color::TextSecondary());
+    if (metrics.active) {
+        caption->setBuddy(field);
+        field->setMinimumWidth(1);
+    }
+    layout->addWidget(caption);
     layout->addWidget(field);
     return layout;
 }
@@ -572,7 +597,11 @@ QWidget* NoteStrip(const QString& text, QWidget* parent) {
 class CropArea final : public QWidget {
 public:
     CropArea(const QImage& image_, QWidget* parent) : QWidget(parent), image{image_} {
-        const QSize fit = image.size().scaled(472, 300, Qt::KeepAspectRatio);
+        const Spotlight::GameDialogLayout metrics(this);
+        const int side_px =
+            qMin(metrics.content_width - 20, metrics.Px(420, metrics.phone ? 300 : 260));
+        const QSize bounds = metrics.active ? QSize(side_px, side_px) : QSize(472, 300);
+        const QSize fit = image.size().scaled(bounds, Qt::KeepAspectRatio);
         setFixedSize(fit);
         scale = static_cast<double>(fit.width()) / image.width();
         side = std::min(image.width(), image.height());
@@ -677,7 +706,8 @@ public:
     CropDialog(const QImage& image, QWidget* parent)
         : ArchiveCardDialog(tr("Crop icon"), 520, parent) {
         SetHeader(QStringLiteral("crop"),
-                  tr("Drag the square to pick the part that becomes the icon."));
+                  metrics.active ? tr("Move the square with the D-pad. Confirm to adjust zoom.")
+                                 : tr("Drag the square to pick the part that becomes the icon."));
         area = new CropArea(image, card);
         body->addWidget(area, 0, Qt::AlignHCenter);
 
@@ -693,7 +723,14 @@ public:
         out->setToolTip(tr("Zoom out"));
         in->setToolTip(tr("Zoom in"));
         auto* percent = TextLabel(QStringLiteral("100%"), 13, 600, Spotlight::Color::Text());
-        percent->setFixedWidth(44);
+        if (metrics.active) {
+            percent->setFont(Spotlight::Font(metrics.Text(), 600));
+            out->setAccessibleName(out->toolTip());
+            in->setAccessibleName(in->toolTip());
+            area->setAccessibleName(tr("Crop icon"));
+            area->setProperty("controllerPan", true);
+        }
+        percent->setFixedWidth(metrics.Px(72, 44));
         percent->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         connect(zoom, &QSlider::valueChanged, area, [this, percent](int value) {
             area->SetZoom(value);
@@ -838,18 +875,42 @@ void IconDropZone::leaveEvent(QEvent*) {
 }
 
 ArchiveCardDialog::ArchiveCardDialog(const QString& title, int width, QWidget* parent)
-    : Spotlight::Dialog(parent) {
-    setStyleSheet(QString::fromLatin1(CardStyle));
+    : Spotlight::Dialog(parent), metrics(this) {
+    QString style = QString::fromLatin1(CardStyle);
+    if (metrics.active) {
+        SetBigPictureCardWidth(metrics.width);
+        style +=
+            QStringLiteral(
+                "QWidget#archiveCard QLineEdit { font-size: %1px; min-height: %2px; "
+                "border-radius: %3px; padding: 0 %4px; background-color: rgba(255,255,255,20); }"
+                "QWidget#archiveCard QCheckBox, QWidget#archiveCard QRadioButton { font-size: "
+                "%1px; }"
+                "QWidget#archiveCard QProgressBar { min-height: %5px; max-height: %5px; }")
+                .arg(metrics.Text())
+                .arg(metrics.FieldHeight() - 2)
+                .arg(metrics.FieldHeight() / 2)
+                .arg(metrics.Px(21, 14))
+                .arg(metrics.Px(12, 8));
+    }
+    setStyleSheet(style);
     setWindowTitle(title);
     card = new QWidget(this);
     card->setObjectName(QStringLiteral("archiveCard"));
-    card->setFixedWidth(width - 2 * CardPadding);
     body = new QVBoxLayout(card);
     body->setContentsMargins(0, 0, 0, 0);
-    body->setSpacing(14);
+    body->setSpacing(metrics.Gap());
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
-    outer->addWidget(card);
+    if (metrics.active) {
+        outer->setSpacing(metrics.Gap());
+        body->setAlignment(Qt::AlignTop);
+        outer->addWidget(new Spotlight::GameDialogScroll(card, metrics), 1);
+        footer = outer;
+    } else {
+        card->setFixedWidth(width - 2 * CardPadding);
+        outer->addWidget(card);
+        footer = body;
+    }
 }
 
 void ArchiveCardDialog::SetHeader(const QString& icon, const QString& subtitle) {
@@ -884,19 +945,28 @@ Spotlight::PillButton* ArchiveCardDialog::AddButtons(const QString& action,
                                                      QWidget* leading) {
     auto* row = new QHBoxLayout;
     row->setSpacing(10);
-    if (leading != nullptr) {
+    if (metrics.active && leading != nullptr) {
+        body->addWidget(leading);
+    } else if (leading != nullptr) {
         row->addWidget(leading, 1);
-    } else {
+    }
+    if (metrics.active ? !metrics.phone : leading == nullptr) {
         row->addStretch();
     }
     auto* cancel_button = new Spotlight::PillButton(tr("Cancel"), {},
                                                     Spotlight::PillButton::Kind::Control, 40, card);
     action_button = new Spotlight::PillButton(action, action_icon,
                                               Spotlight::PillButton::Kind::Accent, 40, card);
-    row->addWidget(cancel_button);
-    row->addWidget(action_button);
-    body->addSpacing(6);
-    body->addLayout(row);
+    if (metrics.active) {
+        action_button->SetIcon({});
+        metrics.StyleButton(cancel_button, true);
+        metrics.StyleButton(action_button, true);
+    } else {
+        body->addSpacing(6);
+    }
+    row->addWidget(cancel_button, metrics.phone ? 1 : 0);
+    row->addWidget(action_button, metrics.phone ? 1 : 0);
+    footer->addLayout(row);
     connect(cancel_button, &QAbstractButton::clicked, this, &QDialog::reject);
     connect(action_button, &QAbstractButton::clicked, this, &QDialog::accept);
     return action_button;
@@ -905,6 +975,12 @@ Spotlight::PillButton* ArchiveCardDialog::AddButtons(const QString& action,
 void ArchiveCardDialog::keyPressEvent(QKeyEvent* event) {
     if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
         action_button != nullptr) {
+        if (metrics.active) {
+            if (auto* focused = qobject_cast<QAbstractButton*>(focusWidget())) {
+                focused->click();
+                return;
+            }
+        }
         if (action_button->isEnabled()) {
             action_button->click();
         }
@@ -937,6 +1013,9 @@ QCheckBox* ArchiveMessageDialog::AddCheckBox(const QString& text, bool checked) 
         checks = AddSection({});
     }
     auto* box = new QCheckBox(text, card);
+    if (metrics.active) {
+        metrics.WrapCheck(box);
+    }
     box->setChecked(checked);
     checks->addWidget(box);
     return box;
@@ -947,14 +1026,21 @@ QAbstractButton* ArchiveMessageDialog::AddButton(const QString& text, const QStr
     if (buttons == nullptr) {
         buttons = new QHBoxLayout;
         buttons->setSpacing(10);
-        buttons->addStretch();
-        body->addSpacing(4);
-        body->addLayout(buttons);
+        if (metrics.phone) {
+            buttons->setDirection(QBoxLayout::TopToBottom);
+        } else {
+            buttons->addStretch();
+        }
+        if (!metrics.active) {
+            body->addSpacing(4);
+        }
+        footer->addLayout(buttons);
     }
     auto* button = new Spotlight::PillButton(text, icon,
                                              accent ? Spotlight::PillButton::Kind::Accent
                                                     : Spotlight::PillButton::Kind::Control,
                                              40, card);
+    metrics.StyleButton(button, true);
     buttons->addWidget(button);
     if (accent) {
         action_button = button;
@@ -978,6 +1064,26 @@ ArchiveConvertDialog::ArchiveConvertDialog(Format format_, bool offer_other, QWi
     SetHeader(QStringLiteral("archive"),
               tr("Packs this game into one archive. The game itself is not changed."));
     const bool nup = format == Format::Nup;
+    if (metrics.active) {
+        setWindowTitle(tr("Convert to a single file · %1").arg(nup ? tr("NUP") : tr("NX")));
+        auto* nup_choice = new Spotlight::GameDialogChoice(
+            metrics, tr("NUP"), tr("Lichii archive for loose dumps. Fast to load, keeps updates."),
+            card);
+        auto* nx_choice = new Spotlight::GameDialogChoice(
+            metrics, tr("NX"), tr("Compressed archive from a dump, NUP, NSP or XCI."), card);
+        auto* current = nup ? nup_choice : nx_choice;
+        auto* other = nup ? nx_choice : nup_choice;
+        auto* group = new QButtonGroup(this);
+        group->addButton(current);
+        group->addButton(other);
+        current->setChecked(true);
+        current->setFocusPolicy(Qt::NoFocus);
+        other->setEnabled(offer_other);
+        connect(other, &QAbstractButton::clicked, this, [this] { done(OtherFormat); });
+        body->addWidget(nup_choice);
+        body->addWidget(nx_choice);
+        return;
+    }
     auto* formats = new QHBoxLayout;
     formats->setSpacing(12);
     auto* nup_card = new FormatCard(
@@ -1052,12 +1158,15 @@ void ArchiveConvertDialog::AddFiles(const QString& packages_title,
 
     auto* files = new QVBoxLayout;
     files->setSpacing(8);
-    files->addWidget(TextLabel(tr("Files"), 13, 600, Spotlight::Color::TextSecondary()));
+    if (!metrics.active) {
+        files->addWidget(TextLabel(tr("Files"), 13, 600, Spotlight::Color::TextSecondary()));
+    }
     const auto add_file_row = [&](const QString& label, QWidget* field) {
         auto* row = new QHBoxLayout;
         row->setSpacing(10);
-        auto* text = TextLabel(label, 12, 600, Spotlight::Color::TextMuted());
-        text->setFixedWidth(40);
+        auto* text = TextLabel(label, metrics.active ? metrics.Text() : 12, 600,
+                               Spotlight::Color::TextMuted());
+        text->setFixedWidth(metrics.active ? metrics.content_width * 38 / 100 : 40);
         row->addWidget(text);
         row->addWidget(field, 1);
         files->addLayout(row);
@@ -1067,16 +1176,27 @@ void ArchiveConvertDialog::AddFiles(const QString& packages_title,
     auto* to = new PathRow(u"file", card);
     auto* change = new FlatButton(tr("Change…"), {}, true, 28, card);
     connect(change, &QAbstractButton::clicked, this, &ArchiveConvertDialog::ChooseTarget);
-    to->AddButton(change);
     target = to;
     add_file_row(tr("From"), from);
     add_file_row(tr("To"), to);
+    if (metrics.active) {
+        files->addWidget(change, 0, Qt::AlignLeft);
+    } else {
+        to->AddButton(change);
+    }
     space_label = Hint({});
+    if (metrics.active) {
+        space_label->setFont(Spotlight::Font(metrics.ButtonText(), 400));
+    }
     if (offer_delete) {
         auto* space_row = new QHBoxLayout;
         space_row->setSpacing(10);
         space_row->addWidget(space_label, 1);
         delete_sources = new QCheckBox(tr("Delete the original files while packing"), card);
+        if (metrics.active) {
+            space_row->setDirection(QBoxLayout::TopToBottom);
+            metrics.WrapCheck(delete_sources);
+        }
         delete_sources->setToolTip(
             tr("Deletes each loose file once it is in the archive. This cannot be undone."));
         connect(delete_sources, &QAbstractButton::toggled, this,
@@ -1108,7 +1228,7 @@ std::vector<bool> ArchiveConvertDialog::IncludedPackages() const {
 void ArchiveConvertDialog::ChooseTarget() {
     const bool nup = format == Format::Nup;
     const QString extension = nup ? QStringLiteral(".nup") : QStringLiteral(".nx");
-    QString chosen = QFileDialog::getSaveFileName(
+    QString chosen = QtCommon::FilePicker::ChooseSaveFile(
         this, nup ? tr("Save the NUP as") : tr("Save the NX archive as"), ToQString(archive),
         nup ? tr("NUP archive (*.nup)") : tr("NX archive (*.nx)"));
     if (chosen.isEmpty()) {
@@ -1157,31 +1277,44 @@ NupConvertDialog::NupConvertDialog(NupConvertSummary summary_, QWidget* parent)
     : ArchiveConvertDialog(Format::Nup, summary_.offer_nx, parent), summary{std::move(summary_)} {
     const auto& detected = summary.detected;
     auto* details = new QHBoxLayout;
-    details->setSpacing(22);
+    details->setSpacing(metrics.active ? metrics.Gap() : 22);
+    if (metrics.active) {
+        details->setDirection(QBoxLayout::TopToBottom);
+        SetSubtitle(QString::fromStdString(detected.title_name));
+    }
 
     auto* column = new QVBoxLayout;
     column->setSpacing(12);
-    icon_preview = new IconDropZone(ColumnWidth, card);
+    const int edge = metrics.active ? metrics.Px(150, 96) : ColumnWidth;
+    icon_preview = new IconDropZone(edge, card);
     connect(icon_preview, &IconDropZone::Clicked, this, &NupConvertDialog::ChooseIcon);
     connect(icon_preview, &IconDropZone::FileDropped, this, &NupConvertDialog::SetIconFromFile);
     recrop = new Spotlight::CircleButton(QStringLiteral("crop"), 34, icon_preview);
     recrop->setToolTip(tr("Crop again"));
-    recrop->move(ColumnWidth - 42, ColumnWidth - 42);
+    recrop->move(edge - 42, edge - 42);
     connect(recrop, &QAbstractButton::clicked, this, &NupConvertDialog::Recrop);
     icon_caption = Caption(card);
-    icon_caption->setFixedWidth(ColumnWidth);
     auto* choose = new FlatButton(tr("Choose image…"), QStringLiteral("image"), true, 34, card);
-    choose->setFixedWidth(ColumnWidth);
     connect(choose, &QAbstractButton::clicked, this, &NupConvertDialog::ChooseIcon);
     reset_icon = new FlatButton(tr("Use the game's icon"),
                                 QStringLiteral("arrow-counter-clockwise"), false, 30, card);
     connect(reset_icon, &QAbstractButton::clicked, this, &NupConvertDialog::ResetIcon);
-    column->addWidget(icon_preview);
+    if (metrics.active) {
+        auto* icon_row = new QHBoxLayout;
+        icon_row->setSpacing(metrics.Gap());
+        icon_row->addWidget(icon_preview);
+        icon_row->addLayout(column, 1);
+        details->addLayout(icon_row);
+    } else {
+        icon_caption->setFixedWidth(ColumnWidth);
+        choose->setFixedWidth(ColumnWidth);
+        column->addWidget(icon_preview);
+        details->addLayout(column);
+    }
     column->addWidget(icon_caption);
-    column->addWidget(choose);
+    column->addWidget(choose, 0, metrics.active ? Qt::AlignLeft : Qt::Alignment{});
     column->addWidget(reset_icon, 0, Qt::AlignHCenter);
     column->addStretch();
-    details->addLayout(column);
 
     auto* fields = new QVBoxLayout;
     fields->setSpacing(12);
@@ -1191,8 +1324,16 @@ NupConvertDialog::NupConvertDialog(NupConvertSummary summary_, QWidget* parent)
     publisher_edit = new QLineEdit(QString::fromStdString(detected.publisher), card);
     publisher_edit->setPlaceholderText(tr("Publisher"));
     publisher_edit->setClearButtonEnabled(true);
-    fields->addLayout(LabeledField(tr("Name"), name_edit));
-    fields->addLayout(LabeledField(tr("Publisher"), publisher_edit));
+    if (metrics.active) {
+        auto* identity = new QHBoxLayout;
+        identity->setSpacing(metrics.Gap());
+        identity->addLayout(LabeledField(tr("Name"), name_edit), 1);
+        identity->addLayout(LabeledField(tr("Publisher"), publisher_edit), 1);
+        fields->addLayout(identity);
+    } else {
+        fields->addLayout(LabeledField(tr("Name"), name_edit));
+        fields->addLayout(LabeledField(tr("Publisher"), publisher_edit));
+    }
 
     auto* version = new QVBoxLayout;
     version->setSpacing(10);
@@ -1220,10 +1361,14 @@ NupConvertDialog::NupConvertDialog(NupConvertSummary summary_, QWidget* parent)
     manual_version->setFont(Spotlight::Font(14, 600));
     version_edit = new QLineEdit(card);
     version_edit->setPlaceholderText(tr("e.g. 1.2.0"));
-    version_edit->setFixedWidth(160);
+    if (!metrics.active) {
+        version_edit->setFixedWidth(160);
+    }
     manual_row->addWidget(manual_version);
     manual_row->addWidget(version_edit);
-    manual_row->addStretch();
+    if (!metrics.active) {
+        manual_row->addStretch();
+    }
     version->addLayout(manual_row);
     auto* version_group = new QButtonGroup(this);
     version_group->addButton(auto_version);
@@ -1233,7 +1378,10 @@ NupConvertDialog::NupConvertDialog(NupConvertSummary summary_, QWidget* parent)
             [this] { manual_version->setChecked(true); });
     auto* version_field = new QVBoxLayout;
     version_field->setSpacing(8);
-    version_field->addWidget(TextLabel(tr("Version"), 13, 600, Spotlight::Color::TextSecondary()));
+    if (!metrics.active) {
+        version_field->addWidget(
+            TextLabel(tr("Version"), 13, 600, Spotlight::Color::TextSecondary()));
+    }
     version_field->addLayout(version);
     fields->addLayout(version_field);
     fields->addStretch();
@@ -1279,7 +1427,7 @@ QPixmap NupConvertDialog::CurrentIcon() const {
 }
 
 void NupConvertDialog::ChooseIcon() {
-    const auto path = QFileDialog::getOpenFileName(
+    const auto path = QtCommon::FilePicker::ChooseOpenFile(
         this, tr("Choose Icon"), {}, tr("Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"));
     if (!path.isEmpty()) {
         SetIconFromFile(path);
@@ -1351,43 +1499,69 @@ ArchiveEditDialog::ArchiveEditDialog(Format format_, const std::filesystem::path
               tr("Saved into %1, so every app that reads the file shows them.")
                   .arg(ToQString(archive.filename())));
     auto* details = new QHBoxLayout;
-    details->setSpacing(22);
+    details->setSpacing(metrics.active ? metrics.Gap() : 22);
+    if (metrics.active) {
+        setWindowTitle(tr("Title and icon · %1").arg(nup ? tr("NUP") : tr("NX")));
+        details->setDirection(QBoxLayout::TopToBottom);
+    }
 
     auto* column = new QVBoxLayout;
     column->setSpacing(12);
-    icon_preview = new IconDropZone(ColumnWidth, card);
+    const int edge = metrics.active ? metrics.Px(150, 96) : ColumnWidth;
+    icon_preview = new IconDropZone(edge, card);
     connect(icon_preview, &IconDropZone::Clicked, this, &ArchiveEditDialog::ChooseIcon);
     connect(icon_preview, &IconDropZone::FileDropped, this, &ArchiveEditDialog::SetIconFromFile);
     recrop = new Spotlight::CircleButton(QStringLiteral("crop"), 34, icon_preview);
     recrop->setToolTip(tr("Crop again"));
-    recrop->move(ColumnWidth - 42, ColumnWidth - 42);
+    recrop->move(edge - 42, edge - 42);
     connect(recrop, &QAbstractButton::clicked, this, &ArchiveEditDialog::Recrop);
     icon_hint = Caption(card);
-    icon_hint->setFixedWidth(ColumnWidth);
     auto* choose = new FlatButton(tr("Choose image…"), QStringLiteral("image"), true, 34, card);
-    choose->setFixedWidth(ColumnWidth);
     connect(choose, &QAbstractButton::clicked, this, &ArchiveEditDialog::ChooseIcon);
     find_icon =
         new FlatButton(tr("Find online…"), QStringLiteral("magnifying-glass"), true, 34, card);
-    find_icon->setFixedWidth(ColumnWidth);
     connect(find_icon, &QAbstractButton::clicked, this, &ArchiveEditDialog::FindIcon);
     restore_icon = new FlatButton(tr("Restore"), QStringLiteral("arrow-counter-clockwise"), false,
                                   30, card);
     connect(restore_icon, &QAbstractButton::clicked, this, &ArchiveEditDialog::RestoreIcon);
     clear_icon = new FlatButton(tr("Remove"), QStringLiteral("trash"), false, 30, card);
     connect(clear_icon, &QAbstractButton::clicked, this, &ArchiveEditDialog::ClearIcon);
-    auto* small = new QHBoxLayout;
-    small->setSpacing(4);
-    small->addWidget(restore_icon);
-    small->addWidget(clear_icon);
-    small->addStretch();
-    column->addWidget(icon_preview);
-    column->addWidget(icon_hint);
-    column->addWidget(choose);
-    column->addWidget(find_icon);
-    column->addLayout(small);
-    column->addStretch();
-    details->addLayout(column);
+    if (metrics.active) {
+        auto* icon_row = new QHBoxLayout;
+        icon_row->setSpacing(metrics.Gap());
+        auto* thumbnail = new QVBoxLayout;
+        thumbnail->addWidget(icon_preview);
+        thumbnail->addWidget(icon_hint);
+        icon_hint->setFixedWidth(edge);
+        thumbnail->addStretch();
+        icon_row->addLayout(thumbnail);
+        column->setSpacing(metrics.Px(8, 6));
+        for (QAbstractButton* control :
+             {static_cast<QAbstractButton*>(choose), find_icon, restore_icon, clear_icon}) {
+            control->setFixedHeight(metrics.Px(46, metrics.phone ? 34 : 32));
+            column->addWidget(control);
+        }
+        column->addStretch();
+        icon_row->addLayout(column);
+        icon_row->addStretch();
+        details->addLayout(icon_row);
+    } else {
+        icon_hint->setFixedWidth(ColumnWidth);
+        choose->setFixedWidth(ColumnWidth);
+        find_icon->setFixedWidth(ColumnWidth);
+        auto* small = new QHBoxLayout;
+        small->setSpacing(4);
+        small->addWidget(restore_icon);
+        small->addWidget(clear_icon);
+        small->addStretch();
+        column->addWidget(icon_preview);
+        column->addWidget(icon_hint);
+        column->addWidget(choose);
+        column->addWidget(find_icon);
+        column->addLayout(small);
+        column->addStretch();
+        details->addLayout(column);
+    }
 
     icon_search = new IconSearch(this);
     connect(icon_search, &IconSearch::RunningChanged, this, [this](bool running) {
@@ -1402,24 +1576,34 @@ ArchiveEditDialog::ArchiveEditDialog(Format format_, const std::filesystem::path
     name_edit->setObjectName(QStringLiteral("nupEditName"));
     name_edit->setPlaceholderText(tr("Game name"));
     name_edit->setClearButtonEnabled(true);
-    fields->addLayout(LabeledField(tr("Name"), name_edit));
     publisher_edit = new QLineEdit(QString::fromStdString(current.publisher), card);
     publisher_edit->setObjectName(QStringLiteral("nupEditPublisher"));
     publisher_edit->setPlaceholderText(tr("Publisher"));
     publisher_edit->setClearButtonEnabled(true);
-    fields->addLayout(LabeledField(tr("Publisher"), publisher_edit));
+    if (metrics.active && !metrics.phone) {
+        auto* identity = new QHBoxLayout;
+        identity->setSpacing(metrics.Gap());
+        identity->addLayout(LabeledField(tr("Name"), name_edit), 1);
+        identity->addLayout(LabeledField(tr("Publisher"), publisher_edit), 1);
+        fields->addLayout(identity);
+    } else {
+        fields->addLayout(LabeledField(tr("Name"), name_edit));
+        fields->addLayout(LabeledField(tr("Publisher"), publisher_edit));
+    }
 
     auto* pair = new QHBoxLayout;
     pair->setSpacing(14);
     if (nup) {
         version_edit = new QLineEdit(QString::fromStdString(current.display_version), card);
         version_edit->setPlaceholderText(tr("e.g. 1.2.0"));
-        version_edit->setFixedWidth(150);
+        if (!metrics.active) {
+            version_edit->setFixedWidth(150);
+        }
         pair->addLayout(LabeledField(tr("Version"), version_edit));
     } else {
         auto* size_button = new FlatButton(tr("256 × 256"), {}, true, 34, card);
         size_button->SetCaret(true);
-        size_button->setFixedWidth(160);
+        size_button->setFixedWidth(metrics.Px(210, 160));
         size_button->setToolTip(tr("Pixels per side of the icon stored in the archive"));
         auto* menu = new Spotlight::Menu(size_button);
         for (int index = 0; index < 3; ++index) {
@@ -1435,18 +1619,15 @@ ArchiveEditDialog::ArchiveEditDialog(Format format_, const std::filesystem::path
         });
         pair->addLayout(LabeledField(tr("Icon size"), size_button));
     }
-    pair->addStretch();
+    if (!metrics.active || !nup) {
+        pair->addStretch();
+    }
     fields->addLayout(pair);
 
     if (nup) {
         auto* languages = new DisclosureRow(QStringLiteral("translate"),
                                             tr("Names in other languages"), card);
         fields->addWidget(languages);
-        auto* scroll = new QScrollArea(card);
-        localized_panel = scroll;
-        scroll->setWidgetResizable(true);
-        scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setFixedHeight(200);
         auto* inner = new QWidget;
         auto* inner_layout = new QVBoxLayout(inner);
         inner_layout->setContentsMargins(0, 0, 8, 0);
@@ -1461,18 +1642,33 @@ ArchiveEditDialog::ArchiveEditDialog(Format format_, const std::filesystem::path
             }
             auto* row = new QHBoxLayout;
             auto* label = TextLabel(tr(language.name), 12, 500, Spotlight::Color::TextMuted());
-            label->setFixedWidth(150);
+            if (metrics.phone) {
+                row->setDirection(QBoxLayout::TopToBottom);
+            } else {
+                label->setFixedWidth(metrics.Px(250, 150));
+            }
             row->addWidget(label);
             row->addWidget(field, 1);
             inner_layout->addLayout(row);
             localized_edits.emplace_back(language.tag, field);
         }
-        scroll->setWidget(inner);
+        if (metrics.active) {
+            localized_panel = inner;
+        } else {
+            auto* scroll = new QScrollArea(card);
+            scroll->setWidgetResizable(true);
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setFixedHeight(200);
+            scroll->setWidget(inner);
+            localized_panel = scroll;
+        }
         fields->addWidget(localized_panel);
         localized_panel->setVisible(false);
         connect(languages, &QAbstractButton::toggled, this, [this](bool shown) {
             localized_panel->setVisible(shown);
-            adjustSize();
+            if (!metrics.active) {
+                adjustSize();
+            }
         });
         const auto update_languages = [this, languages] {
             const QString fallback = name_edit->text().trimmed();
@@ -1498,7 +1694,8 @@ ArchiveEditDialog::ArchiveEditDialog(Format format_, const std::filesystem::path
                                  "Lichii-only artwork lives in Game settings → Artwork."),
                               card));
     AddButtons(tr("Save to file"), QStringLiteral("floppy-disk"),
-               FileBadge(nup ? tr("NUP") : tr("NX"), ToQString(archive), card));
+               metrics.active ? nullptr
+                              : FileBadge(nup ? tr("NUP") : tr("NX"), ToQString(archive), card));
     UpdateIconPreview();
     name_edit->setFocus();
 }
@@ -1557,7 +1754,7 @@ QPixmap ArchiveEditDialog::CurrentIcon() const {
 }
 
 void ArchiveEditDialog::ChooseIcon() {
-    const auto path = QFileDialog::getOpenFileName(
+    const auto path = QtCommon::FilePicker::ChooseOpenFile(
         this, tr("Choose Icon"), {}, tr("Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"));
     if (!path.isEmpty()) {
         SetIconFromFile(path);
@@ -1681,6 +1878,9 @@ NupProgressDialog::NupProgressDialog(const QString& operation, const QString& ti
         game->addWidget(icon_label);
     }
     auto* name = TextLabel(title.isEmpty() ? operation : title, 16, 600, Spotlight::Color::Text());
+    if (metrics.active) {
+        name->setFont(Spotlight::Font(metrics.ButtonText(), 600));
+    }
     name->setWordWrap(true);
     game->addWidget(name, 1);
     body->addLayout(game);
@@ -1702,6 +1902,17 @@ NupProgressDialog::NupProgressDialog(const QString& operation, const QString& ti
     bottom->setSpacing(6);
     details = TextLabel(tr("Preparing…"), 12, 400, Spotlight::Color::TextSecondary());
     remaining = TextLabel({}, 12, 600, QColor(0xff, 0xff, 0xff, 0xb8));
+    if (metrics.active) {
+        status->setFont(Spotlight::Font(metrics.ButtonText(), 600));
+        percent->setFont(Spotlight::Font(metrics.ButtonText(), 600));
+        details->setFont(Spotlight::Font(metrics.Text(), 400));
+        remaining->setFont(Spotlight::Font(metrics.Text(), 600));
+        status->setWordWrap(true);
+        details->setWordWrap(true);
+        if (metrics.phone) {
+            bottom->setDirection(QBoxLayout::TopToBottom);
+        }
+    }
     bottom->addWidget(details, 1);
     bottom->addWidget(remaining);
     progress->addLayout(bottom);
@@ -1712,10 +1923,15 @@ NupProgressDialog::NupProgressDialog(const QString& operation, const QString& ti
     cancel = new Spotlight::PillButton(tr("Cancel"), {}, Spotlight::PillButton::Kind::Control, 40,
                                        card);
     cancel->SetForegroundColor(Spotlight::Color::AccentLight());
+    metrics.StyleButton(cancel, true);
     connect(cancel, &QAbstractButton::clicked, this, &NupProgressDialog::CancelRequested);
     row->addWidget(cancel);
-    body->addSpacing(6);
-    body->addLayout(row);
+    if (metrics.active) {
+        cancel->setFocus(Qt::TabFocusReason);
+    } else {
+        body->addSpacing(6);
+    }
+    footer->addLayout(row);
     timer.start();
 }
 
@@ -1832,8 +2048,18 @@ ArchiveContentsDialog::ArchiveContentsDialog(const QString& archive_name, u64 ar
         row->addWidget(tile);
         auto* texts = new QVBoxLayout;
         texts->setSpacing(2);
-        texts->addWidget(TextLabel(entry.title, 14, 600, Spotlight::Color::Text()));
-        texts->addWidget(TextLabel(entry.detail, 12, 400, Spotlight::Color::TextSecondary()));
+        auto* title = TextLabel(entry.title, metrics.ButtonText(), 600, Spotlight::Color::Text());
+        auto* detail = TextLabel(entry.detail, metrics.active ? metrics.Text() : 12, 400,
+                                 Spotlight::Color::TextSecondary());
+        if (metrics.active) {
+            for (auto* label : {title, detail}) {
+                label->setTextFormat(Qt::PlainText);
+                label->setWordWrap(true);
+                label->setMinimumWidth(1);
+            }
+        }
+        texts->addWidget(title);
+        texts->addWidget(detail);
         row->addLayout(texts, 1);
         if (entry.kind == Kind::Base) {
             auto* badge = new Box(Spotlight::Color::Fill(), Qt::transparent, 11, list);
@@ -1843,7 +2069,8 @@ ArchiveContentsDialog::ArchiveContentsDialog(const QString& archive_name, u64 ar
             badge->setFixedHeight(22);
             row->addWidget(badge);
         } else {
-            auto* remove = new Spotlight::CircleButton(QStringLiteral("trash"), 30, list);
+            auto* remove = new Spotlight::CircleButton(
+                QStringLiteral("trash"), metrics.active ? metrics.Px(48, 40) : 30, list);
             remove->setToolTip(tr("Remove from the archive"));
             remove->setAccessibleName(tr("Remove %1").arg(entry.title));
             connect(remove, &QAbstractButton::clicked, this, [this, i] {
@@ -1858,6 +2085,9 @@ ArchiveContentsDialog::ArchiveContentsDialog(const QString& archive_name, u64 ar
     body->addWidget(list);
 
     auto* adds = new QHBoxLayout;
+    if (metrics.phone) {
+        adds->setDirection(QBoxLayout::TopToBottom);
+    }
     adds->setSpacing(10);
     auto* add_folder =
         new FlatButton(tr("Add update folder…"), QStringLiteral("folder-open"), true, 34, card);
@@ -1875,7 +2105,9 @@ ArchiveContentsDialog::ArchiveContentsDialog(const QString& archive_name, u64 ar
         });
         adds->addWidget(add_files);
     }
-    adds->addStretch();
+    if (!metrics.phone) {
+        adds->addStretch();
+    }
     body->addLayout(adds);
 
     auto* note = new Box(QColor(0xff, 0xff, 0xff, 0x08), Spotlight::Color::StrokeSubtle(),
@@ -1890,17 +2122,27 @@ ArchiveContentsDialog::ArchiveContentsDialog(const QString& archive_name, u64 ar
         tr("Changes rewrite the archive in place. Close the game first if it is running."), 13,
         400, QColor(0xff, 0xff, 0xff, 0xb8));
     note_text->setWordWrap(true);
+    if (metrics.active) {
+        note_text->setFont(Spotlight::Font(metrics.Text(), 400));
+    }
     note_layout->addWidget(note_text, 1);
     body->addWidget(note);
 
-    auto* footer = new QHBoxLayout;
-    footer->addStretch();
+    auto* actions = new QHBoxLayout;
+    if (!metrics.phone) {
+        actions->addStretch();
+    }
     action_button = new Spotlight::PillButton(tr("Done"), {}, Spotlight::PillButton::Kind::Accent,
                                               40, card);
     connect(action_button, &QAbstractButton::clicked, this, &QDialog::accept);
-    footer->addWidget(action_button);
-    body->addSpacing(6);
-    body->addLayout(footer);
+    actions->addWidget(action_button);
+    if (metrics.active) {
+        metrics.StyleButton(action_button, true);
+        action_button->setFocus(Qt::TabFocusReason);
+    } else {
+        body->addSpacing(6);
+    }
+    footer->addLayout(actions);
 }
 
 NupExtractDialog::NupExtractDialog(const std::filesystem::path& archive_,
@@ -1926,17 +2168,27 @@ NupExtractDialog::NupExtractDialog(const std::filesystem::path& archive_,
     auto* texts = new QVBoxLayout;
     texts->setSpacing(2);
     const QString name = QString::fromStdString(probed.title_name).trimmed();
-    texts->addWidget(TextLabel(name.isEmpty() ? ToQString(archive.stem()) : name, 15, 600,
-                               Spotlight::Color::Text()));
-    texts->addWidget(TextLabel(tr("%1 · %2").arg(ToQString(archive.filename()), HumanSize(needed)),
-                               13, 400, Spotlight::Color::TextSecondary()));
+    auto* title =
+        TextLabel(name.isEmpty() ? ToQString(archive.stem()) : name,
+                  metrics.active ? metrics.ButtonText() : 15, 600, Spotlight::Color::Text());
+    auto* file =
+        TextLabel(tr("%1 · %2").arg(ToQString(archive.filename()), HumanSize(needed)),
+                  metrics.active ? metrics.Text() : 13, 400, Spotlight::Color::TextSecondary());
+    for (auto* label : {title, file}) {
+        if (metrics.active) {
+            label->setTextFormat(Qt::PlainText);
+            label->setWordWrap(true);
+            label->setMinimumWidth(1);
+        }
+        texts->addWidget(label);
+    }
     game->addLayout(texts, 1);
     body->addLayout(game);
 
     auto* destination = new QVBoxLayout;
     destination->setSpacing(10);
-    destination->addWidget(
-        TextLabel(tr("Destination"), 13, 600, Spotlight::Color::TextSecondary()));
+    destination->addWidget(TextLabel(tr("Destination"), metrics.active ? metrics.Text() : 13, 600,
+                                     Spotlight::Color::TextSecondary()));
     auto* row = new QHBoxLayout;
     row->setSpacing(10);
     auto* path = new PathRow(u"folder", card);
@@ -1944,9 +2196,18 @@ NupExtractDialog::NupExtractDialog(const std::filesystem::path& archive_,
     auto* browse = new FlatButton(tr("Browse…"), {}, true, 40, card);
     connect(browse, &QAbstractButton::clicked, this, &NupExtractDialog::ChooseTarget);
     row->addWidget(path, 1);
-    row->addWidget(browse);
+    if (metrics.active) {
+        row->setDirection(QBoxLayout::TopToBottom);
+        row->addWidget(browse, 0, Qt::AlignLeft);
+        browse->setFocus(Qt::TabFocusReason);
+    } else {
+        row->addWidget(browse);
+    }
     destination->addLayout(row);
     space_label = Hint({});
+    if (metrics.active) {
+        space_label->setFont(Spotlight::Font(metrics.Text(), 400));
+    }
     destination->addWidget(space_label);
     body->addLayout(destination);
     AddButtons(tr("Extract"), QStringLiteral("download-simple"));
@@ -1958,7 +2219,8 @@ std::filesystem::path NupExtractDialog::Target() const {
 }
 
 void NupExtractDialog::ChooseTarget() {
-    const QString chosen = QFileDialog::getSaveFileName(this, tr("Extract to"), ToQString(target));
+    const QString chosen =
+        QtCommon::FilePicker::ChooseSaveFile(this, tr("Extract to"), ToQString(target));
     if (chosen.isEmpty()) {
         return;
     }

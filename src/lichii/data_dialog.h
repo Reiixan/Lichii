@@ -60,9 +60,11 @@ private:
     QColor m_tint;
     bool m_divider;
     QLabel* m_size;
-    QWidget* m_bar;
+    QWidget* m_bar{};
+    QString m_description;
     std::optional<u64> m_bytes;
     u64 m_total = 0;
 
     std::optional<std::string> selectProfile();
+    void SetSizeText(const QString& text);
 };

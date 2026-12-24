@@ -7,7 +7,9 @@
 
 #include "common/settings.h"
 #include "ui_configure_mouse_panning.h"
+#include "lichii/configuration/configure_input_stepper.h"
 #include "lichii/configuration/configure_mouse_panning.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 
 ConfigureMousePanning::ConfigureMousePanning(QWidget* parent,
@@ -20,6 +22,20 @@ ConfigureMousePanning::ConfigureMousePanning(QWidget* parent,
     SetSubtitle(tr("Move the camera with the mouse"));
     SetConfiguration(right_stick_deadzone, right_stick_range);
     ConnectEvents();
+    if (Spotlight::IsBigPictureActive()) {
+        using ConfigurationShared::UseInputStepper;
+        UseInputStepper(ui->x_sensitivityRow, ui->x_sensitivity_label, ui->x_sensitivity,
+                        ui->x_sensitivity_value);
+        UseInputStepper(ui->y_sensitivityRow, ui->y_sensitivity_label, ui->y_sensitivity,
+                        ui->y_sensitivity_value);
+        UseInputStepper(ui->deadzone_counterweightRow, ui->deadzone_counterweight_label,
+                        ui->deadzone_counterweight, ui->deadzone_counterweight_value);
+        UseInputStepper(ui->decay_strengthRow, ui->decay_strength_label, ui->decay_strength,
+                        ui->decay_strength_value);
+        UseInputStepper(ui->min_decayRow, ui->min_decay_label, ui->min_decay, ui->min_decay_value);
+        ui->enable->setAccessibleName(ui->enableLabel->text());
+        ui->warning_label->setWordWrap(true);
+    }
 }
 
 ConfigureMousePanning::~ConfigureMousePanning() = default;

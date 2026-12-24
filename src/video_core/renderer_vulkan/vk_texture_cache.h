@@ -262,6 +262,19 @@ public:
                                      std::span<const VideoCommon::SwizzleParameters>,
                                      std::span<const u32> layers);
 
+    /// Copies an existing GPU-modified texture image into a compute storage buffer before a
+    /// dispatch so untouched pixels are preserved when the dispatch performs partial or sparse
+    /// writes.
+    [[nodiscard]] bool CopyImageToBufferForCompute(Image& image, VkBuffer dst_buffer,
+                                                   VkDeviceSize dst_offset,
+                                                   VkDeviceSize dst_size);
+
+    /// Copies a compute shader's raw storage-buffer write directly into an overlapping texture
+    /// image on the GPU (unswizzling block-linear 2D images or copying pitch-linear ones).
+    [[nodiscard]] bool CopyBufferToImageFromCompute(Image& image, VkBuffer src_buffer,
+                                                    VkDeviceSize src_offset,
+                                                    VkDeviceSize src_size);
+
     void InsertUploadMemoryBarrier() {}
 
     void TransitionImageLayout(Image& image);
@@ -354,11 +367,20 @@ public:
     DescriptorPool& descriptor_pool;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 
+    // Render-sized motion scratch, shared by DLSS and FSR 3.1.
+    struct ReducedMotion {
+        vk::Image image;
+        vk::ImageView view;
+        std::array<u32, 2> size{};
+    } reduced_motion;
+    bool ReduceMotion(ImageView& motion, std::array<u32, 2> size);
+
     /// FSR 3.1 in place of a DLSS evaluation (TemporalUpscale), created on first use.
     bool UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale, bool preserve_native);
+                         std::array<f32, 2> motion_scale, bool preserve_native,
+                         bool output_motion);
     std::unique_ptr<Fsr3Upscaler> fsr3_upscaler;
     bool fsr3_unsupported{};
     /// The backend that last drew a DLSS replacement and why, so each change is logged once.
@@ -385,7 +407,8 @@ public:
     bool UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageView& input_color,
                          ImageView& motion_vectors, ImageView& depth,
                          std::array<u32, 2> render_size, std::array<f32, 2> jitter,
-                         std::array<f32, 2> motion_scale, bool reset, bool preserve_native);
+                         std::array<f32, 2> motion_scale, bool reset, bool preserve_native,
+                         bool output_motion);
     std::unique_ptr<StreamlineDlssUpscaler> dlss_upscaler;
     bool dlss_unsupported{};
 #endif
@@ -440,6 +463,8 @@ public:
         u64 peak_resident{};
     } astc_transcode_meter;
 
+    std::optional<BlockLinearUnswizzle2DPass> bl2d_unswizzle_pass;
+    std::optional<BlockLinearSwizzle2DPass> bl2d_swizzle_pass;
     std::optional<BlockLinearUnswizzle3DPass> bl3d_unswizzle_pass;
     const Settings::ResolutionScalingInfo& resolution;
     std::array<std::vector<VkFormat>, VideoCore::Surface::MaxPixelFormat> view_formats;
@@ -631,6 +656,11 @@ public:
         return misses_attachment;
     }
 
+    /// Its render pass resolves the MSAA color attachments (tilers).
+    [[nodiscard]] bool ResolvesColor() const noexcept {
+        return render_pass_key.resolve_color;
+    }
+
     [[nodiscard]] bool DiscardsMsaaColor() const noexcept {
         return discard_msaa_color;
     }
@@ -781,6 +811,9 @@ public:
     }
 
     VkImageView StorageImageView(s32 level) noexcept;
+
+    /// A 2D-array storage view of `original_image` reinterpreted as a raw unsigned integer format.
+    VkImageView RawStorageImageView(s32 level, VkFormat format) noexcept;
 
     /// A storage view of one layer of a host level (decoding only some layers of an array).
     VkImageView StorageImageLayerView(s32 level, u32 layer);
@@ -945,6 +978,7 @@ private:
     vk::Image Image::*current_image{};
 
     std::vector<vk::ImageView> storage_image_views;
+    std::vector<vk::ImageView> raw_storage_image_views;
     std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
     VkImageAspectFlags aspect_mask = 0;
     bool initialized = false;

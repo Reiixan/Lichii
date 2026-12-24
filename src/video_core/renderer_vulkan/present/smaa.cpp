@@ -36,7 +36,7 @@ SMAA::SMAA(const Device& device, MemoryAllocator& allocator, size_t image_count,
     CreateShaders(device);
     CreateDescriptorPool(device);
     CreateDescriptorSetLayouts(device);
-    CreateDescriptorSets(device);
+    CreateDescriptorSets();
     CreatePipelineLayouts(device);
     CreatePipelines(device);
 }
@@ -134,7 +134,7 @@ void SMAA::CreateDescriptorSetLayouts(const Device& device) {
                                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
 }
 
-void SMAA::CreateDescriptorSets(const Device& device) {
+void SMAA::CreateDescriptorSets() {
     std::vector<VkDescriptorSetLayout> layouts(m_descriptor_set_layouts.size());
     std::ranges::transform(m_descriptor_set_layouts, layouts.begin(),
                            [](auto& layout) { return *layout; });

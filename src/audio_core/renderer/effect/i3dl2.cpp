@@ -87,7 +87,7 @@ void I3dl2ReverbInfo::UpdateResultState(EffectResultState& cpu_state,
                                         EffectResultState& dsp_state) {}
 
 CpuAddr I3dl2ReverbInfo::GetWorkbuffer(s32 index) {
-    return GetSingleBuffer(index);
+    return GetSingleBuffer();
 }
 
 } // namespace AudioCore::Renderer

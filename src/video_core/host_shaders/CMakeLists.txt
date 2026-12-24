@@ -13,6 +13,8 @@ set(BCN_ENCODE_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/bcn_encode.glsl)
 
 set(GLSL_INCLUDES
     fidelityfx_fsr.frag
+    present_scaleforce.frag
+    smaa.glsl
     ${FIDELITYFX_FILES}
     ${ASTC_DECODE_INCLUDE}
     ${BCN_ENCODE_INCLUDE}
@@ -53,16 +55,6 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/full_screen_triangle.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/fxaa.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/fxaa.vert
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_convert_s8d24.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_copy_bc4.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_fidelityfx_fsr.frag
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_fidelityfx_fsr_easu.frag
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_fidelityfx_fsr_rcas.frag
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_lmem_warmup.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_present.frag
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_present.vert
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_present_scaleforce.frag
-    ${CMAKE_CURRENT_SOURCE_DIR}/opengl_smaa.glsl
     ${CMAKE_CURRENT_SOURCE_DIR}/pitch_unswizzle.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/present_area.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/present_bicubic.frag
@@ -86,6 +78,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/temporal_sharpen.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/temporal_upscale.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_blit_depth_stencil.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_block_linear_swizzle_2d.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_pack.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_color_clear.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_color_clear.vert
@@ -144,9 +137,6 @@ set(SHADER_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/include)
 set(SHADER_DIR ${SHADER_INCLUDE}/video_core/host_shaders)
 set(HOST_SHADERS_INCLUDE ${SHADER_INCLUDE} PARENT_SCOPE)
 
-set(INPUT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/source_shader.h.in)
-set(HEADER_GENERATOR ${CMAKE_CURRENT_SOURCE_DIR}/StringShaderHeader.cmake)
-
 # Check if `--quiet` is available on host's glslangValidator version
 # glslangValidator prints to STDERR iff an unrecognized flag is passed to it
 execute_process(
@@ -167,59 +157,40 @@ endif()
 foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
     get_filename_component(FILENAME ${SOURCE_FILE} NAME)
     string(REPLACE "." "_" SHADER_NAME ${FILENAME})
-    unset(SOURCE_INCLUDE)
-    if (FILENAME STREQUAL "astc_decoder.comp")
-        set(SOURCE_INCLUDE ${ASTC_DECODE_INCLUDE})
+    set(SPIRV_DEPENDENCIES)
+    if (FILENAME MATCHES "^smaa_")
+        list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/smaa.glsl)
+    elseif (FILENAME MATCHES "^vulkan_present_scaleforce_")
+        list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/present_scaleforce.frag)
+    elseif (FILENAME MATCHES "^vulkan_fidelityfx_fsr_")
+        list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/fidelityfx_fsr.frag ${FIDELITYFX_FILES})
+    elseif (FILENAME STREQUAL "temporal_sharpen.frag")
+        list(APPEND SPIRV_DEPENDENCIES ${FIDELITYFX_FILES})
+    elseif (FILENAME MATCHES "^queries_prefix_scan_sum")
+        list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/queries_prefix_scan_common.glsl)
+    elseif (FILENAME STREQUAL "convert_abgr8_to_x8d24.frag" OR
+        FILENAME STREQUAL "convert_x8d24_to_abgr8.frag")
+        list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/x8d24_conversion.glsl)
+    elseif (FILENAME STREQUAL "astc_decoder.comp")
+        list(APPEND SPIRV_DEPENDENCIES ${ASTC_DECODE_INCLUDE})
+    elseif (FILENAME STREQUAL "bc_encoder.comp")
+        list(APPEND SPIRV_DEPENDENCIES ${BCN_ENCODE_INCLUDE})
+    elseif (FILENAME STREQUAL "astc_bc.comp")
+        list(APPEND SPIRV_DEPENDENCIES ${ASTC_DECODE_INCLUDE} ${BCN_ENCODE_INCLUDE})
     endif()
-    # Skip generating source headers on Vulkan exclusive files
-    if (NOT FILENAME MATCHES "^vulkan" AND NOT FILENAME STREQUAL "astc_bc.comp" AND
-        NOT FILENAME STREQUAL "bc_encoder.comp")
-        set(SOURCE_HEADER_FILE ${SHADER_DIR}/${SHADER_NAME}.h)
-        add_custom_command(
-            OUTPUT
-                ${SOURCE_HEADER_FILE}
-            COMMAND
-                ${CMAKE_COMMAND} -P ${HEADER_GENERATOR} ${SOURCE_FILE} ${SOURCE_HEADER_FILE} ${INPUT_FILE} ${SOURCE_INCLUDE}
-            MAIN_DEPENDENCY
-                ${SOURCE_FILE}
-            DEPENDS
-                ${INPUT_FILE}
-                ${SOURCE_INCLUDE}
-                # HEADER_GENERATOR should be included here but msbuild seems to assume it's always modified
-        )
-        set(SHADER_HEADERS ${SHADER_HEADERS} ${SOURCE_HEADER_FILE})
-    endif()
-    # Skip compiling to SPIR-V OpenGL exclusive files
-    if (NOT ${FILENAME} MATCHES "opengl.*")
-        set(SPIRV_DEPENDENCIES)
-        if (FILENAME MATCHES "^smaa_")
-            list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/opengl_smaa.glsl)
-        elseif (FILENAME MATCHES "^queries_prefix_scan_sum")
-            list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/queries_prefix_scan_common.glsl)
-        elseif (FILENAME STREQUAL "convert_abgr8_to_x8d24.frag" OR
-            FILENAME STREQUAL "convert_x8d24_to_abgr8.frag")
-            list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/x8d24_conversion.glsl)
-        elseif (FILENAME STREQUAL "astc_decoder.comp")
-            list(APPEND SPIRV_DEPENDENCIES ${ASTC_DECODE_INCLUDE})
-        elseif (FILENAME STREQUAL "bc_encoder.comp")
-            list(APPEND SPIRV_DEPENDENCIES ${BCN_ENCODE_INCLUDE})
-        elseif (FILENAME STREQUAL "astc_bc.comp")
-            list(APPEND SPIRV_DEPENDENCIES ${ASTC_DECODE_INCLUDE} ${BCN_ENCODE_INCLUDE})
-        endif()
-        string(TOUPPER ${SHADER_NAME}_SPV SPIRV_VARIABLE_NAME)
-        set(SPIRV_HEADER_FILE ${SHADER_DIR}/${SHADER_NAME}_spv.h)
-        add_custom_command(
-            OUTPUT
-                ${SPIRV_HEADER_FILE}
-            COMMAND
-                ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -I"${FIDELITYFX_INCLUDE_DIR}" ${GLSL_FLAGS} --variable-name ${SPIRV_VARIABLE_NAME} -o ${SPIRV_HEADER_FILE} ${SOURCE_FILE} --target-env ${SPIR_V_VERSION}
-            MAIN_DEPENDENCY
-                ${SOURCE_FILE}
-            DEPENDS
-                ${SPIRV_DEPENDENCIES}
-        )
-        set(SHADER_HEADERS ${SHADER_HEADERS} ${SPIRV_HEADER_FILE})
-    endif()
+    string(TOUPPER ${SHADER_NAME}_SPV SPIRV_VARIABLE_NAME)
+    set(SPIRV_HEADER_FILE ${SHADER_DIR}/${SHADER_NAME}_spv.h)
+    add_custom_command(
+        OUTPUT
+            ${SPIRV_HEADER_FILE}
+        COMMAND
+            ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -I"${FIDELITYFX_INCLUDE_DIR}" ${GLSL_FLAGS} --variable-name ${SPIRV_VARIABLE_NAME} -o ${SPIRV_HEADER_FILE} ${SOURCE_FILE} --target-env ${SPIR_V_VERSION}
+        MAIN_DEPENDENCY
+            ${SOURCE_FILE}
+        DEPENDS
+            ${SPIRV_DEPENDENCIES}
+    )
+    set(SHADER_HEADERS ${SHADER_HEADERS} ${SPIRV_HEADER_FILE})
 endforeach()
 
 # Integer variants of the MSAA conversion shaders. They only differ from the float
@@ -341,25 +312,6 @@ foreach(VARIANT IN ITEMS ${FSR3_VARIANTS})
     )
     set(SHADER_HEADERS ${SHADER_HEADERS} ${FSR3_HEADER_FILE})
 endforeach()
-endforeach()
-
-foreach(FILEPATH IN ITEMS ${FIDELITYFX_FILES})
-    get_filename_component(FILENAME ${FILEPATH} NAME)
-    string(REPLACE "." "_" HEADER_NAME ${FILENAME})
-    set(SOURCE_FILE ${FILEPATH})
-    set(SOURCE_HEADER_FILE ${SHADER_DIR}/${HEADER_NAME}.h)
-    add_custom_command(
-        OUTPUT
-            ${SOURCE_HEADER_FILE}
-        COMMAND
-            ${CMAKE_COMMAND} -P ${HEADER_GENERATOR} ${SOURCE_FILE} ${SOURCE_HEADER_FILE} ${INPUT_FILE}
-        MAIN_DEPENDENCY
-            ${SOURCE_FILE}
-        DEPENDS
-            ${INPUT_FILE}
-            # HEADER_GENERATOR should be included here but msbuild seems to assume it's always modified
-    )
-    set(SHADER_HEADERS ${SHADER_HEADERS} ${SOURCE_HEADER_FILE})
 endforeach()
 
 set(SHADER_SOURCES ${SHADER_FILES})

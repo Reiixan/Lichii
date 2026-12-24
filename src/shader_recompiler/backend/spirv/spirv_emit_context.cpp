@@ -1366,6 +1366,13 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             const auto& ssbo{info.storage_buffers_descriptors[index]};
             const Id words{EmitGetCbufU32x2(*this, IR::Value{ssbo.cbuf_index},
                                            IR::Value{ssbo.cbuf_offset})};
+            if (ssbo.is_bindless_cbuf) {
+                const Id decoded{OpShiftLeftLogical(
+                    U64,
+                    OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, 0x00001fffffffffffULL)),
+                    Const(4U))};
+                return OpBitwiseAnd(U64, decoded, Constant(U64, ssbo_align_mask));
+            }
             if (ssbo.indirect_offset == ~0U) {
                 return OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, ssbo_align_mask));
             }

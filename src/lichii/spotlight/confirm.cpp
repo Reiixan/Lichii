@@ -11,6 +11,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
@@ -23,39 +25,45 @@ ConfirmDialog::ConfirmDialog(QWidget* parent, const QString& title, const QStrin
     setStyleSheet(QStringLiteral("background: transparent;"));
     setWindowTitle(title);
 
-    card = new QWidget(this);
-    card->setFixedWidth(420);
-    auto* layout = new QVBoxLayout(card);
-    layout->setContentsMargins(24, 22, 24, 20);
-    layout->setSpacing(0);
+    if (IsBigPictureActive()) {
+        prompt = new PromptCard(this, title, text, action_icon, Color::Destructive(), true);
+        card = prompt;
+        cancel_button = prompt->AddButton(tr("Cancel"), false);
+        action_button = prompt->AddButton(action, true);
+    } else {
+        card = new QWidget(this);
+        card->setFixedWidth(420);
+        auto* layout = new QVBoxLayout(card);
+        layout->setContentsMargins(24, 22, 24, 20);
+        layout->setSpacing(0);
 
-    auto* heading = new QLabel(title, card);
-    heading->setFont(Font(18, 700));
-    heading->setWordWrap(true);
-    SetTextColor(heading, Color::Text());
-    layout->addWidget(heading);
-    layout->addSpacing(8);
+        auto* heading = new QLabel(title, card);
+        heading->setFont(Font(18, 700));
+        heading->setWordWrap(true);
+        SetTextColor(heading, Color::Text());
+        layout->addWidget(heading);
+        layout->addSpacing(8);
 
-    auto* body = new QLabel(text, card);
-    body->setFont(Font(13));
-    body->setWordWrap(true);
-    SetTextColor(body, Color::TextSecondary());
-    layout->addWidget(body);
-    layout->addSpacing(22);
+        auto* body = new QLabel(text, card);
+        body->setFont(Font(13));
+        body->setWordWrap(true);
+        SetTextColor(body, Color::TextSecondary());
+        layout->addWidget(body);
+        layout->addSpacing(22);
 
-    auto* buttons = new QHBoxLayout;
-    buttons->setSpacing(10);
-    buttons->addStretch();
-    cancel_button = new PillButton(tr("Cancel"), {}, PillButton::Kind::Control, 38, card);
-    action_button = new PillButton(action, action_icon, PillButton::Kind::Accent, 38, card);
-    buttons->addWidget(cancel_button);
-    buttons->addWidget(action_button);
-    layout->addLayout(buttons);
+        auto* buttons = new QHBoxLayout;
+        buttons->setSpacing(10);
+        buttons->addStretch();
+        cancel_button = new PillButton(tr("Cancel"), {}, PillButton::Kind::Control, 38, card);
+        action_button = new PillButton(action, action_icon, PillButton::Kind::Accent, 38, card);
+        buttons->addWidget(cancel_button);
+        buttons->addWidget(action_button);
+        layout->addLayout(buttons);
+        auto* center = new QVBoxLayout(this);
+        center->addWidget(card, 0, Qt::AlignCenter);
+    }
     connect(cancel_button, &QAbstractButton::clicked, this, &QDialog::reject);
     connect(action_button, &QAbstractButton::clicked, this, &QDialog::accept);
-
-    auto* center = new QVBoxLayout(this);
-    center->addWidget(card, 0, Qt::AlignCenter);
 
     // Sized before its native window exists: created at Qt's default 100x30 and grown later, a
     // compositor that keeps the first size shows the card squashed into a strip.
@@ -68,6 +76,9 @@ ConfirmDialog::ConfirmDialog(QWidget* parent, const QString& title, const QStrin
 void ConfirmDialog::FitParent() {
     auto* window = parentWidget() ? parentWidget()->window() : nullptr;
     QRect target = window ? window->geometry() : geometry();
+    if (prompt && prompt->IsSheet()) {
+        card->setFixedWidth(target.width());
+    }
     target.setSize(target.size().expandedTo(minimumSizeHint()));
     if (geometry() != target) {
         setGeometry(target);
@@ -92,6 +103,9 @@ bool ConfirmDialog::eventFilter(QObject* watched, QEvent* event) {
 void ConfirmDialog::showEvent(QShowEvent* event) {
     FitParent();
     QDialog::showEvent(event);
+    if (prompt) {
+        setAttribute(Qt::WA_KeyboardFocusChange);
+    }
     action_button->setFocus(Qt::TabFocusReason);
 }
 
@@ -106,6 +120,10 @@ void ConfirmDialog::resizeEvent(QResizeEvent* event) {
 
 void ConfirmDialog::paintEvent(QPaintEvent*) {
     QPainter painter(this);
+    if (prompt) {
+        painter.fillRect(rect(), Color::WithAlpha(Color::DialogScrim(), 0x99));
+        return;
+    }
     painter.setRenderHint(QPainter::Antialiasing);
     painter.fillRect(rect(), Color::WithAlpha(Color::DialogScrim(), 0x8c));
     painter.setPen(QPen(Color::StrokeSubtle(), 1));
@@ -115,6 +133,11 @@ void ConfirmDialog::paintEvent(QPaintEvent*) {
 }
 
 void ConfirmDialog::keyPressEvent(QKeyEvent* event) {
+    if (prompt && prompt->IsSheet() &&
+        (event->key() == Qt::Key_Up || event->key() == Qt::Key_Down)) {
+        (event->key() == Qt::Key_Up ? action_button : cancel_button)->setFocus(Qt::TabFocusReason);
+        return;
+    }
     switch (event->key()) {
     case Qt::Key_Left:
         cancel_button->setFocus(Qt::TabFocusReason);

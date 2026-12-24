@@ -30,7 +30,6 @@ namespace {
 
 struct FreedrenoConfig {
     std::map<std::string, std::string> env_vars;
-    std::string config_file_path;
 };
 
 std::unique_ptr<FreedrenoConfig> g_config;
@@ -178,7 +177,6 @@ Java_io_github_zortos293_lichii_utils_NativeFreedrenoConfig_saveFreedrenoConfig(
     }
 
     fclose(file);
-    g_config->config_file_path = config_path;
 
     LOG_INFO(Frontend, "[Freedreno] Saved {} variables to {}",
              g_config->env_vars.size(), config_path);
@@ -229,7 +227,6 @@ Java_io_github_zortos293_lichii_utils_NativeFreedrenoConfig_reloadFreedrenoConfi
     }
 
     fclose(file);
-    g_config->config_file_path = config_path;
 
     if (!g_config->env_vars.empty()) {
         LOG_INFO(Frontend, "[Freedreno] Loaded {} variables:", g_config->env_vars.size());

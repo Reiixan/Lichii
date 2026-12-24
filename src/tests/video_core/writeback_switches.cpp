@@ -9,9 +9,7 @@ TEST_CASE("Overlap write-backs stay on only for the tested titles",
           "[video_core][texture_cache][writeback]") {
     using namespace VideoCommon::WritebackSwitches;
     using Settings::RendererBackend;
-    for (const RendererBackend backend :
-         {RendererBackend::Vulkan, RendererBackend::OpenGL_GLSL, RendererBackend::OpenGL_GLASM,
-          RendererBackend::OpenGL_SPIRV}) {
+    for (const RendererBackend backend : {RendererBackend::Vulkan, RendererBackend::Null}) {
         REQUIRE(WritebackDefault(DuskbloodsNetworkTestProgramId, backend));
         REQUIRE(WritebackDefault(KirbyForgottenLandNs2eProgramId, backend));
         REQUIRE_FALSE(WritebackDefault(0, backend));
@@ -22,9 +20,5 @@ TEST_CASE("Overlap write-backs stay on only for the tested titles",
     }
     // Fortune's Weave: Vulkan only, stale-page uploads included.
     REQUIRE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Vulkan));
-    REQUIRE_FALSE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::OpenGL_GLSL));
-    REQUIRE_FALSE(
-        WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::OpenGL_GLASM));
-    REQUIRE_FALSE(
-        WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::OpenGL_SPIRV));
+    REQUIRE_FALSE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Null));
 }

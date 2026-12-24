@@ -17,10 +17,6 @@
 #include "hid_core/resources/npad/npad_data.h"
 #include "hid_core/resources/npad/npad_types.h"
 
-namespace Core {
-class System;
-}
-
 namespace Kernel {
 class KernelCore;
 class KReadableEvent;
@@ -48,7 +44,7 @@ struct NpadState {
 /// Handles Npad request from HID interfaces
 class NPadResource final {
 public:
-    explicit NPadResource(Kernel::KernelCore& kernel, KernelHelpers::ServiceContext& context);
+    explicit NPadResource(KernelHelpers::ServiceContext& context);
     ~NPadResource();
 
     NPadData* GetActiveData();

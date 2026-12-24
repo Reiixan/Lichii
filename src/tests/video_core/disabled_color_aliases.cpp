@@ -107,6 +107,22 @@ TEST_CASE("Fast-delta pipeline keeps require unchanged effective color formats",
     }
 }
 
+TEST_CASE("A color clear keeps its slot and extent without the draw's other attachments",
+          "[video_core]") {
+    VideoCommon::RenderTargets draw{};
+    draw.size = {1664, 936};
+    draw.is_rescaled = true;
+    draw.color_buffer_ids[0] = VideoCommon::ImageViewId{12};
+    draw.color_buffer_ids[3] = VideoCommon::ImageViewId{17};
+    draw.depth_buffer_id = VideoCommon::ImageViewId{38};
+    const auto original = draw;
+    auto expected = draw;
+    expected.color_buffer_ids[0] = {};
+    expected.depth_buffer_id = {};
+    REQUIRE(draw.ForColorClear(3) == expected);
+    REQUIRE(draw == original);
+}
+
 TEST_CASE("Draw framebuffer selection does not change the clear target", "[video_core]") {
     VideoCommon::RenderTargets guest{};
     guest.color_buffer_ids[1] = guest.color_buffer_ids[2] = VideoCommon::ImageViewId{17};

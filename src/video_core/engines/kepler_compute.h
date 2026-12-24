@@ -7,7 +7,9 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -30,6 +32,7 @@ class System;
 }
 
 namespace VideoCommon {
+struct BufferCacheTestAccess;
 class GpuSplit;
 }
 
@@ -67,6 +70,7 @@ extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
     (offsetof(Tegra::Engines::KeplerCompute::LaunchParams, field_name) / sizeof(u32))
 
 class KeplerCompute final : public EngineInterface {
+    friend struct ::VideoCommon::BufferCacheTestAccess;
     friend struct ::VideoCommon::GpuTrace::StateAccess;
 
 public:
@@ -86,7 +90,10 @@ public:
     /// The channel's MME data RAM, shared with its 3D engine.
     void SetNativeDataRam(std::array<u32, 0xc00>* data_ram) { native_data_ram = data_ram; }
     void SetNativeMacroMode(MacroEngine* shared_macro, std::span<u32> positions, NativeMacroContext* context = nullptr) {
-        if (native_context != context) native_compute_uploaded = false;
+        if (native_context != context) {
+            native_compute_uploaded = false;
+            native_compute_positions_bound = false;
+        }
         native_context = context;
         native_mode = shared_macro != nullptr;
         upload_state.SetNativePartialTransfers(native_mode);
@@ -297,6 +304,19 @@ public:
     /// placeholders of `slot` (Nx2ListIndirect), the back's copy of them, instead of the words.
     bool FrontTakeListWords(VideoCommon::GpuSplit& split, u32 method, u32 count, u32 slot);
 
+    // Replay reads immutable launch-time bytes without modifying guest memory.
+    template <typename T>
+    std::optional<T> ReplayConstant(GPUVAddr address) const {
+        if (replay_constants) [[unlikely]] {
+            return replay_constants->Read<T>(address);
+        }
+        return std::nullopt;
+    }
+
+    std::span<const u8> ReplayUniform(u32 index) const {
+        return replay_constants ? replay_constants->Buffer(index) : std::span<const u8>{};
+    }
+
 private:
     struct FrontState;
     FrontState& Front(VideoCommon::GpuSplit& split);
@@ -327,6 +347,86 @@ private:
     void RememberDlssMotionVectors();
     bool TryFireEmblemUpscale(bool allow_history = true);
     bool TryScarletUpscale();
+    /// Only defer the 13 Hogwarts passes after a successful full-frame replacement.
+    struct OutputMotionDispatch {
+        GPUVAddr program{};
+        std::array<u32, 3> grid{};
+        std::array<u32, 3> block{};
+        bool publishes_completion{};
+        bool operator==(const OutputMotionDispatch&) const = default;
+    };
+    struct OutputMotionPass {
+        std::array<f32, 2> jitter{};
+        std::array<f32, 2> scale{};
+        Texture::TICEntry input{};
+        Texture::TICEntry motion{};
+        Texture::TICEntry depth{};
+        Texture::TICEntry output{};
+        u32 width{};
+        u32 height{};
+    };
+    static constexpr size_t OutputMotionHistory = 14; // Network and preceding image store.
+    /// Validates a direct full-viewport 2x output-motion pass before it is dispatched.
+    std::optional<OutputMotionPass> DecodeOutputMotionPass() const;
+    bool TryOutputMotionUpscale(const OutputMotionPass& pass);
+    /// Defers matching network launches until output replacement succeeds or replay is needed.
+    bool ProcessOutputMotionChain(const NativeQmdScheduler::Descriptor& qmd);
+    bool DependsOnOutputMotionChain() const;
+    /// Learns the preceding chain from the recent dispatches, bounded by an image-storing pass.
+    void LearnOutputMotionChain(const OutputMotionDispatch& output);
+    GPUVAddr output_motion_program{};
+    std::vector<OutputMotionDispatch> output_motion_chain;
+    std::array<OutputMotionDispatch, OutputMotionHistory> output_motion_recent{};
+    u32 output_motion_recent_count{};
+    u32 output_motion_recent_head{};
+    // Direct launches only. Keep the bindings that DispatchCompute reads, without
+    // copying the full register file or re-running QMD releases on fallback.
+    struct LaunchConstants {
+        struct Range {
+            GPUVAddr address;
+            u32 offset;
+            u32 size;
+        };
+        std::array<Range, NumConstBuffers> ranges{};
+        u32 active{};
+        std::vector<u8> bytes;
+
+        bool Capture(const LaunchParams& launch, MemoryManager& memory);
+        std::span<const u8> Buffer(u32 index) const {
+            if (!(active & (1U << index))) {
+                return {};
+            }
+            const auto& range = ranges[index];
+            return std::span<const u8>{bytes}.subspan(range.offset, range.size);
+        }
+
+        template <typename T>
+        std::optional<T> Read(GPUVAddr address) const {
+            for (u32 bits = active; bits; bits &= bits - 1) {
+                const auto& range = ranges[std::countr_zero(bits)];
+                const auto delta = address - range.address;
+                if (delta < range.size && sizeof(T) <= range.size - delta) {
+                    T value;
+                    std::memcpy(&value, bytes.data() + range.offset + delta, sizeof(T));
+                    return value;
+                }
+            }
+            return std::nullopt;
+        }
+    };
+    // Indexed by position in the bounded chain. Retain capacity across frames.
+    std::vector<LaunchConstants> launch_constants;
+    const LaunchConstants* replay_constants{};
+    struct DeferredLaunch {
+        LaunchParams launch;
+        decltype(Regs::code_loc) code;
+        decltype(Regs::tic) tic;
+        decltype(Regs::tsc) tsc;
+        u32 tex_cb_index;
+    };
+    std::vector<DeferredLaunch> deferred_launches;
+    bool ReplayOutputMotionChain();
+    bool output_motion_chain_ready{};
     void CaptureLegendsZAInputs();
     void TryLegendsZAUpscale();
     bool ScaleDlssRenderRegion(GPUVAddr constants, const std::optional<Texture::TICEntry>& input,
@@ -411,6 +511,7 @@ private:
     bool native_mode{};
     NativeMacroContext* native_context{};
     bool native_compute_uploaded{};
+    bool native_compute_positions_bound{};
     MacroEngine* native_macro{};
     std::array<u32, 0x1000> native_registers{};
     /// Native methods that only store their value (no macro, QMD, upload, semaphore or code

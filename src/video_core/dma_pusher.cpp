@@ -1333,9 +1333,7 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
 
 void DmaPusher::ShadowEngineMethod(Engines::EngineTypes type, u32 method, u32 argument) {
     if (type == Engines::EngineTypes::MaxwellDMA) {
-        if (method < dma_registers.size()) {
-            dma_registers[method] = argument;
-        }
+        Engines::MaxwellDMA::WriteRegister(dma_registers, method, argument);
     } else if (type == Engines::EngineTypes::KeplerMemory) {
         if (method < inline_to_memory_registers.size()) {
             inline_to_memory_registers[method] = argument;

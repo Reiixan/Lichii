@@ -185,7 +185,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
         std::lock_guard lock{enet_identity_mutex};
         generation = enet_generation;
     }
-    loop_thread.emplace([&, generation](std::stop_token stoken) {
+    loop_thread.emplace([&, generation] {
         // Receive packets while the connection is open
         while (IsConnected()) {
             std::lock_guard lock(network_mutex);

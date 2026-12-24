@@ -23,6 +23,20 @@ namespace Dynarmic::FP {
 
 template<typename FPT>
 FPT FPRSqrtEstimate(FPT op, FPCR fpcr, FPSR& fpsr) {
+    using Info = FPInfo<FPT>;
+    constexpr auto width = Info::explicit_mantissa_width;
+    constexpr auto bias = Info::exponent_bias;
+    const int exponent = static_cast<int>((op & Info::exponent_mask) >> width);
+    if ((op & Info::sign_mask) == 0 && exponent != 0 && exponent != 2 * bias + 1) {
+        // Positive normals always give a normal estimate. The bias is odd, so an
+        // odd biased exponent selects the seven-bit fraction part of the table.
+        const u64 significand = 256 | ((op & Info::mantissa_mask) >> (width - 8));
+        const u64 index = significand >> (exponent & 1);
+        const FPT fraction = FPT(Common::RecipSqrtEstimate(index)) << (width - 8);
+        const FPT result = FPT((3 * bias - 1 - exponent) >> 1) << width;
+        return result | fraction;
+    }
+
     const auto [type, sign, value] = FPUnpack<FPT>(op, fpcr, fpsr);
 
     if (type == FPType::SNaN || type == FPType::QNaN) {

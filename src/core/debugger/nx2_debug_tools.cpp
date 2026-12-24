@@ -487,7 +487,7 @@ json CaptureBundle(ToolState& state, const json& params) {
         {.trigger = "debug_server",
          .directory = state.dump_directory / "bug-reports",
          .size_limit = Param<u64>(params, "size_limit_mib", BugBundle::DEFAULT_SIZE_LIMIT >> 20, 1,
-                                  100)
+                                  256)
                        << 20,
          .capture_timeout = std::chrono::seconds{Param<int>(params, "timeout_s", 90, 5, 600)}}};
     bundle.Capture(state.stopping);

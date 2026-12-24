@@ -15,10 +15,6 @@ namespace Core::HID {
 struct TouchScreenConfigurationForNx;
 }
 
-namespace Core::Timing {
-struct EventType;
-}
-
 namespace Service::HID {
 class TouchResource;
 struct AutoPilotState;
@@ -61,7 +57,6 @@ public:
 private:
     mutable std::mutex mutex;
     std::shared_ptr<TouchResource> touch_resource;
-    std::shared_ptr<Core::Timing::EventType> touch_update_event;
 };
 
 } // namespace Service::HID

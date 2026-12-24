@@ -1,6 +1,6 @@
 # Dependencies
 
-To build Eden, you MUST have a C++ compiler.
+To build Lichii, you MUST have a C++ compiler.
 
 * On Linux, this is usually [GCC](https://gcc.gnu.org/) 11+ or [Clang](https://clang.llvm.org/) v14+
   * GCC 12 also requires Clang 14+
@@ -32,8 +32,6 @@ If you are on desktop and plan to use the Qt frontend, you *must* install Qt 6, 
 * MSVC/clang-cl users on Windows must install through the official [Qt](https://www.qt.io/download-qt-installer-oss) installer
 * Linux and macOS users may choose to use the installer as well.
 * MSYS2 can also install Qt 6 via the package manager
-
-* For help setting up Qt Creator, run `./install.sh -h qtcreator`
 
 * If you're using clang-cl and want to still use MSVC
   * Check the option to add "C++ clang compiler for Windows" on Visual Studio installer and uncheck "x64/x86 build tool for MSVC" while selecting "C++ desktop developement tools" and change Visual Studio to 2026, from 2022.
@@ -184,7 +182,7 @@ Fedora:
 sudo dnf install autoconf cmake fmt-devel gcc{,-c++} glslang hidapi-devel json-devel libtool libusb1-devel libzstd-devel lz4-devel nasm ninja-build openssl-devel pulseaudio-libs-devel qt6-linguist qt6-qtbase{-private,}-devel qt6-qtwebengine-devel qt6-qtmultimedia-devel qt6-charts-devel speexdsp-devel wayland-devel zlib-devel ffmpeg-devel libXext-devel boost jq
 ```
 
-AlmaLinux (use `LICHII_USE_CPM=ON`):
+AlmaLinux:
 
 ```sh
 # vvv - Only if RPMfusion is not installed or EPEL isn't either

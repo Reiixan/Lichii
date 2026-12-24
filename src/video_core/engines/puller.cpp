@@ -839,6 +839,15 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         LOG_TRACE(HW_GPU, "Memory Operation C,D");
         break;
     }
+    case BufferMethods::SemaphoreAddrLo:
+    case BufferMethods::SemaphoreAddrHi:
+    case BufferMethods::SemaphorePayloadLo: {
+        // On Ampere host classes 0x17..0x1A are SEM_ADDR_LO/HI and SEM_PAYLOAD_LO/HI.
+        if (!g_nx2_ampere) {
+            LOG_ERROR(HW_GPU, "Special puller engine method {:X} not implemented", method);
+        }
+        break;
+    }
     case BufferMethods::SemaphoreAcquire: {
         // On Ampere host classes 0x17..0x1A are SEM_ADDR_LO/HI and SEM_PAYLOAD_LO/HI.
         if (!g_nx2_ampere) {

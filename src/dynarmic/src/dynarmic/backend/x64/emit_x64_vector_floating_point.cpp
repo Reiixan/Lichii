@@ -553,6 +553,23 @@ void EmitFourOpFallback(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Lam
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
+template<typename Compare>
+bool TryEmitVectorCompare(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Compare compare) {
+    // For guest-controlled FP operations with FZ set, MXCSR.DAZ already treats
+    // subnormal inputs as zero. A comparison never returns an input lane.
+    if (!code.HasHostFeature(HostFeature::AVX) || !inst->GetArg(2).GetU1() || !ctx.FPCR().FZ()) {
+        return false;
+    }
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto a = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto b = ctx.reg_alloc.UseXmm(code, args[1]);
+    const auto result = ctx.reg_alloc.ScratchXmm(code);
+    compare(result, a, b);
+    ctx.reg_alloc.DefineValue(code, inst, result);
+    return true;
+}
+
 }  // anonymous namespace
 
 template<size_t fsize>
@@ -600,6 +617,12 @@ void EmitX64::EmitFPVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpeqps(result, a, b);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -614,6 +637,12 @@ void EmitX64::EmitFPVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorEqual64(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpeqpd(result, a, b);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -857,6 +886,12 @@ void EmitX64::EmitFPVectorFromUnsignedFixed64(EmitContext& ctx, IR::Inst* inst) 
 }
 
 void EmitX64::EmitFPVectorGreater32(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpltps(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
@@ -871,6 +906,12 @@ void EmitX64::EmitFPVectorGreater32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorGreater64(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpltpd(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
@@ -885,6 +926,12 @@ void EmitX64::EmitFPVectorGreater64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorGreaterEqual32(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpleps(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
@@ -899,6 +946,12 @@ void EmitX64::EmitFPVectorGreaterEqual32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorGreaterEqual64(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmplepd(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
@@ -910,6 +963,57 @@ void EmitX64::EmitFPVectorGreaterEqual64(EmitContext& ctx, IR::Inst* inst) {
     });
 
     ctx.reg_alloc.DefineValue(code, inst, b);
+}
+
+template<size_t fsize, bool is_max>
+static void EmitAVXVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    using FPT = mcl::unsigned_integer_of_size<fsize>;
+    auto inputs = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto a = ctx.reg_alloc.UseXmm(code, inputs[0]);
+    const auto b = ctx.reg_alloc.UseXmm(code, inputs[1]);
+    const auto result = ctx.reg_alloc.ScratchXmm(code);
+    const auto reverse = ctx.reg_alloc.ScratchXmm(code);
+    const auto temp = ctx.reg_alloc.ScratchXmm(code);
+
+    // On a tie x86 returns the second operand. Combine both orders so
+    // (-0, +0) gives -0 for min and +0 for max. MXCSR.DAZ handles FZ.
+    if constexpr (is_max) {
+        FCODE(vmaxp)(result, a, b);
+        FCODE(vmaxp)(reverse, b, a);
+        FCODE(vandp)(result, result, reverse);
+    } else {
+        FCODE(vminp)(result, a, b);
+        FCODE(vminp)(reverse, b, a);
+        FCODE(vorp)(result, result, reverse);
+    }
+    FCODE(vcmpunordp)(xmm0, a, b);
+    code.vptest(xmm0, xmm0);
+
+    SharedLabel end = ctx.GenSharedLabel(), nan = ctx.GenSharedLabel();
+    code.jnz(*nan, code.T_NEAR);
+    code.L(*end);
+    ctx.deferred_emits.emplace_back([=, &code] {
+        code.L(*nan);
+        // Prefer the first NaN, except for a quiet NaN followed by a signaling NaN.
+        // Use the original inputs to preserve signs and payloads.
+        const auto quiet_bit = GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code);
+        FCODE(vcmpunordp)(reverse, b, b);
+        FCODE(vorp)(temp, b, quiet_bit);
+        FCODE(vblendvp)(result, result, temp, reverse);
+        FCODE(vcmpunordp)(xmm0, a, a);
+        FCODE(vorp)(temp, a, quiet_bit);
+        FCODE(vblendvp)(result, result, temp, xmm0);
+
+        FCODE(vandp)(reverse, reverse, xmm0);
+        FCODE(vandnp)(xmm0, b, a);
+        FCODE(vandp)(reverse, reverse, xmm0);
+        // Move the quiet bit to the sign bit used by the blend.
+        ICODE(vpsll)(reverse, reverse, fsize == 32 ? 9 : 12);
+        FCODE(vorp)(temp, b, quiet_bit);
+        FCODE(vblendvp)(result, result, temp, reverse);
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
 template<size_t fsize, bool is_max>
@@ -972,6 +1076,12 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
 
         ctx.reg_alloc.DefineValue(code, inst, result);
 
+        return;
+    }
+
+    if (fpcr_controlled && code.HasHostFeature(HostFeature::AVX) &&
+        !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        EmitAVXVectorMinMax<fsize, is_max>(code, ctx, inst);
         return;
     }
 

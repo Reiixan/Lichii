@@ -157,6 +157,8 @@ void Maxwell3D::InitializeRegisterDefaults() {
     regs.gl_front_face = Maxwell3D::Regs::FrontFace::ClockWise;
     regs.polygon_mode_back = Maxwell3D::Regs::PolygonMode::Fill;
     regs.polygon_mode_front = Maxwell3D::Regs::PolygonMode::Fill;
+    regs.rt_layer.control.Assign(
+        static_cast<u32>(Maxwell3D::Regs::RtLayer::Control::GeometryShaderSelectsLayer));
 
     shadow_state = regs;
 }
@@ -183,6 +185,8 @@ bool Maxwell3D::IsMethodExecutable(u32 method) {
     case MAXWELL3D_REG_INDEX(inline_index_4x8.index0):
     case MAXWELL3D_REG_INDEX(vertex_array_instance_first):
     case MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent):
+    case MAXWELL3D_REG_INDEX(inline_draw.index_count):
+    case MAXWELL3D_REG_INDEX(inline_draw.vertex_count):
     case MAXWELL3D_REG_INDEX(draw_texture.src_y0):
     case RootTables::SelectMethod:
     case RootTables::LoadMethod:
@@ -381,12 +385,22 @@ std::array<u8, Maxwell3D::Regs::NUM_REGS> MakeFastDrawParamTable() {
              MAXWELL3D_REG_INDEX(index_buffer.limit_addr_high),
              MAXWELL3D_REG_INDEX(index_buffer.limit_addr_low),
              MAXWELL3D_REG_INDEX(index_buffer.format),
-             // MME DMA read address/RAM/triggers (FrontDmaRead / macro.cpp only; flushes break on their own).
+             MAXWELL3D_REG_INDEX(inline_draw.mode),
+             MAXWELL3D_REG_INDEX(inline_draw.instance_count),
+             MAXWELL3D_REG_INDEX(inline_draw.index_first),
+             MAXWELL3D_REG_INDEX(inline_draw.index_count),
+             MAXWELL3D_REG_INDEX(inline_draw.vertex_first),
+             MAXWELL3D_REG_INDEX(inline_draw.vertex_count),
+             // MME DMA address/RAM/triggers (FrontDma* / macro.cpp only; flushes break on their own).
              size_t{0x154},
              size_t{0x155},
              size_t{0x156},
              size_t{0x157},
              size_t{0x158},
+             size_t{0x159},
+             size_t{0x15a},
+             size_t{0x15b},
+             size_t{0x15c},
          }) {
         table[m] |= Bit::Always;
     }
@@ -1936,6 +1950,13 @@ struct Maxwell3D::FrontState {
     static_assert(BindGroupStride == 8);
     static constexpr u32 DmaRead = 0x157;
     static constexpr u32 DmaReadFifoed = 0x158;
+    static constexpr u32 DmaWrite = 0x159;
+    static constexpr u32 DmaReduction = 0x15a;
+    static constexpr u32 DmaSync = 0x15c;
+    static constexpr bool IsDmaTrigger(u32 method) noexcept {
+        return method == DmaRead || method == DmaReadFifoed || method == DmaWrite ||
+               method == DmaReduction || method == DmaSync;
+    }
     static constexpr bool IsBindGroupConfig(u32 method) noexcept {
         return method >= BindGroupBase &&
                method < BindGroupBase + Regs::MaxShaderStage * BindGroupStride &&
@@ -1943,8 +1964,7 @@ struct Maxwell3D::FrontState {
     }
     void UpdateFastFlags(u32 method) noexcept {
         auto& f = method_flags[method];
-        f.fast_state = !f.executable && !f.back_owned && !f.loop_method &&
-                       method != DmaRead && method != DmaReadFifoed;
+        f.fast_state = !f.executable && !f.back_owned && !f.loop_method && !IsDmaTrigger(method);
         f.fast_cb_data = !f.back_owned && method >= CbDataBase && method < CbDataBase + 16;
         f.fast_cb_bind = !f.back_owned && IsBindGroupConfig(method);
         f.keeps_instance_coalesce =
@@ -2107,6 +2127,9 @@ bool BackWritable(const Maxwell3D& maxwell3d, u32 method) {
     case MAXWELL3D_REG_INDEX(shadow_scratch):             // Set by falcon[4]
     case MAXWELL3D_REG_INDEX(logic_op.enable):            // Cleared by draws on AMD
     case 0x157:
+    case 0x159:
+    case 0x15a:
+    case 0x15c:
         return false;
     case Maxwell3D::RootTables::SelectMethod:
     case Maxwell3D::RootTables::LoadMethod:
@@ -2227,6 +2250,8 @@ Maxwell3D::FrontState& Maxwell3D::FrontSlow(Core::System& system, VideoCommon::G
             // They end an instance loop (FrontTrackInstanceLoop), so the front must see them
             case MAXWELL3D_REG_INDEX(vertex_array_instance_first):
             case MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent):
+            case MAXWELL3D_REG_INDEX(inline_draw.index_count):
+            case MAXWELL3D_REG_INDEX(inline_draw.vertex_count):
                 f.loop_method = true;
                 break;
             default:
@@ -2235,7 +2260,7 @@ Maxwell3D::FrontState& Maxwell3D::FrontSlow(Core::System& system, VideoCommon::G
             }
             front->UpdateFastFlags(method);
             front->fast_skip_mask[method] =
-                (!f.executable && method != 0x157 && method != 0x158) ? 1U : 0U;
+                (!f.executable && !FrontState::IsDmaTrigger(method)) ? 1U : 0U;
             front->fast_read_mask[method] = 1U;
         }
         front->executing_macro = executing_macro;
@@ -2773,7 +2798,8 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             ListTrace::NoteRead(trace, address, value);
             return value;
         };
-        constexpr u32 dma_read = 0x157, dma_read_fifoed = 0x158;
+        constexpr u32 dma_read = 0x157, dma_read_fifoed = 0x158, dma_write = 0x159,
+                      dma_reduction = 0x15a, dma_sync = 0x15c;
         const auto write = [&](u32 address, u32 value) {
             FrontWrite(split, fs, address, value, true, true);
             if (address == dma_read || address == dma_read_fifoed) [[unlikely]] {
@@ -2781,6 +2807,12 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                     fs.parameters.assign(parameters.begin(), parameters.end());
                 }
                 FrontDmaRead(split, fs, method, address, value);
+            } else if (address == dma_write) [[unlikely]] {
+                FrontDmaWrite(split, fs, value);
+            } else if (address == dma_reduction) [[unlikely]] {
+                FrontDmaReduction(split, fs, value);
+            } else if (address == dma_sync) [[unlikely]] {
+                FrontDmaSync(split, fs, value);
             }
         };
         const auto traced_emit = [&](u32 address, u32 value) {
@@ -2875,6 +2907,12 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                     st->params = st->fifo->data();
                     st->params_size = static_cast<u32>(st->fifo->size());
                 }
+            } else if (address == dma_write) [[unlikely]] {
+                ctx->self->FrontDmaWrite(*ctx->split, fs_ref, value);
+            } else if (address == dma_reduction) [[unlikely]] {
+                ctx->self->FrontDmaReduction(*ctx->split, fs_ref, value);
+            } else if (address == dma_sync) [[unlikely]] {
+                ctx->self->FrontDmaSync(*ctx->split, fs_ref, value);
             }
             if (address == MAXWELL3D_REG_INDEX(shadow_ram_control)) [[unlikely]] {
                 st->fast_skip_mask = nullptr;
@@ -3158,9 +3196,8 @@ void Maxwell3D::FrontSyncFastMasks(FrontState& fs, u32 method) const {
         const auto flags = fs.method_flags[method];
         fs.fast_read_mask[method] = flags.back_owned ? 0U : 1U;
         fs.fast_skip_mask[method] =
-            (!flags.back_owned && !flags.executable && method != 0x157 && method != 0x158)
-                ? 1U
-                : 0U;
+            (!flags.back_owned && !flags.executable && !FrontState::IsDmaTrigger(method)) ? 1U
+                                                                                          : 0U;
     }
 }
 
@@ -3181,6 +3218,8 @@ void Maxwell3D::FrontTrackInstanceLoop(FrontState& fs, u32 method, u32 value) {
         break;
     case MAXWELL3D_REG_INDEX(vertex_array_instance_first):
     case MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent):
+    case MAXWELL3D_REG_INDEX(inline_draw.index_count):
+    case MAXWELL3D_REG_INDEX(inline_draw.vertex_count):
         fs.instance_loop = false; // They draw at once and leave DrawMode::General
         break;
     default:
@@ -3204,10 +3243,11 @@ bool Maxwell3D::FrontSkipsLoopWrite(FrontState& fs, u32 method, u32 value, bool 
         }
         return false;
     case MAXWELL3D_REG_INDEX(draw.end):
-        return fs.instance_loop;
+        return fs.instance_loop && fs.method_flags[method].dirty0 == 0 &&
+               fs.method_flags[method].dirty1 == 0;
     case MAXWELL3D_REG_INDEX(vertex_buffer.first):
     case MAXWELL3D_REG_INDEX(vertex_buffer.count):
-        return true;
+        return fs.method_flags[method].dirty0 == 0 && fs.method_flags[method].dirty1 == 0;
     default:
         return false;
     }
@@ -3388,6 +3428,89 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     }
 }
 
+void Maxwell3D::FrontDmaWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 count) {
+    const GPUVAddr dest = (GPUVAddr{FrontRegister(split, fs, 0x154) & 0x1ffffff} << 32) |
+                          FrontRegister(split, fs, 0x155);
+    const u32 ram = FrontRegister(split, fs, 0x156);
+    const u32 words = std::min<u32>(count, 0x1000);
+    if (words == 0) {
+        return;
+    }
+    const size_t write_bytes = size_t{words} * sizeof(u32);
+    split.WaitForWrites(memory_manager, dest, write_bytes);
+    if (memory_manager.IsMemoryDirty(dest, write_bytes, VideoCommon::CacheType::BufferCache)) {
+        split.Run(
+            [memory = &memory_manager, dest, write_bytes] {
+                memory->FlushRegion(dest, write_bytes, VideoCommon::CacheType::BufferCache);
+            },
+            VideoCommon::DrainSite::MacroDmaFlush);
+    }
+    std::array<u32, 0x1000> dma_words;
+    for (u32 i = 0; i < words; ++i) {
+        dma_words[i] = ram + i < native_data_ram.size() ? native_data_ram[ram + i] : 0U;
+    }
+    memory_manager.WriteBlockUnsafe(dest, dma_words.data(), write_bytes);
+    split.Defer(
+        [memory = &memory_manager, dest, write_bytes] {
+            memory->InvalidateRegion(dest, write_bytes, VideoCommon::CacheType::BufferCache);
+        },
+        VideoCommon::GpuSplit::FastDrawNeutral, VideoCommon::GpuSplit::Writes::Noted);
+    split.NoteWrite(memory_manager, dest, write_bytes);
+}
+
+void Maxwell3D::FrontDmaReduction(VideoCommon::GpuSplit& split, FrontState& fs, u32 control) {
+    const GPUVAddr dest = (GPUVAddr{FrontRegister(split, fs, 0x154) & 0x1ffffff} << 32) |
+                          FrontRegister(split, fs, 0x155);
+    const u32 ram = FrontRegister(split, fs, 0x156);
+    const bool is_64 = ((control >> 8) & 1) != 0;
+    const size_t bytes = is_64 ? sizeof(u64) : sizeof(u32);
+    split.WaitForWrites(memory_manager, dest, bytes);
+    if (memory_manager.IsMemoryDirty(dest, bytes, VideoCommon::CacheType::BufferCache) ||
+        VideoCommon::QueryDma::HoldsReports(memory_manager, *rasterizer, dest, bytes)) {
+        split.Drain(VideoCommon::DrainSite::MacroDmaRead);
+        if (memory_manager.IsMemoryDirty(dest, bytes, VideoCommon::CacheType::BufferCache)) {
+            split.Run(
+                [memory = &memory_manager, dest, bytes] {
+                    memory->FlushRegion(dest, bytes, VideoCommon::CacheType::BufferCache);
+                },
+                VideoCommon::DrainSite::MacroDmaFlush);
+        }
+        split.Run(
+            [this, dest, bytes] {
+                VideoCommon::QueryDma::FlushPending(memory_manager, *rasterizer, dest, bytes);
+            },
+            VideoCommon::DrainSite::MacroDmaFlush);
+    }
+    if (is_64) {
+        const u64 lo = ram < native_data_ram.size() ? native_data_ram[ram] : 0U;
+        const u64 hi = ram + 1 < native_data_ram.size() ? native_data_ram[ram + 1] : 0U;
+        const u64 operand = lo | (hi << 32);
+        const u64 current = memory_manager.Read<u64>(dest);
+        const u64 updated =
+            TuringMacroInterpreter::ApplyDmaReduction<u64, s64>(control, current, operand);
+        memory_manager.WriteBlockUnsafe(dest, &updated, sizeof(updated));
+    } else {
+        const u32 operand = ram < native_data_ram.size() ? native_data_ram[ram] : 0U;
+        const u32 current = memory_manager.Read<u32>(dest);
+        const u32 updated =
+            TuringMacroInterpreter::ApplyDmaReduction<u32, s32>(control, current, operand);
+        memory_manager.WriteBlockUnsafe(dest, &updated, sizeof(updated));
+    }
+    split.Defer(
+        [memory = &memory_manager, dest, bytes] {
+            memory->InvalidateRegion(dest, bytes, VideoCommon::CacheType::BufferCache);
+        },
+        VideoCommon::GpuSplit::FastDrawNeutral, VideoCommon::GpuSplit::Writes::Noted);
+    split.NoteWrite(memory_manager, dest, bytes);
+}
+
+void Maxwell3D::FrontDmaSync(VideoCommon::GpuSplit& split, FrontState& fs, u32 value) {
+    const u32 ram = FrontRegister(split, fs, 0x156);
+    if (ram < native_data_ram.size()) {
+        native_data_ram[ram] = value;
+    }
+}
+
 void Maxwell3D::FrontVerify(VideoCommon::GpuSplit& split, FrontState& fs) {
     FrontFlushInstances(split, fs);
     split.Drain(VideoCommon::DrainSite::FrontVerify);
@@ -3417,7 +3540,7 @@ void Maxwell3D::FrontVerify(VideoCommon::GpuSplit& split, FrontState& fs) {
         fs.method_flags[i].back_owned = false;
         fs.UpdateFastFlags(i);
         fs.fast_skip_mask[i] =
-            (!fs.method_flags[i].executable && i != 0x157 && i != 0x158) ? 1U : 0U;
+            (!fs.method_flags[i].executable && !FrontState::IsDmaTrigger(i)) ? 1U : 0U;
         fs.fast_read_mask[i] = 1U;
     }
     static u64 control_differences{};

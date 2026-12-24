@@ -5,7 +5,6 @@
 
 package io.github.zortos293.lichii.utils
 
-import android.content.Context
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -34,14 +33,13 @@ object CustomSettingsHandler {
      * Apply custom settings from a string instead of loading from file
      * @param titleId The game title ID (16-digit hex string)
      * @param customSettings The complete INI file content as string
-     * @param context Application context
      * @return Game object created from title ID, or null if not found
      */
-    fun applyCustomSettings(titleId: String, customSettings: String, context: Context): Game? {
+    fun applyCustomSettings(titleId: String, customSettings: String): Game? {
         // For synchronous calls without driver checking
         Log.info("[CustomSettingsHandler] Applying custom settings for title ID: $titleId")
         // Find the game by title ID
-        val game = findGameByTitleId(titleId, context)
+        val game = findGameByTitleId(titleId)
         if (game == null) {
             Log.error("[CustomSettingsHandler] Game not found for title ID: $titleId")
             return null
@@ -77,7 +75,6 @@ object CustomSettingsHandler {
      * Apply custom settings with automatic driver checking and installation
      * @param titleId The game title ID (16-digit hex string)
      * @param customSettings The complete INI file content as string
-     * @param context Application context
      * @param activity Fragment activity for driver installation dialogs (optional)
      * @param driverViewModel DriverViewModel for driver management (optional)
      * @return Game object created from title ID, or null if not found
@@ -85,13 +82,12 @@ object CustomSettingsHandler {
     suspend fun applyCustomSettingsWithDriverCheck(
         titleId: String,
         customSettings: String,
-        context: Context,
         activity: FragmentActivity?,
         driverViewModel: DriverViewModel?
     ): Game? {
         Log.info("[CustomSettingsHandler] Applying custom settings for title ID: $titleId")
         // Find the game by title ID
-        val game = findGameByTitleId(titleId, context)
+        val game = findGameByTitleId(titleId)
         if (game == null) {
             Log.error("[CustomSettingsHandler] Game not found for title ID: $titleId")
             // This will be handled by the caller to show appropriate error message
@@ -330,7 +326,7 @@ object CustomSettingsHandler {
     /**
      * Find a game by its title ID in the user's game library
      */
-    fun findGameByTitleId(titleId: String, context: Context): Game? {
+    fun findGameByTitleId(titleId: String): Game? {
         Log.info("[CustomSettingsHandler] Searching for game with title ID: $titleId")
         // Convert hex title ID to decimal for comparison with programId
         val programIdDecimal = try {
@@ -370,14 +366,6 @@ object CustomSettingsHandler {
      */
     private fun getConfigFile(game: Game): File {
         return SettingsFile.getCustomSettingsFile(game)
-    }
-
-    /**
-     * Get the title ID config file path
-     */
-    private fun getTitleIdConfigFile(titleId: String): File {
-        val configDir = File(DirectoryInitialization.userDirectory, "config/custom")
-        return File(configDir, "$titleId.ini")
     }
 
     /**

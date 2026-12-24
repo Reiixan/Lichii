@@ -8,6 +8,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
@@ -20,6 +21,7 @@
 #include "dep_hashes.h"
 #include "lichii/deps_dialog.h"
 #include "lichii/spotlight/theme.h"
+#include "lichii/tools_dialog_layout.h"
 
 namespace {
 
@@ -37,6 +39,28 @@ QFont MonoFont() {
     font.setPixelSize(13);
     return font;
 }
+
+class DependencyTable final : public QTableWidget {
+public:
+    DependencyTable(int count, QWidget* parent) : QTableWidget(count, 2, parent) {
+        connect(this, &QTableWidget::cellClicked, this, &DependencyTable::OpenProject);
+    }
+
+    void OpenProject(int row, int column) {
+        if (column == 0 && row >= 0) {
+            QDesktopServices::openUrl(QUrl(item(row, 0)->data(Qt::UserRole).toString()));
+        }
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            OpenProject(currentRow(), 0);
+            return;
+        }
+        QTableWidget::keyPressEvent(event);
+    }
+};
 
 /// A dependency row: a rule above it, the name as a link with an arrow, and the version.
 class DependencyDelegate final : public QStyledItemDelegate {
@@ -95,24 +119,31 @@ public:
 
 DepsDialog::DepsDialog(QWidget* parent) : Spotlight::Dialog(parent) {
     setWindowTitle(tr("Lichii Dependencies"));
-    SetCardWidth(509);
+    const Spotlight::ToolsDialogLayout look(this);
+    SetCardWidth(look.CardWidth(509));
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(14);
 
-    auto* intro = new QHBoxLayout;
-    intro->setSpacing(12);
-    auto* logo = new QLabel(this);
-    logo->setPixmap(QIcon::fromTheme(QStringLiteral("io.github.zortos293.lichii"),
-                                     QIcon(QStringLiteral(":/icons/default/256x256/lichii.png")))
-                        .pixmap(42));
-    intro->addWidget(logo);
-    auto* subtitle = new QLabel(tr("The projects that make Lichii possible"), this);
-    subtitle->setFont(Spotlight::Font(13, 400));
-    subtitle->setStyleSheet(QStringLiteral("color: rgba(255, 255, 255, 158);"));
-    intro->addWidget(subtitle, 1);
-    layout->addLayout(intro);
+    const QString description = tr("The projects that make Lichii possible");
+    if (look.active) {
+        SetIcon(u"package", Spotlight::Color::Accent());
+        SetSubtitle(description);
+    } else {
+        auto* intro = new QHBoxLayout;
+        intro->setSpacing(12);
+        auto* logo = new QLabel(this);
+        logo->setPixmap(QIcon::fromTheme(QStringLiteral("io.github.zortos293.lichii"),
+                                         QIcon(QStringLiteral(":/icons/default/256x256/lichii.png")))
+                            .pixmap(42));
+        intro->addWidget(logo);
+        auto* subtitle = new QLabel(description, this);
+        subtitle->setFont(Spotlight::Font(13, 400));
+        subtitle->setStyleSheet(QStringLiteral("color: rgba(255, 255, 255, 158);"));
+        intro->addWidget(subtitle, 1);
+        layout->addLayout(intro);
+    }
 
     auto* group = new QFrame(this);
     group->setObjectName(QStringLiteral("depsGroup"));
@@ -137,7 +168,8 @@ DepsDialog::DepsDialog(QWidget* parent) : Spotlight::Dialog(parent) {
                 LabelMargin + 12);
     }
     version_width = std::min(version_width, MaxVersionWidth);
-    auto* table = new QTableWidget(count, 2, group);
+    auto* table = look.active ? new DependencyTable(count, group)
+                              : new QTableWidget(count, 2, group);
     table->setFrameShape(QFrame::NoFrame);
     table->setShowGrid(false);
     table->setSelectionMode(QAbstractItemView::NoSelection);
@@ -160,8 +192,33 @@ DepsDialog::DepsDialog(QWidget* parent) : Spotlight::Dialog(parent) {
         QStringLiteral("QTableWidget { background: transparent; border: none; padding: 0; }"
                        "QHeaderView::section { color: #ffffff; border: 0; padding: 0; "
                        "min-height: 0; font-size: 13px; font-weight: 600; }"));
-    table->setItemDelegate(new DependencyDelegate(table));
-    table->setFixedHeight(HeaderHeight + RowHeight * std::min(count, VisibleRows));
+    if (look.active) {
+        group->setStyleSheet({});
+        rows->setContentsMargins(0, 0, 0, 0);
+        table->setFocusPolicy(Qt::StrongFocus);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setWordWrap(false);
+        const int height = look.Px(35, 25, 25);
+        table->verticalHeader()->setMinimumSectionSize(height);
+        table->verticalHeader()->setDefaultSectionSize(height);
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        table->horizontalHeader()->setFixedHeight(height);
+        table->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        table->setFont(Spotlight::Font(look.Px(20, 14, 14), 400));
+        table->horizontalHeader()->setFont(table->font());
+        table->setStyleSheet(
+            QStringLiteral("QTableWidget { background:transparent; border:none; padding:0; "
+                           "selection-background-color:%1; selection-color:%2; }"
+                           "QHeaderView::section { background:transparent; color:%2; "
+                           "border:0; padding:0; min-height:0; }")
+                .arg(Spotlight::CssColor(Spotlight::Color::AccentSoft()),
+                     Spotlight::CssColor(Spotlight::Color::Text())));
+        table->setFixedHeight(height * (1 + std::min(count, 10)));
+    } else {
+        table->setItemDelegate(new DependencyDelegate(table));
+        table->setFixedHeight(HeaderHeight + RowHeight * std::min(count, VisibleRows));
+    }
     table->setMouseTracking(true);
     connect(table, &QTableWidget::entered, table, [table](const QModelIndex& index) {
         table->viewport()->setCursor(index.column() == 0 ? Qt::PointingHandCursor
@@ -174,6 +231,11 @@ DepsDialog::DepsDialog(QWidget* parent) : Spotlight::Dialog(parent) {
         table->setItem(i, 0, name);
         const QString version = QString::fromUtf8(Common::dep_hashes.at(i));
         auto* version_item = new QTableWidgetItem(shown_version(version));
+        if (look.active) {
+            name->setForeground(Spotlight::Color::TextSoft());
+            version_item->setForeground(Spotlight::Color::Text());
+            version_item->setFont(Spotlight::Font(look.Px(20, 14, 14), 600));
+        }
         version_item->setToolTip(version);
         table->setItem(i, 1, version_item);
     }

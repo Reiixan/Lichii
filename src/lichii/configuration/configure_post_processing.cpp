@@ -108,6 +108,11 @@ ConfigurePostProcessing::ConfigurePostProcessing(QWidget* parent) : Spotlight::D
     auto* preset_pill = SettingsPage::BindCombo(preset_combo);
     preset_pill->setAccessibleName(tr("Preset"));
     preset_row->addWidget(preset_pill);
+    if (IsPhoneDialog()) {
+        root->addLayout(preset_row);
+        preset_row = new QHBoxLayout;
+        preset_row->setSpacing(8);
+    }
 
     auto* apply_button = new PillButton(tr("Apply"), {}, PillButton::Kind::Accent, 34);
     connect(apply_button, &QAbstractButton::clicked, this, [this]() {
@@ -131,6 +136,11 @@ ConfigurePostProcessing::ConfigurePostProcessing(QWidget* parent) : Spotlight::D
         ApplyStructuralChange();
     });
     preset_row->addWidget(reset_button);
+    if (IsPhoneDialog()) {
+        root->addLayout(preset_row);
+        preset_row = new QHBoxLayout;
+        preset_row->setSpacing(8);
+    }
 
     auto* save_button = new PillButton(tr("Save As..."), {}, PillButton::Kind::Control, 34);
     connect(save_button, &QAbstractButton::clicked, this, [this] { SavePreset(); });
@@ -145,7 +155,9 @@ ConfigurePostProcessing::ConfigurePostProcessing(QWidget* parent) : Spotlight::D
         ApplyStructuralChange();
     });
     preset_row->addWidget(clear_button);
-    preset_row->addStretch();
+    if (!IsPhoneDialog()) {
+        preset_row->addStretch();
+    }
     root->addLayout(preset_row);
 
     preset_status = new StatusBanner;
@@ -153,7 +165,12 @@ ConfigurePostProcessing::ConfigurePostProcessing(QWidget* parent) : Spotlight::D
 
     auto* effects_row = new QHBoxLayout;
     effects_row->setSpacing(8);
-    effects_row->addWidget(SettingsPage::Text(tr("Effects"), 14, 600), 1);
+    auto* effects_label = SettingsPage::Text(tr("Effects"), 14, 600);
+    if (IsPhoneDialog()) {
+        root->addWidget(effects_label);
+    } else {
+        effects_row->addWidget(effects_label, 1);
+    }
     add_combo = new QComboBox(sources);
     for (const auto& effect : VideoCore::GetFxCatalog()) {
         if (!effect.Valid()) {
@@ -575,6 +592,9 @@ void ConfigurePostProcessing::FitChain() {
     slots_layout->activate();
     const int wanted = slots_card->sizeHint().height();
     scroll->setFixedHeight(std::min(460, wanted));
+    if (IsPhoneDialog()) {
+        return;
+    }
     const QPoint center = geometry().center();
     adjustSize();
     if (isVisible()) {

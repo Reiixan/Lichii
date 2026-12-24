@@ -162,6 +162,16 @@ void CircleButton::SetIcon(QString icon) {
     update();
 }
 
+void CircleButton::SetDiameter(int next_diameter) {
+    if (diameter == next_diameter) {
+        return;
+    }
+    diameter = next_diameter;
+    setFixedSize(diameter, diameter);
+    updateGeometry();
+    update();
+}
+
 void CircleButton::SetTint(const QColor& tint_) {
     tint = tint_;
     update();
@@ -188,7 +198,11 @@ void CircleButton::paintEvent(QPaintEvent*) {
                           : outlined             ? Color::Stroke()
                                                  : QColor();
     FillRounded(painter, rect(), diameter / 2.0, fill, stroke);
-    const int icon = diameter >= 36 ? 20 : 15;
+    if (IsBigPictureActive() && HasKeyboardFocus(this)) {
+        PaintBigPictureFocusRing(painter, QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0),
+                                 diameter / 2.0);
+    }
+    const int icon = diameter >= 64 ? 28 : diameter >= 54 ? 26 : diameter >= 36 ? 20 : 15;
     const QColor ink = !isEnabled()     ? Color::TextFaint()
                        : tint.isValid() ? tint
                        : outlined       ? Color::Text()
@@ -225,15 +239,58 @@ void PillButton::SetIcon(QString icon) {
     update();
 }
 
+void PillButton::SetButtonHeight(int next_height, int picture_font_px) {
+    const int font_px = picture_font_px ? picture_font_px
+                        : next_height >= 58 ? qRound(next_height * 0.34)
+                        : next_height >= 52 ? 17
+                        : next_height >= 44 ? 15
+                        : next_height >= 38 ? 14
+                                            : 13;
+    const QString style = IsBigPictureActive()
+                              ? QStringLiteral("font-size: %1px; font-weight: 600;").arg(font_px)
+                              : QString{};
+    if (height == next_height && styleSheet() == style) {
+        return;
+    }
+    height = next_height;
+    setStyleSheet(style);
+    setFont(Font(font_px, 600));
+    setFixedHeight(height);
+    updateGeometry();
+    update();
+}
+
+void PillButton::SetTrailingGlyph(std::optional<ControllerGlyph> glyph) {
+    if (trailing_glyph == glyph) {
+        return;
+    }
+    trailing_glyph = glyph;
+    if (glyph) {
+        connect(&ControllerHints::Instance(), &ControllerHints::Changed, this,
+                qOverload<>(&QWidget::update), Qt::UniqueConnection);
+    }
+    updateGeometry();
+    update();
+}
+
 void PillButton::SetForegroundColor(const QColor& color) {
     foreground = color;
     update();
 }
 
 QSize PillButton::sizeHint() const {
-    const int icon = icon_name.isEmpty() ? 0 : height == 26 ? 20 : 23;
-    const int padding = height >= 44 ? 22 : height >= 38 ? 18 : height == 26 ? 11 : 14;
-    return {fontMetrics().horizontalAdvance(text()) + icon + padding * 2, height};
+    const bool large = height >= 58;
+    const int icon_px = icon_name.isEmpty() ? 0 : large ? qRound(height * 0.36) : height >= 52 ? 18 : height == 26 ? 14 : 15;
+    const int icon_gap = icon_px && !text().isEmpty() ? (large ? 11 : height == 26 ? 6 : 8) : 0;
+    const int glyph_px = trailing_glyph.has_value() ? (large ? qRound(height * 0.50) : height >= 52 ? 24 : 20) : 0;
+    const int glyph_gap = glyph_px ? (large ? 12 : 10) : 0;
+    const int padding = large ? qRound(height * 0.42) : height >= 52 ? 26 : height >= 44 ? 22 : height >= 38 ? 18 : height == 26 ? 11 : 14;
+    if (text().isEmpty() && !icon_name.isEmpty() && !trailing_glyph.has_value()) {
+        return {height, height};
+    }
+    return {fontMetrics().horizontalAdvance(text()) + icon_px + icon_gap + glyph_px + glyph_gap +
+                padding * 2,
+            height};
 }
 
 void PillButton::paintEvent(QPaintEvent*) {
@@ -261,14 +318,22 @@ void PillButton::paintEvent(QPaintEvent*) {
         fill.setAlphaF(fill.alphaF() * 0.4f);
         ink.setAlphaF(0.45f);
     }
-    if (HasKeyboardFocus(this)) {
+    if (HasKeyboardFocus(this) && !external_focus_ring) {
         stroke = Color::Text();
     }
     FillRounded(painter, rect(), height / 2.0, fill, stroke);
+    if (IsBigPictureActive() && !external_focus_ring && HasKeyboardFocus(this)) {
+        PaintBigPictureFocusRing(painter, QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0),
+                                 height / 2.0);
+    }
 
-    const int icon = icon_name.isEmpty() ? 0 : height == 26 ? 14 : 15;
-    const int gap = icon ? (height == 26 ? 6 : 8) : 0;
-    const int content = icon + gap + fontMetrics().horizontalAdvance(text());
+    const bool large = height >= 58;
+    const int icon = icon_name.isEmpty() ? 0 : large ? qRound(height * 0.36) : height >= 52 ? 18 : height == 26 ? 14 : 15;
+    const int gap = icon && !text().isEmpty() ? (large ? 11 : height == 26 ? 6 : 8) : 0;
+    const int glyph_size = trailing_glyph.has_value() ? (large ? qRound(height * 0.50) : height >= 52 ? 24 : 20) : 0;
+    const int glyph_gap = trailing_glyph.has_value() ? (large ? 12 : 10) : 0;
+    const int text_w = fontMetrics().horizontalAdvance(text());
+    const int content = icon + gap + text_w + glyph_gap + glyph_size;
     int x = (width() - content) / 2;
     if (icon) {
         painter.drawPixmap(x, (height - icon) / 2, IconPixmap(icon_name, icon, ink, devicePixelRatioF()));
@@ -276,7 +341,15 @@ void PillButton::paintEvent(QPaintEvent*) {
     }
     painter.setPen(ink);
     painter.setFont(font());
-    painter.drawText(QRect(x, 0, width() - x, height), Qt::AlignVCenter | Qt::AlignLeft, text());
+    painter.drawText(QRect(x, 0, text_w + 2, height), Qt::AlignVCenter | Qt::AlignLeft, text());
+    if (trailing_glyph.has_value()) {
+        const QColor glyph_fill = kind == Kind::Accent ? Color::OnAccent() : Color::Text();
+        const QColor glyph_ink = kind == Kind::Accent ? Color::Accent() : Color::InverseInk();
+        PaintControllerGlyph(painter,
+                             QRectF(x + text_w + glyph_gap, (height - glyph_size) / 2.0,
+                                    glyph_size, glyph_size),
+                             *trailing_glyph, glyph_fill, glyph_ink);
+    }
 }
 
 void PillButton::enterEvent(QEnterEvent*) {
@@ -303,9 +376,33 @@ void SegmentedControl::SetOptions(QStringList options_) {
     options = std::move(options_);
     enabled = QList<bool>(options.size(), true);
     current = current < 0 ? -1 : qBound(0, current, qMax(0, int(options.size()) - 1));
-    setFont(Font(height >= 40 ? 14 : 13, 500));
+    setFont(Font(height >= 54 ? qRound(height * 0.33) : height >= 40 ? 14 : 13, 500));
     updateGeometry();
     update();
+}
+
+void SegmentedControl::SetControlHeight(int next_height) {
+    if (height == next_height) {
+        return;
+    }
+    height = next_height;
+    setFixedHeight(height);
+    setFont(Font(height >= 54 ? qRound(height * 0.33) : height >= 40 ? 14 : 13, 500));
+    updateGeometry();
+    update();
+}
+
+bool SegmentedControl::CanStep(int delta) const {
+    if (delta == 0) {
+        return false;
+    }
+    const int step = delta > 0 ? 1 : -1;
+    for (int i = current + step; i >= 0 && i < options.size(); i += step) {
+        if (enabled[i]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void SegmentedControl::SetCurrentIndex(int index) {
@@ -341,7 +438,7 @@ void SegmentedControl::SetOptionEnabled(int index, bool on) {
 // controls of the kit inset them by 3 px with 14 px padding.
 QSize SegmentedControl::sizeHint() const {
     const int inset = height >= 40 ? 4 : 3;
-    const int padding = height >= 40 ? 16 : 14;
+    const int padding = height >= 54 ? qRound(height * 0.36) : height >= 40 ? 16 : 14;
     int width = inset * 2 + 2 * qMax(0, int(options.size()) - 1);
     for (const auto& option : options) {
         width +=
@@ -352,7 +449,7 @@ QSize SegmentedControl::sizeHint() const {
 
 QRect SegmentedControl::SegmentRect(int index) const {
     const int inset = height >= 40 ? 4 : 3;
-    const int padding = height >= 40 ? 16 : 14;
+    const int padding = height >= 54 ? qRound(height * 0.36) : height >= 40 ? 16 : 14;
     int x = inset;
     for (int i = 0; i < options.size(); ++i) {
         const int w =
@@ -389,6 +486,12 @@ void SegmentedControl::paintEvent(QPaintEvent*) {
                     kind == Kind::Light ? Color::Stroke() : QColor{});
     } else {
         FillRounded(painter, frame, height / 2.0, Color::SegmentFrame());
+    }
+    if (property("controllerAdjusting").toBool()) {
+        painter.setPen(QPen(Color::Accent(), 2));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRoundedRect(QRectF(frame).adjusted(1, 1, -1, -1), height / 2.0 - 1,
+                                height / 2.0 - 1);
     }
     if (const QRectF selection = SelectionRect(); !selection.isEmpty()) {
         FillRounded(painter, selection, selection.height() / 2.0,
@@ -493,7 +596,12 @@ void ToggleSwitch::paintEvent(QPaintEvent*) {
     painter.drawEllipse(QRectF(x, 3, diameter, diameter));
 }
 
-KeyCap::KeyCap(QString text_, QWidget* parent) : QWidget(parent), text(std::move(text_)) {
+KeyCap::KeyCap(QString text_, QWidget* parent, std::optional<ControllerGlyph> glyph_)
+    : QWidget(parent), text(std::move(text_)), glyph(glyph_) {
+    if (glyph) {
+        connect(&ControllerHints::Instance(), &ControllerHints::Changed, this,
+                qOverload<>(&QWidget::update));
+    }
     setFont(Font(11, 600));
     setFixedSize(sizeHint());
 }
@@ -504,13 +612,28 @@ void KeyCap::SetText(QString text_) {
     update();
 }
 
+void KeyCap::SetScale(int font_px, int height_px, int next_pad_x) {
+    cap_height = height_px;
+    pad_x = next_pad_x;
+    setFont(Font(font_px, font_px >= 15 ? 500 : 600));
+    setFixedSize(sizeHint());
+    update();
+}
+
 QSize KeyCap::sizeHint() const {
-    return {fontMetrics().horizontalAdvance(text) + 16, 24};
+    if (glyph && IsBigPictureActive()) {
+        return {cap_height, cap_height};
+    }
+    return {fontMetrics().horizontalAdvance(text) + pad_x * 2, cap_height};
 }
 
 void KeyCap::paintEvent(QPaintEvent*) {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
+    if (glyph && IsBigPictureActive()) {
+        PaintControllerGlyph(painter, rect(), *glyph, Color::Text(), Color::InverseInk());
+        return;
+    }
     FillRounded(painter, rect(), Radius::KeyCap, Color::Control(), Color::Stroke());
     painter.setPen(Color::Text());
     painter.setFont(font());

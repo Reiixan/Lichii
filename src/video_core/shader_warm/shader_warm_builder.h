@@ -65,8 +65,8 @@ struct WarmStamp {
     }
 };
 
-/// A hash of this build's sources that shape the SPIR-V of guest shaders (the recompiler without
-/// its OpenGL backends, the native lowering, the shader environment and the Vulkan wrapper that
+/// A hash of this build's sources that shape the SPIR-V of guest shaders (the shader recompiler,
+/// the native lowering, the shader environment and the Vulkan wrapper that
 /// calls the SPIR-V backend), made when it is built. It covers every source of the lowering stamp,
 /// and changes only with a build that may emit other SPIR-V, unlike the revision.
 [[nodiscard]] u64 EmissionStamp();

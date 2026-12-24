@@ -2571,7 +2571,7 @@ bool IsDmaImageCopyValid(VideoCore::Surface::PixelFormat format, Extent3D level_
             return false;
         }
     }
-    const u64 origin_x_bytes = operand_bpp * image_operand.params.origin.x.Value();
+    const u64 origin_x_bytes = operand_bpp * image_operand.OriginX();
     const u64 width_bytes = operand_bpp * copy_info.length_x;
     const u64 buffer_size = u64{buffer_operand.pitch} * buffer_operand.height;
     if (width_bytes == 0 || copy_info.length_y == 0 || buffer_size == 0 ||
@@ -2581,7 +2581,7 @@ bool IsDmaImageCopyValid(VideoCore::Surface::PixelFormat format, Extent3D level_
         return false;
     }
     const u64 right = origin_x_bytes / bpp + width_bytes / bpp;
-    const u64 bottom = u64{image_operand.params.origin.y.Value()} + copy_info.length_y;
+    const u64 bottom = u64{image_operand.OriginY()} + copy_info.length_y;
     return right <= level_size.width && bottom <= level_size.height &&
            bottom <= image_operand.params.height;
 }
@@ -2595,8 +2595,8 @@ BufferImageCopy MakeDmaBufferImageCopy(VideoCore::Surface::PixelFormat format, u
     const auto convert = [old_bpp = u64{image_operand.bytes_per_pixel}, bpp](u32 value) {
         return static_cast<u32>((old_bpp * value) / bpp);
     };
-    const u32 base_x = convert(image_operand.params.origin.x.Value());
-    const u32 base_y = image_operand.params.origin.y.Value();
+    const u32 base_x = convert(image_operand.OriginX());
+    const u32 base_y = image_operand.OriginY();
     const u32 length_x = convert(copy_info.length_x);
     const u32 length_y = copy_info.length_y;
 

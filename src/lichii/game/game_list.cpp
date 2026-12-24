@@ -21,6 +21,7 @@
 #include <QList>
 #include <QListView>
 #include <QMenu>
+#include <QPainter>
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
@@ -43,7 +44,9 @@
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "frontend_common/content_manager.h"
+#include "lichii/game/artwork_image.h"
 #include "lichii/game/carousel.h"
+#include "lichii/game/console_badge.h"
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/game_tree.h"
@@ -77,6 +80,16 @@ public:
         setSortRole(GameListItem::SortRole);
         setSortCaseSensitivity(Qt::CaseInsensitive);
         sort(0);
+    }
+
+    /// Names the game's console to screen readers, which can't see the console badge.
+    QVariant data(const QModelIndex& index, int role) const override {
+        if (role == Qt::AccessibleDescriptionRole && index.column() == 0) {
+            const auto console = Lichii::PlatformOf(index);
+            return console == Lichii::LibraryPlatform::All ? QVariant{}
+                                                           : ConsoleBadge::Name(console);
+        }
+        return QSortFilterProxyModel::data(index, role);
     }
 
     void SetFilter(const QString& text, Lichii::LibraryPlatform platform) {
@@ -194,6 +207,9 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
 
     connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent, this,
             [this](Qt::Key key) {
+                if (Spotlight::IsBigPictureActive()) {
+                    return;
+                }
                 if (system.IsPoweredOn()) {
                     return;
                 }
@@ -319,6 +335,20 @@ void GameList::SetPlatform(Lichii::LibraryPlatform new_platform) {
     Spotlight::FadeIn(m_currentView);
 }
 
+Lichii::LibrarySort GameList::CurrentSort() const {
+    const int column = tree_view->header()->sortIndicatorSection();
+    if (column < 0) {
+        return Lichii::LibrarySort::Recent;
+    }
+    if (column == GameListModel::COLUMN_PLAY_TIME) {
+        return Lichii::LibrarySort::PlayTime;
+    }
+    if (column == GameListModel::COLUMN_SIZE) {
+        return Lichii::LibrarySort::Size;
+    }
+    return Lichii::LibrarySort::Name;
+}
+
 void GameList::SetLibrarySort(Lichii::LibrarySort sort) {
     using enum Lichii::LibrarySort;
     int column = sort == Recent ? -1 : GameListModel::COLUMN_NAME;
@@ -403,8 +433,17 @@ void GameList::ShowSelectedGameMenu(const QPoint& position) {
     }
     Spotlight::Menu menu(this);
     menu.setMinimumWidth(270);
-    AddGamePopup(menu, game.data(GameListItemPath::ProgramIdRole).toULongLong(),
-                 game.data(GameListItemPath::FullPathRole).toString().toStdString());
+    const auto program_id = game.data(GameListItemPath::ProgramIdRole).toULongLong();
+    QString subtitle = game.data(GameListItemPath::TitleRole).toString();
+    if (program_id != 0) {
+        if (!subtitle.isEmpty()) {
+            subtitle += QStringLiteral(" · ");
+        }
+        subtitle += QStringLiteral("%1").arg(program_id, 16, 16, QLatin1Char('0')).toUpper();
+    }
+    menu.setTitle(tr("Game actions"));
+    menu.setProperty("spotlightSubtitle", subtitle);
+    AddGamePopup(menu, program_id, game.data(GameListItemPath::FullPathRole).toString().toStdString());
     menu.exec(position);
 }
 
@@ -471,8 +510,87 @@ void GameList::UnloadController() {
     controller_navigation->UnloadController();
 }
 
+void GameList::SetFormFactor(Spotlight::BigPictureFormFactor factor, qreal tv_scale) {
+    grid_view->SetFormFactor(factor, tv_scale);
+    carousel_view->SetFormFactor(factor, tv_scale);
+    tree_view->SetFormFactor(factor, tv_scale);
+    if (m_currentView == tree_view && Spotlight::IsBigPictureActive()) {
+        const int side = tree_view->SideMargin();
+        layout->setContentsMargins(side, 0, side, 0);
+    }
+}
+
+int GameList::BigPictureCarouselGlowPad() const {
+    return carousel_view->BigPictureCarouselGlowPad();
+}
+
+int GameList::BigPictureCarouselTileSize() const {
+    return carousel_view->BigPictureCarouselTileSize();
+}
+
+int GameList::BigPictureCarouselBadgeRow() const {
+    return carousel_view->BigPictureCarouselBadgeRow();
+}
+
+std::vector<GameList::BootGameItem> GameList::BootGames(int max_games) const {
+    std::vector<BootGameItem> result;
+    const auto* grid = qobject_cast<const GameGrid*>(m_currentView);
+    const QRect screen = m_currentView->viewport()->rect();
+    int first = 0;
+    int games = 0;
+    for (const int rows = library_model->rowCount(); games < rows; ++games) {
+        const auto index = library_model->index(games, 0);
+        if (index.data(GameListItem::TypeRole).value<GameListItemType>() !=
+            GameListItemType::Game) {
+            break;
+        }
+        if (first == games && grid != nullptr && !grid->ArtworkRect(index).intersects(screen)) {
+            ++first;
+        }
+    }
+    const int count = std::min(games, max_games);
+    first = std::min(first, games - count);
+    result.reserve(count);
+    for (int row = first; row < first + count; ++row) {
+        const auto index = library_model->index(row, 0);
+        QPixmap artwork = index.data(Qt::DecorationRole).value<QPixmap>();
+        if (!index.data(GameListItemPath::HasIconRole).toBool() || artwork.isNull()) {
+            artwork = QPixmap(256, 256);
+            artwork.fill(Qt::transparent);
+            QPainter painter(&artwork);
+            painter.setRenderHint(QPainter::Antialiasing);
+            ArtworkImage::PaintMissingArt(painter, artwork.rect(), 0);
+        }
+        result.push_back({index, artwork});
+    }
+    return result;
+}
+
+QRect GameList::ArtworkRect(const QModelIndex& game) const {
+    const auto* grid = qobject_cast<const GameGrid*>(m_currentView);
+    return grid != nullptr && game.isValid() ? grid->ArtworkRect(game) : QRect{};
+}
+
+void GameList::SetBigPictureViewOverride(bool enabled) {
+    const auto next =
+        enabled ? std::optional{Settings::GameListMode::CarouselView} : std::nullopt;
+    if (big_picture_mode_override == next) {
+        return;
+    }
+    big_picture_mode_override = next;
+    ResetViewMode();
+}
+
+void GameList::SetBigPictureViewMode(Settings::GameListMode mode) {
+    if (!big_picture_mode_override.has_value() || *big_picture_mode_override == mode) {
+        return;
+    }
+    big_picture_mode_override = mode;
+    ResetViewMode();
+}
+
 void GameList::ResetViewMode() {
-    const auto mode = UISettings::values.game_list_mode.GetValue();
+    const auto mode = big_picture_mode_override.value_or(UISettings::values.game_list_mode.GetValue());
     game_list_mode = mode;
     const bool view_focused = m_currentView && m_currentView->hasFocus();
     const QModelIndex selected = SelectedGame();
@@ -512,9 +630,10 @@ void GameList::ResetViewMode() {
 
     m_currentView->setVisible(true);
     Spotlight::FadeIn(m_currentView);
-    const int side_margin = newTreeMode ? 36 : 0;
-    layout->setContentsMargins(side_margin, newTreeMode ? GameGrid::HeaderOverlap : 0, side_margin,
-                               0);
+    const int side_margin = newTreeMode ? tree_view->SideMargin() : 0;
+    const int overlap =
+        newTreeMode && !Spotlight::IsBigPictureActive() ? GameGrid::HeaderOverlap : 0;
+    layout->setContentsMargins(side_margin, overlap, side_margin, 0);
     // MainWindow switches the view right after starting the first populate; keep it disabled
     // until that finishes, as OnPopulate does for every other populate.
     m_currentView->setEnabled(!m_populating);
@@ -548,7 +667,16 @@ void GameList::ResetViewMode() {
     }
 }
 
+void GameList::UpdateConsoleBadges() {
+    const bool shown = platform == Lichii::LibraryPlatform::All &&
+                       UISettings::values.show_console_badges.GetValue();
+    tree_view->SetConsoleBadges(shown);
+    grid_view->SetConsoleBadges(shown);
+    carousel_view->SetConsoleBadges(shown);
+}
+
 void GameList::ApplyFilter() {
+    UpdateConsoleBadges();
     library_model->SetFilter(filter_text, platform);
     UpdateLibrary();
 }
@@ -1124,7 +1252,6 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
         delete_shader_warm = shaders->addAction(tr("Delete Shader Precache"));
     }
     shaders->addSeparator();
-    QAction* remove_gl_shader_cache = shaders->addAction(tr("Remove OpenGL Pipeline Cache"));
     QAction* remove_vk_shader_cache = shaders->addAction(tr("Remove Vulkan Pipeline Cache"));
     QAction* remove_shader_cache = shaders->addAction(tr("Remove All Pipeline Caches"));
     QAction* ryujinx = add(*more, tr("Link to Ryujinx"), u"link");
@@ -1171,7 +1298,6 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
     prepare_shaders->setVisible(program_id != 0);
     remove_update->setVisible(program_id != 0);
     remove_dlc->setVisible(program_id != 0);
-    remove_gl_shader_cache->setVisible(program_id != 0);
     remove_vk_shader_cache->setVisible(program_id != 0);
     remove_shader_cache->setVisible(program_id != 0);
     remove_all_content->setVisible(program_id != 0);
@@ -1210,10 +1336,6 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
     connect(remove_dlc, &QAction::triggered, this, [this, program_id]() {
         emit RemoveInstalledEntryRequested(program_id,
                                            QtCommon::Game::InstalledEntryType::AddOnContent);
-    });
-    connect(remove_gl_shader_cache, &QAction::triggered, this, [this, program_id, path]() {
-        emit RemoveFileRequested(program_id, QtCommon::Game::GameListRemoveTarget::GlShaderCache,
-                                 path);
     });
     connect(remove_vk_shader_cache, &QAction::triggered, this, [this, program_id, path]() {
         emit RemoveFileRequested(program_id, QtCommon::Game::GameListRemoveTarget::VkShaderCache,
@@ -1343,8 +1465,10 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
     if (obj == m_currentView->viewport() && event->type() == QEvent::Wheel) {
         QWheelEvent* wheelEvent = static_cast<QWheelEvent*>(event);
 
-        const bool horizontal = game_list_mode == Settings::GameListMode::CarouselView ||
-                                (wheelEvent->modifiers() & Qt::ShiftModifier);
+        const bool wrapping_carousel = carousel_view != nullptr && carousel_view->isWrapping();
+        const bool horizontal =
+            (game_list_mode == Settings::GameListMode::CarouselView && !wrapping_carousel) ||
+            (wheelEvent->modifiers() & Qt::ShiftModifier);
 
         const QPoint pixels = wheelEvent->pixelDelta();
         const QPoint delta = pixels.isNull() ? wheelEvent->angleDelta() : pixels;
@@ -1413,6 +1537,66 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
     return QWidget::eventFilter(obj, event);
 }
 
+namespace {
+
+class EmptyLibraryOutline final : public QWidget {
+public:
+    EmptyLibraryOutline(QLabel* icon_, QLabel* message_, GameListPlaceholder* parent)
+        : QWidget(parent), icon(icon_), message(message_) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setStyleSheet(QStringLiteral("background: transparent;"));
+        lower();
+        hide();
+        parent->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show ||
+            event->type() == QEvent::StyleChange) {
+            auto* owner = parentWidget();
+            const auto size = owner->window()->size();
+            const auto factor = Spotlight::FormFactorForSize(size);
+            const bool bp = Spotlight::IsBigPictureActive();
+            if (!bp && isHidden()) {
+                return false;
+            }
+            const bool tv = factor == Spotlight::BigPictureFormFactor::TV;
+            const bool phone = factor == Spotlight::BigPictureFormFactor::Phone;
+            const auto scale = Spotlight::BigPictureTvScale(size);
+            const int side = tv ? qRound(96 * scale) : phone ? 20 : 48;
+            radius = tv ? qRound(30 * scale) : phone ? 18 : 20;
+            setGeometry(owner->rect().adjusted(side, 0, -side, 0));
+            setVisible(bp);
+            owner->setContentsMargins(0, bp ? 0 : GameGrid::HeaderOverlap, 0, 0);
+            owner->layout()->setSpacing(bp ? (tv ? qRound(17 * scale) : phone ? 10 : 11) : -1);
+            const int pixels = bp ? (tv ? qRound(62 * scale) : phone ? 39 : 42) : 40;
+            icon->setPixmap(Spotlight::IconPixmap(
+                u"folder-open", pixels, Spotlight::Color::TextMuted(), devicePixelRatioF()));
+            message->setFont(bp ? Spotlight::Font(tv      ? qRound(24 * scale)
+                                                  : phone ? 15
+                                                          : 16,
+                                                  500)
+                                : Spotlight::Font(13));
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(Spotlight::Color::Stroke(), 2, Qt::DashLine));
+        painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), radius, radius);
+    }
+
+private:
+    QLabel* icon;
+    QLabel* message;
+    int radius = 0;
+};
+
+} // namespace
+
 GameListPlaceholder::GameListPlaceholder(MainWindow* parent) : QWidget{parent} {
     setObjectName(QStringLiteral("spotlightGameListPlaceholder"));
     layout = new QVBoxLayout;
@@ -1431,6 +1615,7 @@ GameListPlaceholder::GameListPlaceholder(MainWindow* parent) : QWidget{parent} {
     layout->addWidget(image);
     layout->addWidget(text);
     setLayout(layout);
+    new EmptyLibraryOutline(image, text, this);
 }
 
 GameListPlaceholder::~GameListPlaceholder() = default;
@@ -1442,7 +1627,7 @@ void GameListPlaceholder::mouseDoubleClickEvent(QMouseEvent* event) {
 void GameListPlaceholder::changeEvent(QEvent* event) {
     if (event->type() == QEvent::LanguageChange) {
         RetranslateUI();
-    } else if (event->type() == QEvent::StyleChange) {
+    } else if (event->type() == QEvent::StyleChange && !Spotlight::IsBigPictureActive()) {
         image->setPixmap(Spotlight::IconPixmap(u"folder-open", 40, Spotlight::Color::TextMuted(),
                                                devicePixelRatioF()));
     }

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // An attribute load with a register offset (ALD a[Rn + offset]) goes through an indexed load
-// function in the SPIR-V and GLSL backends. In tessellation control, tessellation evaluation and
+// function in the SPIR-V backend. In tessellation control, tessellation evaluation and
 // geometry programs the inputs are arrays of vertices, so that function takes the vertex and
-// indexes by it. The GLSL check needs the OpenGL backends. The programs are written by hand from
+// indexes by it. The programs are written by hand from
 // the instruction encodings.
 
 #include <array>
@@ -31,9 +31,6 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/program_header.h"
 #include "shader_recompiler/runtime_info.h"
-#ifdef LICHII_TEST_GL_BACKENDS
-#include "shader_recompiler/backend/glsl/emit_glsl.h"
-#endif
 
 namespace {
 
@@ -319,50 +316,6 @@ std::size_t InputAccessChains(const Module& module, bool& all_match) {
     return chains;
 }
 
-#ifdef LICHII_TEST_GL_BACKENDS
-const char* GlslStageExtension(Stage stage) {
-    switch (stage) {
-    case Stage::TessellationControl:
-        return "tesc";
-    case Stage::TessellationEval:
-        return "tese";
-    default:
-        return "geom";
-    }
-}
-
-std::string EmitGlsl(Stage stage) {
-    Translation translation;
-    Shader::IR::Program program{translation.Translate(stage)};
-    Shader::Backend::Bindings bindings;
-    std::string glsl{Shader::Backend::GLSL::EmitGLSL(Shader::Profile{}, MakeRuntimeInfo(program),
-                                                     program, bindings)};
-    if (const char* const output_dir{std::getenv("EDEN_TESS_INDEXED_TEST_OUTPUT")}) {
-        std::ofstream file{std::filesystem::path{output_dir} /
-                           fmt::format("indexed_load.{}", GlslStageExtension(stage))};
-        file << glsl;
-    }
-    return glsl;
-}
-
-/// Whether every call to IndexedAttrLoad passes a second argument after the offset
-bool CallsPassVertex(const std::string& glsl) {
-    static constexpr std::string_view call{"=IndexedAttrLoad(int("};
-    std::size_t calls{};
-    for (std::size_t at = glsl.find(call); at != std::string::npos; at = glsl.find(call, at + 1)) {
-        ++calls;
-        int depth{1};
-        std::size_t end{at + call.size()};
-        for (; end < glsl.size() && depth > 0; ++end) {
-            depth += glsl[end] == '(' ? 1 : glsl[end] == ')' ? -1 : 0;
-        }
-        if (end >= glsl.size() || glsl[end] != ',') {
-            return false;
-        }
-    }
-    return calls > 0;
-}
-#endif
 
 } // Anonymous namespace
 
@@ -381,19 +334,3 @@ TEST_CASE("An indexed attribute load in tessellation and geometry programs index
         CHECK(all_match);
     }
 }
-
-#ifdef LICHII_TEST_GL_BACKENDS
-TEST_CASE("An indexed attribute load in tessellation and geometry programs indexes by the vertex "
-          "in GLSL",
-          "[shader][tessellation]") {
-    for (const Stage stage :
-         {Stage::TessellationControl, Stage::TessellationEval, Stage::Geometry}) {
-        CAPTURE(StageName(stage));
-        const std::string glsl{EmitGlsl(stage)};
-        CHECK(glsl.find("float IndexedAttrLoad(int offset,uint vertex)") != std::string::npos);
-        CHECK(glsl.find("return gl_in[vertex].gl_Position[masked_index];") != std::string::npos);
-        CHECK(glsl.find("return in_attr0[vertex][masked_index];") != std::string::npos);
-        CHECK(CallsPassVertex(glsl));
-    }
-}
-#endif

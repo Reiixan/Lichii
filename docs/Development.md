@@ -1,47 +1,8 @@
 # Development guidelines
 
-## License Headers
+## Contributing and licensing
 
-All commits must have proper license header accreditation.
-
-You can easily add all necessary license headers by running:
-
-```sh
-git fetch origin master:master
-.ci/license-header.sh -u -c
-git push
-```
-
-Alternatively, you may omit `-c` and do an amend commit:
-
-```sh
-git fetch origin master:master
-.ci/license-header.sh
-git commit --amend -a --no-edit
-```
-
-If the work is licensed/vendored from other people or projects, you may omit the license headers. Additionally, if you wish to retain authorship over a piece of code, you may attribute it to yourself; however, the code may be changed at any given point and brought under the attribution of Eden.
-
-For more information on the license header script, run `.ci/license-header.sh -h`.
-
-## Pull Requests
-
-Pull requests are only to be merged by core developers when properly tested and discussions conclude on Discord or other communication channels. Labels are recommended but not required. However, all PRs MUST be namespaced and optionally typed:
-
-```txt
-[cmake] refactor: CPM over submodules
-[desktop] feat: implement firmware install from ZIP
-[hle] stub fw20 functions
-[core] test: raise maximum CPU cores to 6
-[cmake, core] Unbreak FreeBSD Building Process
-```
-
-- The level of namespacing is generally left to the committer's choice.
-- However, we never recommend going more than two levels *except* in `hle`, in which case you may go as many as four levels depending on the specificity of your changes.
-- Ocassionally, up to two additional namespaces may be provided for more clarity.
-  - Changes that affect the entire project (sans CMake changes) should be namespaced as `meta`.
-- Maintainers are permitted to change namespaces at will.
-- Commits within PRs are not required to be namespaced, but it is highly recommended.
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for pull request expectations, test reporting, and copyright/license notice requirements. Keep original copyright headers and third-party license notices intact when modifying or porting code.
 
 ## Adding new settings
 

@@ -237,7 +237,7 @@ public:
 
 // RoomImpl
 void Room::RoomImpl::StartLoop() {
-    room_thread.emplace([&](std::stop_token stoken) {
+    room_thread.emplace([&] {
         while (state != State::Closed) {
             ENetEvent event;
             if (enet_host_service(server, &event, 5) > 0) {

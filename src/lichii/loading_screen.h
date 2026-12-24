@@ -31,6 +31,7 @@ public:
 
     void Prepare(Loader::AppLoader& loader, QString game_title = {}, QString game_version = {});
     void SetCancelAction(QAction* action);
+    void SetBigPictureMode(bool enabled);
     void Clear();
     void OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total);
     void OnLoadComplete();

@@ -10,6 +10,7 @@
 #include <variant>
 
 #include "common/common_types.h"
+#include "common/nx2_activity.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/host1x/codecs/decoder.h"
 #include "video_core/host1x/codecs/h264.h"
@@ -50,6 +51,7 @@ private:
     > decoder = std::monostate{};
     s32 id;
     u32 syncpoint;
+    Common::Nx2Activity::Meter activity{"video decoder", "nvdec", {"frames"}};
 };
 
 } // namespace Host1x

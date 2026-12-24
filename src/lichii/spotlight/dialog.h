@@ -7,7 +7,10 @@
 #include <QDialog>
 #include <QStringView>
 
+class QAbstractButton;
+class QHBoxLayout;
 class QMessageBox;
+class QVBoxLayout;
 
 namespace Spotlight {
 
@@ -21,9 +24,10 @@ class Dialog : public QDialog {
     Q_OBJECT
 public:
     explicit Dialog(QWidget* parent = nullptr, Qt::WindowFlags flags = {});
+    void ShowWithControllerFocus();
 
     /// Content chrome draws only the card: the contents bring their own header and buttons.
-    enum class Chrome { Content };
+    enum class Chrome { Content, Message };
     Dialog(QWidget* parent, Chrome chrome);
 
     /// A muted line under the title, such as what the dialog does. Empty hides it.
@@ -36,12 +40,38 @@ public:
     /// Fixes the width of the card, shadow excluded, to the width Paper draws it, such as 600.
     void SetCardWidth(int width);
 
+    void SetBigPictureCardWidth(int width);
+    bool IsPhoneDialog() const;
+
     /// Hides the title, for a dialog whose contents start with their own heading. The close button
     /// stays.
     void SetTitleVisible(bool visible);
 
     /// Hides the close button, for a card that only its own buttons may close, such as progress.
     void SetCloseVisible(bool visible);
+};
+
+class PromptCard final : public QWidget {
+public:
+    PromptCard(QDialog* dialog, const QString& title, const QString& text, QStringView icon,
+               const QColor& tint, bool controller_cues);
+    QAbstractButton* AddButton(const QString& label, bool accent);
+    void AddCheckBox(QAbstractButton* check);
+    bool IsSheet() const {
+        return sheet;
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+
+private:
+    QVBoxLayout* column;
+    QHBoxLayout* buttons;
+    bool sheet;
+    int radius;
+    int button_height;
+    int button_font;
+    bool glyphs;
 };
 
 /// Whether the system rounds windows and draws their border itself, as Windows 11 does.
@@ -70,5 +100,6 @@ void MarkSuccess(QMessageBox* box);
 /// QInputDialog and QProgressDialog; message boxes get Paper's message layout, with the icon
 /// beside the title and text.
 void AdoptDialogChrome(QDialog* dialog, bool close_button = true);
+void AdoptFormDialog(QDialog* dialog, int card_width, QStringView icon, QStringView subtitle);
 
 } // namespace Spotlight

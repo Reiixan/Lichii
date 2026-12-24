@@ -15,6 +15,7 @@
 #include "core/frontend/framebuffer_layout.h"
 #include "core/loader/loader.h"
 #include "lichii/spotlight/dither.h"
+#include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -38,7 +39,7 @@ public:
         setText(text);
         setFixedHeight(42);
         setCursor(Qt::PointingHandCursor);
-        setFocusPolicy(Qt::TabFocus);
+        setFocusPolicy(IsBigPictureActive() ? Qt::StrongFocus : Qt::TabFocus);
     }
 
     void SetHint(QString text) {
@@ -47,12 +48,22 @@ public:
         update();
     }
 
+    void SetLayout(qreal factor, bool compact) {
+        scale = factor;
+        phone = compact;
+        setFixedHeight(qRound((phone ? 44 : IsBigPictureActive() ? 40 : 42) * scale));
+        setFocusPolicy(IsBigPictureActive() ? Qt::StrongFocus : Qt::TabFocus);
+    }
+
     QSize sizeHint() const override {
-        int width = 18 + 16 + 8 + QFontMetrics(Font(14, 600)).horizontalAdvance(text()) + 18;
-        if (!hint.isEmpty()) {
-            width += 8 + QFontMetrics(Font(12)).horizontalAdvance(hint);
+        const int pad = IsBigPictureActive() && !phone ? 16 : 18;
+        int width =
+            pad * 2 + 16 + 8 + QFontMetrics(Font(phone ? 15 : 14, 600)).horizontalAdvance(text());
+        if (!phone && !hint.isEmpty()) {
+            width += 8 + QFontMetrics(Font(12)).horizontalAdvance(hint) +
+                     (IsBigPictureActive() ? 12 : 0);
         }
-        return {width, 42};
+        return {qRound(width * scale), height()};
     }
 
 protected:
@@ -67,16 +78,33 @@ protected:
             fill.setAlphaF(fill.alphaF() * 0.4f);
             ink.setAlphaF(0.45f);
         }
-        painter.setPen(hasFocus() ? QPen(Color::Text()) : Qt::NoPen);
+        const bool bp = IsBigPictureActive();
+        painter.scale(scale, scale);
+        const QRect bounds{QPoint{}, size() / scale};
+        painter.setPen(hasFocus() ? (bp ? QPen(Color::Text(), 2.0) : QPen(Color::Text()))
+                                  : Qt::NoPen);
         painter.setBrush(fill);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 21, 21);
-        painter.drawPixmap(18, 13, IconPixmap(icon_name, 16, ink, devicePixelRatioF()));
-        painter.setFont(Font(14, 600));
+        const qreal inset = bp ? 1.0 : 0.5;
+        const int pad = bp && !phone ? 16 : 18;
+        painter.drawRoundedRect(QRectF(bounds).adjusted(inset, inset, -inset, -inset), 21, 21);
+        painter.drawPixmap(pad, (bounds.height() - 16) / 2,
+                           IconPixmap(icon_name, 16, ink, devicePixelRatioF() * scale));
+        painter.setFont(Font(phone ? 15 : 14, 600));
         painter.setPen(ink);
         const int label = painter.fontMetrics().horizontalAdvance(text());
-        painter.drawText(QRect{42, 0, label + 1, height()}, Qt::AlignVCenter, text());
-        if (!hint.isEmpty()) {
+        painter.drawText(QRect{pad + 24, 0, label + 1, bounds.height()}, Qt::AlignVCenter, text());
+        if (!phone && !hint.isEmpty()) {
             painter.setFont(Font(12));
+            if (bp) {
+                const QRect key{pad + 32 + label, (bounds.height() - 22) / 2,
+                                painter.fontMetrics().horizontalAdvance(hint) + 12, 22};
+                painter.setBrush(Color::Fill());
+                painter.setPen(Color::Stroke());
+                painter.drawRoundedRect(key, 5, 5);
+                painter.setPen(Secondary());
+                painter.drawText(key, Qt::AlignCenter, hint);
+                return;
+            }
             painter.setPen(Secondary());
             painter.drawText(QRect{50 + label, 0, width() - 50 - label, height()}, Qt::AlignVCenter,
                              hint);
@@ -94,6 +122,8 @@ private:
     QString icon_name;
     QString hint;
     bool accent;
+    qreal scale = 1.0;
+    bool phone = false;
 };
 
 } // namespace
@@ -135,6 +165,9 @@ LoadingScreen::LoadingScreen(QWidget* parent) : QWidget(parent), stage(LoadCallb
     skip_button = skip;
     connect(skip_button, &QAbstractButton::clicked, this, [this] {
         VideoCommon::ShaderWarm::RequestSkipWarm();
+        if (IsBigPictureActive() && skip_button->hasFocus() && cancel_button->isVisible()) {
+            cancel_button->setFocus(Qt::TabFocusReason);
+        }
         skip_button->setEnabled(false);
     });
 
@@ -143,6 +176,19 @@ LoadingScreen::LoadingScreen(QWidget* parent) : QWidget(parent), stage(LoadCallb
 }
 
 LoadingScreen::~LoadingScreen() = default;
+
+void LoadingScreen::SetBigPictureMode(bool enabled) {
+    if (enabled) {
+        setMinimumSize(0, 0);
+    } else {
+        setMinimumSize(Layout::MinimumSize::Width, Layout::MinimumSize::Height);
+    }
+    LayoutButtons();
+    if (isVisible()) {
+        UpdateBackdrop();
+        update();
+    }
+}
 
 void LoadingScreen::SetCancelAction(QAction* action) {
     cancel_action = action;
@@ -231,8 +277,11 @@ void LoadingScreen::OnLoadProgress(LoadCallbackStage next, std::size_t value, st
         skip_button->setEnabled(true);
         LayoutButtons();
     }
-    current = std::min(value, target);
-    total = target;
+    if (!IsBigPictureActive() || stage != LoadCallbackStage::Complete || target != 0 ||
+        current != total) {
+        current = std::min(value, target);
+        total = target;
+    }
     estimate.clear();
     if (total != 0 && current < total) {
         if (slow_shader_start == steady_clock::time_point{} &&
@@ -263,6 +312,19 @@ void LoadingScreen::OnLoadProgress(LoadCallbackStage next, std::size_t value, st
 }
 
 QRect LoadingScreen::ContentRect() const {
+    if (FormFactorForSize(size()) == BigPictureFormFactor::Phone) {
+        const int margin = 20;
+        const int art_size = std::clamp(height() - 410, 0, 120);
+        const int top = std::clamp(height() * 120 / 844, 0, std::max(0, height() - art_size - 390));
+        return QRect{margin, top + art_size + 24, std::max(0, width() - 2 * margin), art_size};
+    }
+    if (FormFactorForSize(size()) == BigPictureFormFactor::TV) {
+        const qreal scale = GameOverlayScale(size());
+        const int left = qRound(304 * scale);
+        const int top =
+            std::min(qRound(height() * 230.0 / 1080), std::max(18, height() - qRound(350 * scale)));
+        return {left, top, width() - left - qRound(64 * scale), qRound(200 * scale)};
+    }
     const int margin = std::min(64, width() / 18);
     const int art_size = std::min(200, width() / 4);
     const int gap = std::min(40, width() / 24);
@@ -272,13 +334,16 @@ QRect LoadingScreen::ContentRect() const {
 
 void LoadingScreen::LayoutButtons() {
     const QRect content = ContentRect();
+    const bool phone = FormFactorForSize(size()) == BigPictureFormFactor::Phone;
+    const qreal scale = GameOverlayScale(size());
     int x = content.left();
-    const int y = content.top() + 245;
+    const int y = content.top() + qRound((phone ? 233 : 245) * scale);
     for (auto* button : {skip_button, cancel_button}) {
+        static_cast<LoadingButton*>(button)->SetLayout(scale, phone);
         if (!button->isHidden()) {
             const QSize size = button->sizeHint();
             button->setGeometry(QRect{QPoint{x, y}, size});
-            x += size.width() + 10;
+            x += size.width() + qRound(10 * scale);
         }
     }
 }
@@ -299,21 +364,36 @@ void LoadingScreen::UpdateBackdrop() {
     }
     const qreal ratio = devicePixelRatioF();
     const int art_size = ContentRect().height();
-    art = icon.isNull() ? QPixmap{}
-                        : icon.scaled(QSize{art_size, art_size} * ratio, Qt::KeepAspectRatio,
-                                      Qt::SmoothTransformation);
+    art = icon.isNull() || art_size == 0
+              ? QPixmap{}
+              : icon.scaled(QSize{art_size, art_size} * ratio, Qt::KeepAspectRatio,
+                            Qt::SmoothTransformation);
     art.setDevicePixelRatio(ratio);
 
     backdrop_settle.stop();
     backdrop_scrim = Color::Scrim();
     backdrop = QPixmap::fromImage(PaintDithered(size() * ratio, ratio, [this](QPainter& painter) {
         painter.fillRect(rect(), Color::Scrim());
+        const bool phone = FormFactorForSize(size()) == BigPictureFormFactor::Phone;
         if (!hero_art.isNull()) {
-            HeroArt::Paint(painter, QRectF(rect()), hero_art);
+            QRectF hero(rect());
+            if (phone) {
+                hero.setHeight(height() * 520.0 / 844);
+            }
+            HeroArt::Paint(painter, hero, hero_art);
         } else if (tint.isValid()) {
             painter.fillRect(rect(), tint);
         }
         auto shade = Color::Scrim();
+        if (phone) {
+            QLinearGradient scrim(0, 0, 0, height());
+            scrim.setColorAt(0, Color::WithAlpha(shade, 0xe0));
+            scrim.setColorAt(0.30, Color::WithAlpha(shade, 0xb3));
+            scrim.setColorAt(0.58, Color::WithAlpha(shade, 0xf2));
+            scrim.setColorAt(0.70, shade);
+            painter.fillRect(rect(), scrim);
+            return;
+        }
         QLinearGradient horizontal(0, 0, width(), 0);
         shade.setAlpha(0xf5);
         horizontal.setColorAt(0, shade);
@@ -352,12 +432,20 @@ void LoadingScreen::paintEvent(QPaintEvent*) {
     }
 
     const QRect content = ContentRect();
-    const int margin = std::min(64, width() / 18);
+    const auto factor = FormFactorForSize(size());
+    const bool phone = factor == BigPictureFormFactor::Phone;
+    const qreal scale = GameOverlayScale(size());
+    const int margin = phone                                ? 20
+                       : factor == BigPictureFormFactor::TV ? qRound(64 * scale)
+                                                            : std::min(64, width() / 18);
     const int art_size = content.height();
-    PaintWholeIcon(painter, QRect{margin, content.top(), art_size, art_size}, art, 22);
+    const QRect art_rect = phone ? QRect{margin, content.top() - art_size - 24, art_size, art_size}
+                                 : QRect{margin, content.top(), art_size, art_size};
+    PaintWholeIcon(painter, art_rect, art, 22 * scale);
 
     painter.translate(content.topLeft());
-    const int available = content.width();
+    painter.scale(scale, scale);
+    const int available = qRound(content.width() / scale);
     const auto draw_line = [&](QRectF area, const QString& text, const QFont& font,
                                const QColor& color, Qt::Alignment alignment = Qt::AlignLeft) {
         painter.setPen(color);
@@ -377,7 +465,11 @@ void LoadingScreen::paintEvent(QPaintEvent*) {
               switch2 ? Color::OnAccent() : Color::Text(), Qt::AlignHCenter);
     draw_line(QRectF{qreal(badge + 8), 0, qreal(available - badge - 8), 24}, version, Font(13),
               Secondary());
-    draw_line(QRectF{0, 30, qreal(available), 48}, title, DisplayFont(40), Color::Text());
+    draw_line(QRectF{0, 30, qreal(available), phone ? 36.0 : 48.0}, title,
+              DisplayFont(phone ? 30 : 40), Color::Text());
+    if (phone) {
+        painter.translate(0, -12);
+    }
 
     const bool warm = stage == LoadCallbackStage::Warm;
     const int active = stage == LoadCallbackStage::Prepare    ? 0
@@ -392,8 +484,8 @@ void LoadingScreen::paintEvent(QPaintEvent*) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(Color::Accent());
             painter.drawEllipse(marker);
-            painter.drawPixmap(QPointF{4, y + 8},
-                               IconPixmap(u"check", 14, Color::OnAccent(), devicePixelRatioF()));
+            painter.drawPixmap(QPointF{4, y + 8}, IconPixmap(u"check", 14, Color::OnAccent(),
+                                                             devicePixelRatioF() * scale));
         } else if (i == active) {
             painter.setPen(QPen(Color::Accent(), 2));
             painter.setBrush(Qt::NoBrush);
@@ -436,7 +528,7 @@ void LoadingScreen::paintEvent(QPaintEvent*) {
                                   "in the library to turn off")
                              : tr("Precache Shaders is on in Graphics settings");
     painter.drawPixmap(QPointF{0, 311}, IconPixmap(warm ? u"cpu" : u"info", 16, Color::TextSoft(),
-                                                   devicePixelRatioF()));
+                                                   devicePixelRatioF() * scale));
     painter.setFont(Font(12));
     painter.setPen(Secondary());
     painter.drawText(QRect{24, 311, available - 24, 40}, Qt::TextWordWrap, note);

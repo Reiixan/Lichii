@@ -348,10 +348,9 @@ public:
     /**
      * Get the first workbuffer assigned to this effect.
      *
-     * @param index - Workbuffer index. Unused.
      * @return Address of the buffer.
      */
-    CpuAddr GetSingleBuffer([[maybe_unused]] const s32 index) {
+    CpuAddr GetSingleBuffer() {
         if (enabled) {
             return workbuffers[0].GetReference(true);
         }

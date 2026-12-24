@@ -19,10 +19,12 @@ public:
     void SetTone(Tone tone);
 
 protected:
+    void changeEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
 
 private:
     Tone tone = Tone::Neutral;
+    bool large = false;
 };
 
 } // namespace Spotlight

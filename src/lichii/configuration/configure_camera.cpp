@@ -20,11 +20,28 @@
 #include "input_common/main.h"
 #include "ui_configure_camera.h"
 #include "lichii/configuration/configure_camera.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/dialog.h"
 
 ConfigureCamera::ConfigureCamera(QWidget* parent, InputCommon::InputSubsystem* input_subsystem_)
     : QDialog(parent), input_subsystem{input_subsystem_},
       ui(std::make_unique<Ui::ConfigureCamera>()) {
     ui->setupUi(this);
+    if (Spotlight::IsBigPictureActive()) {
+        Spotlight::AdoptDialogChrome(this);
+        ui->label_2->setMinimumWidth(0);
+        ui->label_2->setWordWrap(true);
+        ui->ir_sensor_combo_box->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        ui->ir_sensor_combo_box->setAccessibleName(ui->label_3->text());
+        ui->gridLayout->setColumnStretch(2, 1);
+        ui->preview_box->setAlignment(Qt::AlignCenter);
+        if (Spotlight::FormFactorForSize(parent->window()->size()) ==
+            Spotlight::BigPictureFormFactor::Phone) {
+            ui->preview_box->setFixedSize(240, 180);
+            ui->preview_box->setScaledContents(true);
+            ui->horizontalLayout->setDirection(QBoxLayout::TopToBottom);
+        }
+    }
 
     connect(ui->restore_defaults_button, &QPushButton::clicked, this,
             &ConfigureCamera::RestoreDefaults);

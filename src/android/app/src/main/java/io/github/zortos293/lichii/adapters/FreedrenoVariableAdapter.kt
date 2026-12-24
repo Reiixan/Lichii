@@ -3,7 +3,6 @@
 
 package io.github.zortos293.lichii.adapters
 
-import android.content.Context
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.recyclerview.widget.DiffUtil
@@ -17,8 +16,7 @@ import io.github.zortos293.lichii.utils.NativeFreedrenoConfig
  * Adapter for displaying currently set Freedreno environment variables in a list.
  */
 class FreedrenoVariableAdapter(
-    private val context: Context,
-    private val onItemClicked: (FreedrenoVariable, () -> Unit) -> Unit
+    private val onItemClicked: (() -> Unit) -> Unit
 ) : ListAdapter<FreedrenoVariable, FreedrenoVariableAdapter.VariableViewHolder>(DiffCallback) {
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VariableViewHolder {
@@ -42,7 +40,7 @@ class FreedrenoVariableAdapter(
             binding.variableValue.text = variable.value
 
             binding.buttonDelete.setOnClickListener {
-                onItemClicked(variable) {
+                onItemClicked {
                     NativeFreedrenoConfig.clearFreedrenoEnv(variable.name)
                 }
             }

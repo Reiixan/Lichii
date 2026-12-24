@@ -16,13 +16,11 @@
 
 ## Arch Linux
 
-Eden is also available as an [AUR package](https://aur.archlinux.org/packages/eden-git). If you are unable to build, either use that or compare your process to the PKGBUILD.
+A draft `lichii-git` PKGBUILD is available in [`dist/packaging/arch/lichii-git/`](../dist/packaging/arch/lichii-git/README.md). Compare your build flags and dependencies against it if you hit packaging issues.
 
 ## Gentoo Linux
 
-[`games-emulation/eden`](https://gitweb.gentoo.org/repo/proj/guru.git/tree/games-emulation/eden) is available in the GURU. This repository also contains some additional dependencies, such as mcl, sirit, oaknut, etc.
-
-If you're having issues with building, always consult that ebuild.
+The Gentoo GURU overlay contains several dependencies (such as `mcl`, `sirit`, and `oaknut`) alongside upstream's `games-emulation/eden` ebuild, which can be used as a reference for dependency flags.
 
 ## macOS
 
@@ -108,7 +106,7 @@ If you have `quazip1_qt6_devel`, uninstall it. It may call `Core5Compat` on CMak
 
 ## OpenBSD
 
-System boost doesn't have `context` (as of 7.8); so you may need to specify `-DLICHII_USE_CPM=ON -DBoost_FORCE_BUNDLED=ON`.
+System boost doesn't have `context` (as of 7.8); so you may need to specify `-DBoost_FORCE_BUNDLED=ON`.
 
 After configuration, you may need to modify `externals/ffmpeg/CMakeFiles/ffmpeg-build/build.make` to use `-j$(nproc)` instead of just `-j`.
 
@@ -220,18 +218,18 @@ deps() {
             cp "$dllpath" "$dll"
 
             # also grab the dependencies of the dependent DLL; e.g.
-            # double-conversion is a dep of Qt6Core.dll but NOT eden.exe
+            # double-conversion is a dep of Qt6Core.dll but NOT lichii.exe
             deps "$dllpath"
         fi
     done
 }
 
-# NB: must be done in a directory containing eden.exe
-deps eden.exe
+# NB: must be done in a directory containing lichii.exe
+deps lichii.exe
 
 # deploy Qt plugins and such
 windeployqt6 --no-compiler-runtime --no-opengl-sw --no-system-dxc-compiler \
-    --no-system-d3d-compiler eden.exe
+    --no-system-d3d-compiler lichii.exe
 
 # grab deps for Qt plugins
 find ./*/ -name "*.dll" | while read -r dll; do deps "$dll"; done

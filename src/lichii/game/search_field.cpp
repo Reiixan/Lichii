@@ -15,7 +15,8 @@
 #include "lichii/spotlight/widgets.h"
 
 GameListSearchField::GameListSearchField(QWidget* parent)
-    : QLineEdit(parent), keycap(new Spotlight::KeyCap(QStringLiteral("Ctrl F"), this)),
+    : QLineEdit(parent),
+      keycap(new Spotlight::KeyCap(QStringLiteral("Ctrl F"), this, Spotlight::ControllerGlyph::Y)),
       clear_button(new QToolButton(this)) {
     setFixedHeight(40);
     setMinimumWidth(145);
@@ -38,7 +39,29 @@ GameListSearchField::GameListSearchField(QWidget* parent)
 }
 
 QSize GameListSearchField::sizeHint() const {
-    return {300, 40};
+    return {maximumWidth() < QWIDGETSIZE_MAX ? maximumWidth() : 300, height()};
+}
+
+void GameListSearchField::SetFieldHeight(int next_height, int max_width) {
+    setFixedHeight(next_height);
+    setMaximumWidth(max_width);
+    const bool tv_size = next_height >= 54;
+    const qreal scale = tv_size ? next_height / 60.0 : 1.0;
+    const int font_px = tv_size ? qRound(21.0 * scale) : 14;
+    const int font_weight = tv_size ? 500 : 400;
+    setFont(Spotlight::Font(font_px, font_weight));
+    setStyleSheet(QStringLiteral("QLineEdit { background: transparent; border: none; padding: 0; "
+                                 "font-size: %1px; font-weight: %2; } "
+                                 "QToolButton { background: transparent; border: none; padding: 0; }")
+                      .arg(font_px)
+                      .arg(font_weight));
+    if (tv_size) {
+        keycap->SetScale(qRound(17.0 * scale), qRound(30.0 * scale), qRound(10.0 * scale));
+    } else {
+        keycap->SetScale(11, 24, 8);
+    }
+    UpdateAffordances();
+    updateGeometry();
 }
 
 void GameListSearchField::SetShortcutLabel(const QString& label) {
@@ -48,14 +71,20 @@ void GameListSearchField::SetShortcutLabel(const QString& label) {
 }
 
 void GameListSearchField::UpdateAffordances() {
+    const bool tv_size = height() >= 54;
+    const qreal scale = tv_size ? height() / 60.0 : 1.0;
+    const int pad = tv_size ? qRound(18.0 * scale) : 8;
+    const int left_margin = tv_size ? qRound(58.0 * scale) : 38;
     keycap->adjustSize();
-    keycap->move(width() - keycap->width() - 8, (height() - keycap->height()) / 2);
-    clear_button->move(width() - clear_button->width() - 8,
+    keycap->move(width() - keycap->width() - pad, (height() - keycap->height()) / 2);
+    clear_button->move(width() - clear_button->width() - pad,
                        (height() - clear_button->height()) / 2);
-    const bool show_hint = has_shortcut && !hasFocus() && text().isEmpty() && width() >= 170;
+    const bool show_hint = (Spotlight::IsBigPictureActive() || has_shortcut) && !hasFocus() &&
+                           text().isEmpty() && width() >= 170;
     keycap->setVisible(show_hint);
     clear_button->setVisible(!text().isEmpty());
-    setTextMargins(38, 0, (show_hint ? keycap->width() : !text().isEmpty() ? 26 : 0) + 10, 0);
+    setTextMargins(left_margin, 0,
+                   (show_hint ? keycap->width() : !text().isEmpty() ? 26 : 0) + pad + 4, 0);
     update();
 }
 
@@ -100,11 +129,17 @@ void GameListSearchField::paintEvent(QPaintEvent* event) {
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(hasFocus() ? Spotlight::Color::Accent() : Spotlight::Color::Stroke());
         painter.setBrush(Spotlight::Color::Control());
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 20, 20);
+        const qreal radius = height() / 2.0;
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
         auto ink = Spotlight::Color::Text();
         ink.setAlphaF(0.72f);
+        const bool tv_size = height() >= 54;
+        const qreal scale = tv_size ? height() / 60.0 : 1.0;
+        const int icon_size = tv_size ? qRound(23.0 * scale) : 16;
+        const int icon_x = tv_size ? qRound(22.0 * scale) : 14;
         painter.drawPixmap(
-            14, 12, Spotlight::IconPixmap(u"magnifying-glass", 16, ink, devicePixelRatioF()));
+            icon_x, (height() - icon_size) / 2,
+            Spotlight::IconPixmap(u"magnifying-glass", icon_size, ink, devicePixelRatioF()));
     }
     QLineEdit::paintEvent(event);
 }

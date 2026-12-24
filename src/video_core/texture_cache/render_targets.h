@@ -27,6 +27,12 @@ struct RenderTargets {
         return result;
     }
 
+    [[nodiscard]] constexpr RenderTargets ForColorClear(u32 slot) const noexcept {
+        auto result = WithColorSlots(static_cast<u8>(1u << slot));
+        result.depth_buffer_id = {};
+        return result;
+    }
+
     constexpr bool Contains(std::span<const ImageViewId> elements) const noexcept {
         const auto contains = [elements](ImageViewId item) {
             return std::ranges::find(elements, item) != elements.end();

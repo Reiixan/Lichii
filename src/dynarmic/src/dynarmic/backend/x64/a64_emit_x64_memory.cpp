@@ -309,6 +309,36 @@ void A64EmitX64::GenFastmemFallbacks() {
                     PerfMapRegister(excl_fn, code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
                 }
             }
+
+            if (ordered || !conf.fp_memory_in_xmm) {
+                continue;
+            }
+            // Move the value through a GPR for the fallbacks above. The push also keeps the stack
+            // aligned for them.
+            const Xbyak::Reg64 tmp = vaddr_idx == rax.getIdx() ? rcx : rax;
+            for (const size_t bitsize : {32, 64}) {
+                for (int value_idx = 1; value_idx < 16; ++value_idx) {
+                    code.align();
+                    const auto read_fn = code.getCurr<void (*)()>();
+                    read_fallbacks[ordered][FallbackXmmIndex(bitsize)][vaddr_idx][value_idx] = read_fn;
+                    code.push(tmp);
+                    code.call(read_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr_idx][tmp.getIdx()]);
+                    code.movq(Xbyak::Xmm{value_idx}, tmp);
+                    code.pop(tmp);
+                    code.ret();
+                    PerfMapRegister(read_fn, code.getCurr(), fmt::format("a64_read_fallback_xmm_{}", bitsize));
+
+                    code.align();
+                    const auto write_fn = code.getCurr<void (*)()>();
+                    write_fallbacks[ordered][FallbackXmmIndex(bitsize)][vaddr_idx][value_idx] = write_fn;
+                    code.push(tmp);
+                    code.movq(tmp, Xbyak::Xmm{value_idx});
+                    code.call(write_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr_idx][tmp.getIdx()]);
+                    code.pop(tmp);
+                    code.ret();
+                    PerfMapRegister(write_fn, code.getCurr(), fmt::format("a64_write_fallback_xmm_{}", bitsize));
+                }
+            }
         }
     }
 }

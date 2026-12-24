@@ -158,12 +158,11 @@ static void UpdateI3dl2ReverbEffectParameter(const I3dl2ReverbInfo::ParameterVer
 /**
  * Initialize a new I3dl2ReverbInfo state according to the given parameters.
  *
- * @param params     - Input parameters to update the state.
- * @param state      - State to be updated.
- * @param workbuffer - Game-supplied memory for the state. (Unused)
+ * @param params - Input parameters to update the state.
+ * @param state  - State to be updated.
  */
 static void InitializeI3dl2ReverbEffect(const I3dl2ReverbInfo::ParameterVersion1& params,
-                                        I3dl2ReverbInfo::State& state, const CpuAddr workbuffer) {
+                                        I3dl2ReverbInfo::State& state) {
     state = {};
     Common::FixedPoint<50, 14> delay{static_cast<f32>(params.sample_rate) / 1000};
 
@@ -193,11 +192,10 @@ static void InitializeI3dl2ReverbEffect(const I3dl2ReverbInfo::ParameterVersion1
  * @param inputs        - Array of input mix buffers to copy.
  * @param outputs       - Array of output mix buffers to receive copy.
  * @param channel_count - Number of channels in inputs and outputs.
- * @param sample_count  - Number of samples within each channel (unused).
  */
 static void ApplyI3dl2ReverbEffectBypass(std::span<std::span<const s32>> inputs,
-                                         std::span<std::span<s32>> outputs, const u32 channel_count,
-                                         [[maybe_unused]] const u32 sample_count) {
+                                         std::span<std::span<s32>> outputs,
+                                         const u32 channel_count) {
     for (u32 i = 0; i < channel_count; i++) {
         if (inputs[i].data() != outputs[i].data()) {
             std::memcpy(outputs[i].data(), inputs[i].data(), outputs[i].size_bytes());
@@ -388,11 +386,11 @@ static void ApplyI3dl2ReverbEffect(const I3dl2ReverbInfo::ParameterVersion1& par
             ApplyI3dl2ReverbEffect<6>(state, inputs, outputs, sample_count);
             break;
         default:
-            ApplyI3dl2ReverbEffectBypass(inputs, outputs, params.channel_count, sample_count);
+            ApplyI3dl2ReverbEffectBypass(inputs, outputs, params.channel_count);
             break;
         }
     } else {
-        ApplyI3dl2ReverbEffectBypass(inputs, outputs, params.channel_count, sample_count);
+        ApplyI3dl2ReverbEffectBypass(inputs, outputs, params.channel_count);
     }
 }
 
@@ -426,7 +424,7 @@ void I3dl2ReverbCommand::Process(const AudioRenderer::CommandListProcessor& proc
         if (parameter.state == I3dl2ReverbInfo::ParameterState::Updating) {
             UpdateI3dl2ReverbEffectParameter(parameter, *state_, false);
         } else if (parameter.state == I3dl2ReverbInfo::ParameterState::Initialized) {
-            InitializeI3dl2ReverbEffect(parameter, *state_, workbuffer);
+            InitializeI3dl2ReverbEffect(parameter, *state_);
         }
     }
     ApplyI3dl2ReverbEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,

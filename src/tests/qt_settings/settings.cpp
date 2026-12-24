@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <filesystem>
 #include <system_error>
 #include <QCheckBox>
@@ -13,6 +14,7 @@
 #include <QHelpEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QRawFont>
 #include <QScrollArea>
@@ -24,12 +26,20 @@
 #include <QTextDocument>
 #include <QToolTip>
 #include <QVBoxLayout>
+#include <SDL3/SDL.h>
 #include "common/fs/path_util.h"
 #include "common/fs/profile_migration.h"
 #include "common/scope_exit.h"
 #include <QTextLayout>
 #include "common/settings.h"
+#include "core/core.h"
 #include "frontend_common/profile_import.h"
+#include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/hid_core.h"
+#include "input_common/main.h"
+#include "lichii/bug_report_dialog.h"
+#include "lichii/bug_report_privacy_dialog.h"
+#include "lichii/util/controller_navigation.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/quick_settings.h"
@@ -53,6 +63,128 @@ class SettingsTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void GamepadNavigation() {
+        using namespace Common::FS;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const std::filesystem::path root{temp.path().toStdU16String()};
+        const auto nand = GetEdenPath(EdenPath::NANDDir);
+        const auto sdmc = GetEdenPath(EdenPath::SDMCDir);
+        std::filesystem::create_directories(nand);
+        std::filesystem::create_directories(sdmc);
+        SetEdenPath(EdenPath::NANDDir, root);
+        SetEdenPath(EdenPath::SDMCDir, root);
+        SCOPE_EXIT {
+            SetEdenPath(EdenPath::NANDDir, nand);
+            SetEdenPath(EdenPath::SDMCDir, sdmc);
+        };
+        const bool old = Settings::values.controller_navigation.GetValue();
+        Settings::values.controller_navigation = false;
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+            Settings::values.controller_navigation = old;
+        };
+        Core::System system;
+        QTimer pump;
+        connect(&pump, &QTimer::timeout, &pump, [&] { input.PumpEvents(); });
+        pump.start(16);
+        ControllerNavigation nav(system.HIDCore());
+        QList<ControllerNavAction> actions;
+        connect(&nav, &ControllerNavigation::TriggerAction, &nav,
+                [&](ControllerNavAction action) { actions.append(action); });
+        nav.SetBigPictureEnabled(true, input);
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.vendor_id = 0x054c;
+        desc.product_id = 0x0ce6;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        const auto id = SDL_AttachVirtualJoystick(&desc);
+        QVERIFY(id);
+        auto* joystick = SDL_OpenJoystick(id);
+        SCOPE_EXIT {
+            SDL_CloseJoystick(joystick);
+            SDL_DetachVirtualJoystick(id);
+        };
+        QVERIFY(joystick);
+        input.PumpEvents();
+        const auto tap = [&](SDL_GamepadButton button) {
+            QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, true));
+            input.PumpEvents();
+            QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, false));
+            input.PumpEvents();
+        };
+        tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+        QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, -26000));
+        input.PumpEvents();
+        QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, 0));
+        input.PumpEvents();
+        tap(SDL_GAMEPAD_BUTTON_START);
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        tap(SDL_GAMEPAD_BUTTON_GUIDE);
+        using A = ControllerNavAction;
+        const QList<A> expected{A::Right, A::Up, A::Settings, A::Confirm, A::Back, A::Guide};
+        QTRY_COMPARE(actions, expected);
+        auto* p1 = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+        p1->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+        const auto device = input.GetGamepadDevice(id);
+        const auto mapping = input.GetButtonMappingForDevice(device);
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::A));
+        actions.clear();
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::Y));
+        actions.clear();
+        tap(SDL_GAMEPAD_BUTTON_WEST);
+        tap(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        QTRY_COMPARE(actions, (QList<A>{A::Search, A::Down, A::Back, A::Confirm}));
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::A));
+        using Core::HID::ControllerInputMode;
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::Overlay);
+        actions.clear();
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, true));
+        input.PumpEvents();
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::BigPictureGameplay);
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, false));
+        input.PumpEvents();
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        actions.clear();
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, true));
+        input.PumpEvents();
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        QVERIFY(p1->GetNpadButtons().a.Value());
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, false));
+        input.PumpEvents();
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::Normal);
+        nav.SetBigPictureEnabled(false, input);
+        tap(SDL_GAMEPAD_BUTTON_START);
+        QCoreApplication::processEvents();
+        QCOMPARE(actions, QList<A>{A::Confirm});
+    }
+
+    void BigPictureDefaults() {
+        QVERIFY(!UISettings::values.big_picture_mode.GetDefault());
+        const auto& hotkeys = UISettings::default_hotkeys;
+        const auto menu = std::ranges::find(hotkeys, "In-game Menu", &UISettings::Shortcut::name);
+        QVERIFY(menu != hotkeys.end());
+        QCOMPARE(menu->shortcut.keyseq, std::string("Ctrl+G"));
+        QVERIFY(menu->shortcut.controller_keyseq.empty());
+        const auto toggle =
+            std::ranges::find(hotkeys, "Toggle Big Picture Mode", &UISettings::Shortcut::name);
+        QVERIFY(toggle != hotkeys.end());
+        QVERIFY(toggle->shortcut.keyseq.empty());
+        QVERIFY(toggle->shortcut.controller_keyseq.empty());
+    }
+
     void PresetsAndInheritance() {
         Settings::SetConfiguringGlobal(false);
         QWidget source;
@@ -213,6 +345,38 @@ private slots:
         }
     }
 
+    void ShowConsoleBadgesPersistence() {
+        QTemporaryDir temp_dir;
+        QVERIFY(temp_dir.isValid());
+        const std::filesystem::path root{temp_dir.path().toStdU16String()};
+        const auto orig_eden = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
+        const auto orig_config = Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir);
+        auto& setting = UISettings::values.show_console_badges;
+        const bool orig_badges = setting.GetValue();
+        SCOPE_EXIT {
+            Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, orig_eden);
+            Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, orig_config);
+            setting.SetValue(orig_badges);
+        };
+        QVERIFY(std::filesystem::create_directories(root / "eden"));
+        QVERIFY(std::filesystem::create_directories(root / "config"));
+        Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root / "eden");
+        Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, root / "config");
+        Common::FS::ProfileMigration::MarkFresh(FrontendCommon::ProfileImportStateDirectory());
+
+        QVERIFY(setting.GetDefault());
+        setting.SetValue(false);
+        {
+            QtConfig config{"qt-config", Config::ConfigType::GlobalConfig};
+            QVERIFY(setting.GetValue());
+            setting.SetValue(false);
+            config.SaveAllValues();
+        }
+        setting.SetValue(true);
+        QtConfig reloaded{"qt-config", Config::ConfigType::GlobalConfig};
+        QVERIFY(!setting.GetValue());
+    }
+
     void WindowsChineseFallbackFont() {
 #ifndef _WIN32
         QSKIP("Windows Chinese fallback test");
@@ -330,6 +494,72 @@ private slots:
             QtConfig reloaded;
             QCOMPARE(UISettings::values.show_fullscreen_hint.GetValue(), false);
         }
+    }
+
+    void BugReportPrivacyFromPanelAndSettings() {
+        const auto shown = [](QWidget& parent) {
+            const auto open = parent.findChildren<BugReportPrivacyDialog*>();
+            return open.size() == 1 && open.first()->isVisible() ? open.first() : nullptr;
+        };
+        const auto text = [](QWidget& dialog) {
+            QString all;
+            for (const auto* const label : dialog.findChildren<QLabel*>()) {
+                all += label->text() + QLatin1Char('\n');
+            }
+            return all;
+        };
+        QWidget window;
+        window.resize(900, 700);
+        window.show();
+        for (const bool can_send : {true, false}) {
+            QPointer<BugReportDialog> panel =
+                new BugReportDialog({.can_send = can_send}, &window, &window);
+            panel->show();
+            auto* const description = panel->findChild<QLineEdit*>();
+            QVERIFY(description);
+            description->setText(QStringLiteral("The water is pink"));
+            QSignalSpy submitted(panel, &BugReportDialog::Submitted);
+            auto* const link = panel->findChild<QLabel*>(QStringLiteral("BugReportPrivacyLink"));
+            QVERIFY(link && link->isVisible());
+            QTest::mouseClick(link, Qt::LeftButton, {}, QPoint{8, link->height() / 2});
+            QPointer<BugReportPrivacyDialog> privacy = shown(*panel);
+            QVERIFY(privacy);
+            const QString page = text(*privacy);
+            for (const char* const part : {"not anonymous", "Cloudflare", "Capy", "90 days",
+                                           "github.com/zortos293"}) {
+                QVERIFY2(page.contains(QLatin1String(part)), part);
+            }
+            privacy->resize(privacy->width(), 320);
+            QTRY_VERIFY(privacy->findChild<QScrollArea*>()->verticalScrollBar()->maximum() > 0);
+            privacy->reject();
+            QTRY_VERIFY(!privacy);
+            QVERIFY(panel && panel->isVisible());
+            QCOMPARE(description->text(), QStringLiteral("The water is pink"));
+            QCOMPARE(submitted.count(), 0);
+            description->setFocus();
+            QTest::keyClick(description, Qt::Key_Return);
+            QCOMPARE(submitted.count(), 1);
+            QCOMPARE(submitted.first().first().toString(), QStringLiteral("The water is pink"));
+            QTRY_VERIFY(!panel);
+        }
+
+        Spotlight::SettingsPage page(nullptr, true);
+        const int category = page.AddCategory(QStringLiteral("Diagnostics"), {},
+                                              QStringLiteral("bug"), Qt::magenta);
+        page.SetAdvancedSections(
+            category, {{QStringLiteral("Sent bug reports"),
+                        {},
+                        {QString::fromLatin1(BugReportPrivacyDialog::SettingsKey)},
+                        QStringLiteral("Logging")}});
+        page.SetAdvancedBuilder(
+            category, [&] { BugReportPrivacyDialog::AddSettingsRow(page, category); });
+        page.resize(900, 700);
+        page.show();
+        page.SetCategory(category);
+        QAbstractButton* read{};
+        QTRY_VERIFY((read = FindButton(page, QStringLiteral("Read"))));
+        read->click();
+        QVERIFY(shown(page));
     }
 
     void AddonsLongMetadataStaysWithinViewport() {

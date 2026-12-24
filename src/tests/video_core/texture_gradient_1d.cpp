@@ -19,9 +19,6 @@
 #include <spirv/unified1/spirv.hpp>
 
 #include "shader_recompiler/backend/bindings.h"
-#ifdef LICHII_TEST_GLASM
-#include "shader_recompiler/backend/glasm/emit_glasm.h"
-#endif
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/modifiers.h"
@@ -267,23 +264,6 @@ TEST_CASE("TXD on 1D textures emits scalar derivatives", "[shader][spirv][textur
             }
             CHECK(samples == 1);
 
-#ifdef LICHII_TEST_GLASM
-            // GLASM, from a translation of its own: the TXD statement ends with the offsets
-            Shader::ObjectPool<Shader::IR::Inst> glasm_inst_pool{8192};
-            Shader::ObjectPool<Shader::IR::Block> glasm_block_pool{32};
-            Shader::ObjectPool<Shader::Maxwell::Flow::Block> glasm_flow_pool{32};
-            Shader::Maxwell::Flow::CFG glasm_cfg{env, glasm_flow_pool, 0};
-            Shader::IR::Program glasm_program = Shader::Maxwell::TranslateProgram(
-                glasm_inst_pool, glasm_block_pool, env, glasm_cfg, Shader::HostTranslateInfo{});
-            const std::string glasm{Shader::Backend::GLASM::EmitGLASM(profile, {}, glasm_program)};
-            const std::size_t txd{glasm.find("TXD")};
-            REQUIRE(txd != std::string::npos);
-            const std::string statement{glasm.substr(txd, glasm.find(';', txd) - txd + 1)};
-            INFO(statement);
-            const std::string offsets{test.derivatives == 1 ? ",(1);" : ",(1,2);"};
-            CHECK((statement.find(offsets) != std::string::npos) == aoffi);
-            CHECK((statement.find(",(") != std::string::npos) == aoffi);
-#endif
         }
     }
 }

@@ -25,6 +25,7 @@ class PerformanceOverlay : public QWidget {
 
 public:
     explicit PerformanceOverlay(MainWindow* parent, QWidget* anchor);
+    void SetBigPictureMode(bool enabled);
 
 protected:
     void paintEvent(QPaintEvent* event) override;

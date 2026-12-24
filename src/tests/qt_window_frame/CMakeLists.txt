@@ -11,6 +11,8 @@ add_executable(qt_window_frame_tests
     ../../lichii/spotlight/menu.h
     ../../lichii/spotlight/style.cpp
     ../../lichii/spotlight/style.h
+    ../../lichii/spotlight/big_picture.cpp
+    ../../lichii/spotlight/big_picture.h
     ../../lichii/spotlight/theme.cpp
     ../../lichii/spotlight/theme.h
     ../../lichii/spotlight/top_bar.cpp

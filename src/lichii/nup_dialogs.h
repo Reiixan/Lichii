@@ -18,6 +18,7 @@
 
 #include "common/common_types.h"
 #include "core/file_sys/nup_writer.h"
+#include "lichii/game_dialog_layout.h"
 #include "lichii/spotlight/dialog.h"
 
 class IconSearch;
@@ -86,8 +87,10 @@ protected:
                                       QWidget* leading = nullptr);
     void keyPressEvent(QKeyEvent* event) override;
 
+    const Spotlight::GameDialogLayout metrics;
     QWidget* card;
     QVBoxLayout* body;
+    QVBoxLayout* footer;
     Spotlight::PillButton* action_button = nullptr;
 };
 

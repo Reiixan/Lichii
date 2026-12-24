@@ -97,6 +97,7 @@
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/quick_settings.h"
+#include "lichii/spotlight/settings_metrics.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
@@ -435,6 +436,17 @@ public:
     }
 
 protected:
+    void showEvent(QShowEvent* event) override {
+        if (Spotlight::IsBigPictureActive()) {
+            const Spotlight::SettingsMetrics metrics(this);
+            pill_height = metrics.Px(50, 36, 36);
+            setFont(Spotlight::Font(metrics.Px(20, 14, 14), 600));
+            setFixedHeight(pill_height);
+            updateGeometry();
+        }
+        QAbstractButton::showEvent(event);
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
@@ -624,7 +636,7 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     ui->footer->setVisible(system.IsPoweredOn());
     BuildSettings();
     UpdateIconPreview({});
-    ConfigurationShared::FitToScreen(this, QSize(1280, 800));
+    ConfigurationShared::FitSettingsToScreen(this);
 }
 
 void ConfigurePerGame::BuildSettings() {
@@ -1136,16 +1148,24 @@ void ConfigurePerGame::BuildInfoPage(int category) {
     namespace Color = Spotlight::Color;
     auto* page = new QWidget;
     page->setProperty("spotlightTransparent", true);
-    auto* layout = new QHBoxLayout(page);
+    const bool bp = Spotlight::IsBigPictureActive();
+    const Spotlight::SettingsMetrics metrics(this);
+    auto* layout = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight,
+                                  page);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(16);
+    layout->setSpacing(bp ? metrics.Px(28, 18, 14) : 16);
     info_image = new QLabel;
-    info_image->setFixedSize(132, 132);
+    const int side = bp ? metrics.Px(180, 128, 150) : 132;
+    info_image->setFixedSize(side, side);
     layout->addWidget(info_image, 0, Qt::AlignTop);
-    auto* card = new RoundedBox(Color::FillFaint(), Color::StrokeSubtle(), 18);
+    auto* card = bp ? new QWidget : new RoundedBox(Color::FillFaint(), Color::StrokeSubtle(), 18);
     auto* rows = new QVBoxLayout(card);
     rows->setContentsMargins(0, 0, 0, 0);
     rows->setSpacing(0);
+    if (bp) {
+        card->setProperty("spotlightTransparent", true);
+        rows->setSpacing(metrics.Px(14, 10, 10));
+    }
     const QString type = ui->display_format->text();
     const bool archive = is_nup_file || icon_in_file;
     const QString format = is_nup_file ? tr("NUP archive")
@@ -1165,6 +1185,19 @@ void ConfigurePerGame::BuildInfoPage(int category) {
     };
     for (const auto& [label, value] : entries) {
         if (value.isEmpty()) {
+            continue;
+        }
+        if (bp) {
+            auto* field = new QVBoxLayout;
+            field->setSpacing(2);
+            field->addWidget(SettingsPage::Text(label, metrics.Px(17, 12, 12), 500, true));
+            auto* text = SettingsPage::Text(value, metrics.Px(23, 15, 15), 500);
+            text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            text->setWordWrap(true);
+            text->setMinimumWidth(0);
+            text->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            field->addWidget(text);
+            rows->addLayout(field);
             continue;
         }
         if (rows->count() > 0) {
@@ -1199,7 +1232,14 @@ void ConfigurePerGame::BuildInfoPage(int category) {
         rows->addWidget(row);
     }
     layout->addWidget(card, 1, Qt::AlignTop);
-    settings_page->AddBlock(category, page, tr("Info and file"));
+    if (bp) {
+        auto* group = settings_page->AddSection(category, tr("Info and file"));
+        const int pad = metrics.Px(18, 12, 12);
+        layout->setContentsMargins(pad, pad, pad, pad);
+        group->addWidget(page);
+    } else {
+        settings_page->AddBlock(category, page, tr("Info and file"));
+    }
     UpdateIconPreview(shown_icon);
 }
 
@@ -1211,19 +1251,26 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(18);
-    auto* top = new QHBoxLayout;
+    const bool bp = Spotlight::IsBigPictureActive();
+    const Spotlight::SettingsMetrics metrics(this);
+    auto* top = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     top->setSpacing(18);
     artwork_image = new QLabel;
-    artwork_image->setFixedSize(180, 180);
+    const int side_length = bp ? metrics.Px(270, 180, 150) : 180;
+    artwork_image->setFixedSize(side_length, side_length);
     top->addWidget(artwork_image, 0, Qt::AlignTop);
     auto* side = new QVBoxLayout;
     side->setSpacing(18);
     auto* name_block = new QVBoxLayout;
     name_block->setSpacing(8);
-    name_block->addWidget(SettingsPage::Text(tr("Name"), 13, 600, true));
+    name_block->addWidget(SettingsPage::Text(tr("Name"), bp ? metrics.Px(21, 14, 13) : 13, 600, true));
     auto* name_row = new QHBoxLayout;
     name_row->setSpacing(8);
-    ui->display_name->setFixedHeight(40);
+    ui->display_name->setFixedHeight(bp ? metrics.Px(54, 38, 42) : 40);
+    if (bp) {
+        ui->display_name->setStyleSheet(QStringLiteral("QLineEdit { font-size:%1px; }")
+                                            .arg(metrics.Px(20, 14, 14)));
+    }
     ui->display_name->setFont(Spotlight::Font(14, 500));
     name_row->addWidget(ui->display_name, 1);
     auto* restore_name = new Spotlight::CircleButton(QStringLiteral("arrow-counter-clockwise"), 38);
@@ -1237,6 +1284,9 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
     auto* name_hint =
         SettingsPage::Text(tr("Clear the custom name to use the name from the game file."), 12, 400);
     Spotlight::SetTextColor(name_hint, Color::TextMuted());
+    if (bp) {
+        name_hint->setFont(Spotlight::Font(metrics.Px(17, 12, 12)));
+    }
     name_hint->setWordWrap(true);
     name_block->addWidget(name_hint);
     side->addLayout(name_block);
@@ -1262,7 +1312,7 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
     detect_row->addWidget(ui->allow_online_detection);
     detect_row->addStretch();
     icon_layout->addLayout(detect_row);
-    auto* actions = new QHBoxLayout;
+    auto* actions = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     actions->setSpacing(8);
     actions->addWidget(
         mirror(ui->button_upload_icon, QStringLiteral("image"), fill, Color::Text()));
@@ -1320,7 +1370,8 @@ void ConfigurePerGame::AddBannerBlock(QVBoxLayout* layout) {
     block->setSpacing(8);
     block->addWidget(SettingsPage::Text(tr("Banner"), 13, 600, true));
     banner_image = new QLabel;
-    banner_image->setFixedSize(BannerPreviewSize);
+    const Spotlight::SettingsMetrics metrics(this);
+    banner_image->setFixedSize(metrics.Phone() ? QSize(290, 90) : BannerPreviewSize);
     block->addWidget(banner_image);
     banner_source = SettingsPage::Text({}, 12, 400);
     Spotlight::SetTextColor(banner_source, Color::TextMuted());
@@ -1333,7 +1384,7 @@ void ConfigurePerGame::AddBannerBlock(QVBoxLayout* layout) {
         new ActionPill(tr("Change match"), QStringLiteral("magnifying-glass"), fill, Color::Text());
     banner_reset = new ActionPill(tr("Use automatic"), QStringLiteral("arrow-counter-clockwise"),
                                   fill, Color::Text());
-    auto* actions = new QHBoxLayout;
+    auto* actions = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     actions->setSpacing(8);
     actions->addWidget(choose);
     actions->addWidget(match);
@@ -1389,13 +1440,13 @@ void ConfigurePerGame::UpdateBannerPreview() {
     auto& art = Spotlight::HeroArt::Instance();
     const QImage image = art.Image(title_id);
     const qreal dpr = banner_image->devicePixelRatioF();
-    QPixmap pixmap(BannerPreviewSize * dpr);
+    QPixmap pixmap(banner_image->size() * dpr);
     pixmap.setDevicePixelRatio(dpr);
     pixmap.fill(Qt::transparent);
     {
         QPainter painter(&pixmap);
         painter.setRenderHint(QPainter::Antialiasing);
-        const QRectF bounds(QPointF(0, 0), QSizeF(BannerPreviewSize));
+        const QRectF bounds(QPointF(0, 0), QSizeF(banner_image->size()));
         QPainterPath clip;
         clip.addRoundedRect(bounds, 12, 12);
         painter.setClipPath(clip);
@@ -2024,10 +2075,10 @@ void ConfigurePerGame::UpdateIconPreview(const QPixmap& map) {
     shown_icon = map;
     const qreal dpr = devicePixelRatioF();
     if (artwork_image != nullptr) {
-        artwork_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, 180, dpr));
+        artwork_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, artwork_image->width(), dpr));
     }
     if (info_image != nullptr) {
-        info_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, 132, dpr));
+        info_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, info_image->width(), dpr));
     }
     UpdateSpotlightIdentity();
 }

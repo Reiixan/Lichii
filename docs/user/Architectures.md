@@ -4,7 +4,7 @@ Notes and caveats for different architectures and platforms.
 
 # Architectures
 
-Eden is primarily designed to run on amd64 (x86_64--Intel/AMD 64-bit) and aarch64 (arm64--ARM 64-bit) CPUs. Each architecture tends to have their own quirks and fun stuff; this page serves as a reference for these quirks.
+Lichii primarily targets amd64 (x86_64--Intel/AMD 64-bit) and aarch64 (arm64--ARM 64-bit) CPUs. Each architecture has its own caveats and backend options.
 
 ## amd64
 
@@ -14,7 +14,7 @@ AMD64, aka x86_64, is the most tested and supported architecture for desktop tar
 
 AMD64 systems are almost always limited by the CPU. For example, a Zen 5/RX 6600 system will often hit max CPU usage before the GPU ever reaches 70% usage, with minimal exceptions (that tend to pop up only at >200fps). JIT is slow!
 
-Computers on Linux will almost always run Eden strictly better than an equivalent machine on Windows. This is largely due to the way the Linux kernel handles memory management (and the lack of Microsoft spyware).
+Linux often performs better than equivalent Windows hardware due to memory-management overhead and driver differences (especially AMD RADV on Linux).
 
 Intel Macs are believed to be supported, but no CI is provided for them. Performance will likely be awful on all but the highest-end iMacs and Pro-level Macs, and the MoltenVK requirement generally means Vulkan compatibility will suffer.
 
@@ -59,7 +59,7 @@ RISC-V, aka riscv64, is sparsely tested, but preliminary tests from developers h
 
 ### Caveats
 
-Windows/riscv64 doesn't exist, and may never (until corporate greed no longer consumes Microsoft).
+Windows/riscv64 is not supported.
 
 Android/riscv64 is interesting. While support for it may be added if and when RISC-V phones/handhelds ever go mainstream, arm64 devices will always be preferred due to NCE.
 
@@ -73,28 +73,19 @@ IA-64 (Itanium) support is completely unknown. Existing amd64 packages will not 
 
 # Platforms
 
-The vast majority of Eden's testing is done on Windows, Linux, and Android. However, first-class support is also provided for:
-
-- FreeBSD (amd64, aarch64)
-- HaikuOS (amd64)
-- OpenBSD (amd64)
-- NetBSD (amd64)
-- macOS (aarch64)
-- OpenIndiana aka. OpenSolaris (amd64)
+Release builds target Windows (x86_64), Linux (x86_64, aarch64), and macOS (Apple Silicon). Community and experimental builds also exist for Android and several BSD/Unix platforms (see [Caveats](../Caveats.md)).
 
 ## Linux
 
-While all modern Linux distributions are supported (Fedora >40, Ubuntu >24.04, Debian >12, Arch, Gentoo, etc.), the vast majority of testing and development for Linux is on Arch and Gentoo. Most major build system changes are tested on Gentoo first and foremost, so if builds fail on any modern distribution no matter what you do, it's likely a bug and should be reported.
+Modern Linux distributions (glibc 2.39+ for release AppImages) are supported.
 
-Intel and NVIDIA GPU support is limited. AMD (RADV) drivers receive first-class testing and are known to provide the most stable Eden experience possible.
-
-Wayland is not recommended. Testing has shown significantly worse performance on most Wayland compositors compared to X11, alongside mysterious bugs and compatibility errors. For now, set `QT_QPA_PLATFORM=xcb` when running Eden, or pass `-platform xcb` to the launch arguments.
+If you encounter compositor issues on Wayland, force X11 by setting `QT_QPA_PLATFORM=xcb` or passing `-platform xcb`.
 
 ## Windows
 
 Windows 10 and 11 are supported. Anything below is unsupported.
 
-To run Eden, you'll need to install [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
+To run Lichii, you'll need to install the [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170).
 
 Neither AMD/NVIDIA drivers work nearly as well as Linux's RADV drivers. Compatibility is still largely the same, but performance and some hard-to-run games may suffer compared to Linux.
 
@@ -132,31 +123,19 @@ Qualcomm Snapdragon SoCs are generally the most well supported.
   * Remember--always use a cooler if you can, and you MUST have *at least* 8GB of RAM!
 - If you're not sure what SoC you have, check [GSMArena](https://www.gsmarena.com) - e.g. [Pixel 9 Pro](https://archive.ph/91VhA)
 
-Custom ROMs are recommended, *as long as* you know what you're doing.
-- For most devices, [LineageOS](https://lineageos.org/) is preferred.
-- [CalyxOS](https://calyxos.org/) is available as well.
-- For Google Pixel devices ONLY... and [soon another OEM](https://archive.ph/cPpMd)... [GrapheneOS](https://grapheneos.org/) is highly recommended.
-  * As of October 5, 2025, the Pixel 10 line is unsupported, however, [it will be](https://archive.is/viAUl) in the very near future!
-  * Keep checking the [FAQ page](https://grapheneos.org/faq#supported-devices) for news.
-- Custom ROMs will likely be exclusively recommended in the future due to Google's upcoming [draconian](https://archive.is/hGIjZ), [anti-privacy, anti-user](https://archive.is/mc1CJ) verification requirements.
-
-Eden is currently unavailable on F-Droid or the Play Store. Check back occasionally.
-
 ## macOS
 
-macOS is relatively stable, with only the occasional crash and bug. Compatibility may suffer due to the MoltenVK layer, however.
-
-Do note that building the GUI version with Qt versions higher than 6.7.3 will cause mysterious bugs, Vulkan errors, and crashes, alongside the cool feature of freezing the entire system UI randomly; we recommend you build with 6.7.3 (via aqtinstall) or earlier as the CI does.
+Release builds target Apple Silicon on macOS 15 or newer using MoltenVK. Compatibility may differ from Linux/Windows Vulkan drivers due to MoltenVK limitations.
 
 ## *BSD, Solaris
 
-BSD and Solaris distributions tend to lag behind Linux in terms of Vulkan and ports. For example, OpenIndiana (Solaris) does not properly package Qt, meaning the recommended method of usage is to use `eden-cli` for now. Solaris also generally works better with OpenGL.
+BSD and Solaris distributions tend to lag behind Linux in terms of Vulkan and ports. For example, OpenIndiana (Solaris) does not properly package Qt, meaning the recommended method of usage is to use `eden-cli` for now, and platforms without a Vulkan ICD (such as Solaris) have no hardware-accelerated rendering backend.
 
 AMD GPU support on these platforms is limited or nonexistent, bar for OpenBSD which has a dedicated AMD GPU stack.
 
 ## HaikuOS
 
-HaikuOS supports (see below) Vulkan 1.3 and has Mesa 24.0. Because OpenGL ES is used instead of the desktop flavour of OpenGL the OpenGL backend is actually worse than the Vulkan one in terms of stability and system support. OpenGL is highly not recommended due to it being out of tree builds of Mesa and generally unstable ones at that. Users are advised to use Vulkan instead.
+HaikuOS supports (see below) Vulkan 1.3 and has Mesa 24.0.
 
 - Additionally system drivers for NVIDIA and Intel iGPUs exist and provide a native Vulkan ICD with the `Xcb` interface as opposed to the native `BView`
 - In order to obtain Vulkan 1.3 support with native `BView` support; Swiftshader can be compiled from source [see this thread](https://discuss.haiku-os.org/t/swiftshader-vulkan-software-renderer-on-haiku/11526/6).
@@ -164,5 +143,3 @@ HaikuOS supports (see below) Vulkan 1.3 and has Mesa 24.0. Because OpenGL ES is 
 ## VMs
 
 Eden "can" run in a VM, but only with the software renderer, *unless* you create a hardware-accelerated KVM with GPU passthrough. If you *really* want to do this and don't have a spare GPU lying around, RX 570 and 580 GPUs are extremely cheap on the black market and are powerful enough to run most commercial games at 60 FPS.
-
-Some users and developers have had success using a pure OpenGL-accelerated KVM on Linux with a Windows VM, but this is ridiculously tedious to set up. You're probably better off dual-booting.

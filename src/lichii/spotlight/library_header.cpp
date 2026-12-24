@@ -25,19 +25,32 @@ class LibraryMenuButton final : public QAbstractButton {
 public:
     LibraryMenuButton(QStringView icon_name, QWidget* parent)
         : QAbstractButton(parent), glyph(icon_name) {
-        setFixedHeight(34);
+        SetMetrics(34, 13, 15, 14);
         setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-        setFont(Font(13, 600));
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::TabFocus);
     }
 
+    void SetMetrics(int height_px, int font_px, int icon_px, int caret_px) {
+        btn_height = height_px;
+        icon_size = icon_px;
+        caret_size = caret_px;
+        setFixedHeight(btn_height);
+        setFont(Font(font_px, height_px >= 42 ? 500 : 600));
+        updateGeometry();
+        update();
+    }
+
     QSize sizeHint() const override {
-        return {fontMetrics().horizontalAdvance(text()) + 77, 34};
+        const int pad = btn_height >= 42 ? 19 : 12;
+        const int gap = btn_height >= 42 ? 10 : 8;
+        return {pad * 2 + icon_size + gap + fontMetrics().horizontalAdvance(text()) + gap +
+                    caret_size + 4,
+                btn_height};
     }
 
     QSize minimumSizeHint() const override {
-        return {48, 34};
+        return {btn_height >= 42 ? 64 : 48, btn_height};
     }
 
     void SetOpen(bool open_) {
@@ -49,22 +62,33 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        const qreal radius = height() / 2.0;
         painter.setPen(HasKeyboardFocus(this) ? Color::Accent() : Color::Stroke());
         painter.setBrush(underMouse() || open ? Color::ControlHover() : Color::Ink(0x24, 0x14));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 17, 17);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        if (IsBigPictureActive() && HasKeyboardFocus(this)) {
+            PaintBigPictureFocusRing(painter, QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0),
+                                     radius);
+        }
         const auto ratio = devicePixelRatioF();
         const bool icon_only = width() < 100;
-        painter.drawPixmap(icon_only ? 8 : 12, 10, IconPixmap(glyph, 15, Color::Text(), ratio));
+        const int pad = icon_only ? 8 : (btn_height >= 42 ? 19 : 12);
+        const int gap = btn_height >= 42 ? 10 : 8;
+        painter.drawPixmap(pad, (height() - icon_size) / 2,
+                           IconPixmap(glyph, icon_size, Color::Text(), ratio));
         painter.drawPixmap(
-            width() - (icon_only ? 22 : 26), 10,
-            IconPixmap(open ? u"caret-up" : u"caret-down", 14, Color::TextSecondary(), ratio));
+            width() - pad - caret_size, (height() - caret_size) / 2,
+            IconPixmap(open ? u"caret-up" : u"caret-down", caret_size, Color::TextSecondary(),
+                       ratio));
         if (icon_only) {
             return;
         }
+        const int text_x = pad + icon_size + gap;
+        const int text_w = std::max(0, width() - text_x - pad - caret_size - gap);
         painter.setPen(Color::Text());
         painter.setFont(font());
-        painter.drawText(QRect(35, 0, width() - 69, height()), Qt::AlignVCenter | Qt::AlignLeft,
-                         fontMetrics().elidedText(text(), Qt::ElideRight, width() - 69));
+        painter.drawText(QRect(text_x, 0, text_w, height()), Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, text_w));
     }
 
     void enterEvent(QEnterEvent*) override {
@@ -76,6 +100,9 @@ protected:
 
 private:
     QStringView glyph;
+    int btn_height = 34;
+    int icon_size = 15;
+    int caret_size = 14;
     bool open = false;
 };
 
@@ -122,29 +149,42 @@ public:
         add(list, u"list", tr("List view"));
     }
 
+    void SetMetrics(int total_h, int btn_w, int btn_h, int icon_px) {
+        setFixedSize(btn_w * 2 + 10, total_h);
+        const auto buttons = findChildren<QToolButton*>();
+        for (int i = 0; i < buttons.size(); ++i) {
+            buttons[i]->setFixedSize(btn_w, btn_h);
+            buttons[i]->setIconSize({icon_px, icon_px});
+            buttons[i]->setIcon(Icon(i == 0 ? u"squares-four" : u"list", Color::Text, icon_px));
+        }
+        updateGeometry();
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(Qt::NoPen);
+        painter.setPen(IsBigPictureActive() ? QPen(Color::Stroke(), 1.0) : Qt::NoPen);
         painter.setBrush(Color::Fill());
-        painter.drawRoundedRect(rect(), 12, 12);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
     }
 };
 
 } // namespace
 
 LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, QWidget* parent)
-    : QWidget(parent), count(new QLabel(this)), sort(new LibraryMenuButton(u"sort-ascending", this)),
-      sort_choices(new QActionGroup(this)) {
+    : QWidget(parent), heading(new QLabel(tr("Library"), this)), count(new QLabel(this)),
+      sort(new LibraryMenuButton(u"sort-ascending", this)),
+      size_button(new LibraryMenuButton(u"image", this)),
+      view_buttons(new ViewButtons(grid, list, this)), sort_choices(new QActionGroup(this)) {
     setObjectName(QStringLiteral("spotlightLibraryHeader"));
     auto* row = new QHBoxLayout(this);
     setFixedHeight(48);
     row->setContentsMargins(40, 0, 40, 14);
     row->setSpacing(10);
-    auto* label = new QLabel(tr("Library"), this);
-    label->setFont(DisplayFont(20));
-    row->addWidget(label);
+    heading->setFont(DisplayFont(20));
+    row->addWidget(heading);
     count->setFont(Font(13));
     count->setProperty("spotlightInk", QStringLiteral("soft"));
     row->addWidget(count);
@@ -156,6 +196,9 @@ LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, 
     row->addWidget(sort);
 
     auto* menu = new Menu(this);
+    menu->setTitle(sort->toolTip());
+    connect(menu, &QMenu::aboutToShow, this,
+            [this, menu] { menu->setProperty("spotlightSubtitle", sort->text()); });
     menu->setMinimumWidth(260);
     menu->AddHeading(tr("Sort by"), Menu::Heading::Label);
     using enum Lichii::LibrarySort;
@@ -174,14 +217,64 @@ LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, 
         connect(choice, &QAction::triggered, this, [this, key] { emit SortChanged(key); });
     }
     AttachMenu(static_cast<LibraryMenuButton*>(sort), menu);
-    auto* size_button = new LibraryMenuButton(u"image", this);
     size_button->setObjectName(QStringLiteral("spotlightArtworkSize"));
     size_button->setText(tr("Artwork size"));
     size_button->setAccessibleName(tr("Artwork size"));
     size_button->setToolTip(tr("Change artwork size for this library view"));
-    AttachMenu(size_button, artwork_size);
+    artwork_size->setProperty("spotlightSubtitle", size_button->toolTip());
+    AttachMenu(static_cast<LibraryMenuButton*>(size_button), artwork_size);
     row->addWidget(size_button);
-    row->addWidget(new ViewButtons(grid, list, this));
+    row->addWidget(view_buttons);
+}
+
+void LibraryHeader::SetFormFactor(BigPictureFormFactor factor, qreal next_scale) {
+    const qreal clamped = std::clamp(next_scale, 0.72, 2.0);
+    if (form_factor == factor && qFuzzyCompare(tv_scale, clamped)) {
+        return;
+    }
+    form_factor = factor;
+    tv_scale = clamped;
+    const bool tv = factor == BigPictureFormFactor::TV;
+    const bool phone = factor == BigPictureFormFactor::Phone;
+    const bool tablet = factor == BigPictureFormFactor::Tablet;
+    const bool bp = factor != BigPictureFormFactor::Desktop;
+    auto* row = static_cast<QHBoxLayout*>(layout());
+    const int side = tv ? qRound(96.0 * tv_scale) : phone ? 20 : tablet ? 48 : 40;
+    setFixedHeight(tv ? qRound(50.0 * tv_scale) : bp ? 36 : 48);
+    row->setContentsMargins(side, 0, side, bp ? 0 : 14);
+    row->setSpacing(tv ? qRound(12.0 * tv_scale) : phone ? 6 : 10);
+    heading->setFont(DisplayFont(tv ? qRound(30.0 * tv_scale) : 20));
+    count->setFont(Font(tv ? qRound(20.0 * tv_scale) : 13, tv ? 500 : 400));
+
+    auto* sort_btn = static_cast<LibraryMenuButton*>(sort);
+    auto* size_btn = static_cast<LibraryMenuButton*>(size_button);
+    auto* views = static_cast<ViewButtons*>(view_buttons);
+    if (tv) {
+        const int bh = qRound(48.0 * tv_scale);
+        const int fp = qRound(20.0 * tv_scale);
+        const int ip = qRound(20.0 * tv_scale);
+        const int cp = qRound(16.0 * tv_scale);
+        sort_btn->SetMetrics(bh, fp, ip, cp);
+        size_btn->SetMetrics(bh, fp, ip, cp);
+        views->SetMetrics(qRound(50.0 * tv_scale), qRound(48.0 * tv_scale),
+                          qRound(42.0 * tv_scale), ip);
+    } else if (bp) {
+        sort_btn->SetMetrics(32, 13, 13, 11);
+        size_btn->SetMetrics(32, 13, 13, 11);
+        views->SetMetrics(36, 32, 28, 15);
+    } else {
+        sort_btn->SetMetrics(34, 13, 15, 14);
+        size_btn->SetMetrics(34, 13, 15, 14);
+        views->SetMetrics(34, 32, 28, 15);
+    }
+
+    sort->setVisible(true);
+    size_button->setVisible(true);
+    size_button->setMaximumWidth(phone ? 58 : QWIDGETSIZE_MAX);
+    if (!phone && view_buttons->parentWidget() != this) {
+        row->addWidget(view_buttons);
+    }
+    view_buttons->setVisible(!phone || view_buttons->parentWidget() != this);
 }
 
 void LibraryHeader::SetCount(int games) {

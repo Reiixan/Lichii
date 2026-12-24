@@ -69,6 +69,11 @@ public:
         if (!page_filter.Any(addr, size)) {
             return;
         }
+        // A write can overlap only the timestamp, outside the normal four-byte probe.
+        if (has_pending_timestamps.load(std::memory_order_acquire)) {
+            std::scoped_lock lock(cache_mutex);
+            CancelPendingTimestamps(addr, size);
+        }
         IterateCache<true>(addr, size,
                            [this](QueryLocation location) { InvalidateQuery(location); });
     }
@@ -271,9 +276,12 @@ public:
     void CounterReport(GPUVAddr addr, QueryType counter_type, QueryPropertiesFlags flags,
                        u32 payload, u32 subreport, const PostedReport* posted = nullptr);
     /// Any thread: a payload release with no fence flag below High accuracy, written now (on the
-    /// back with EDEN_NX2_RENDER_PAYLOAD_E). The caller syncs its value to the host.
+    /// back with EDEN_NX2_RENDER_PAYLOAD_E). The caller syncs its value to the host, and only its
+    /// value: a deferred timestamp stays here, where a later write can still cancel it.
     void WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 payload, bool has_timestamp,
-                        bool mirrored);
+                        bool mirrored, u64 timestamp);
+    /// Whether a release's timestamp is synced to the host at the next NotifyWFI.
+    static bool DefersTimestamp(bool has_timestamp, bool mirrored);
     /// GPURender: the host sync of a value WriteImmediate wrote, at the next NotifyWFI.
     void AddPayloadSync(DAddr address, u64 value, u64 size);
 
@@ -315,10 +323,22 @@ protected:
         // Time's water) looks up the offsets a query overlapping it can start at, instead of
         // walking every query of the page (hundreds there). Same queries, from the same pages.
         static constexpr u64 MaxProbes = 32;
-        const u64 page_first = (addr_begin >> Core::DEVICE_PAGEBITS) << Core::DEVICE_PAGEBITS;
-        const u64 probe_first =
-            (std::max)(addr_begin >= sizeof(u32) - 1 ? addr_begin - (sizeof(u32) - 1) : 0,
-                       page_first);
+        constexpr u64 lookback = remove_from_cache ? 15 : sizeof(u32) - 1;
+        const u64 probe_first = addr_begin >= lookback ? addr_begin - lookback : 0;
+        const auto overlaps = [&](u64 base, QueryLocation location) {
+            if (base >= addr_end) {
+                return false;
+            }
+            if (base + sizeof(u32) > addr_begin) {
+                return true;
+            }
+            if constexpr (remove_from_cache) {
+                if (base + 16 > addr_begin) {
+                    return IsWideQuery(location);
+                }
+            }
+            return false;
+        };
         if (addr_end > probe_first && addr_end - probe_first <= MaxProbes) {
             std::scoped_lock lock(cache_mutex);
             u64 cached_page = ~u64{0};
@@ -335,7 +355,7 @@ protected:
                 }
                 const auto query =
                     contents->find(static_cast<u32>(query_addr & Core::DEVICE_PAGEMASK));
-                if (query == contents->end()) {
+                if (query == contents->end() || !overlaps(query_addr, query->second)) {
                     continue;
                 }
                 if constexpr (RETURNS_BOOL) {
@@ -354,13 +374,8 @@ protected:
 
         const u64 page_end = addr_end >> Core::DEVICE_PAGEBITS;
         std::scoped_lock lock(cache_mutex);
-        for (u64 page = addr_begin >> Core::DEVICE_PAGEBITS; page <= page_end; ++page) {
+        for (u64 page = probe_first >> Core::DEVICE_PAGEBITS; page <= page_end; ++page) {
             const u64 page_start = page << Core::DEVICE_PAGEBITS;
-            const auto in_range = [page_start, addr_begin, addr_end](const u32 query_location) {
-                const u64 cache_begin = page_start + query_location;
-                const u64 cache_end = cache_begin + sizeof(u32);
-                return cache_begin < addr_end && addr_begin < cache_end;
-            };
             const auto& it = cached_queries.find(page);
             if (it == std::end(cached_queries)) {
                 continue;
@@ -368,7 +383,7 @@ protected:
             auto& contents = it->second;
             bool matched = false;
             for (auto& query : contents) {
-                if (!in_range(query.first)) {
+                if (!overlaps(page_start + query.first, query.second)) {
                     continue;
                 }
                 matched = true;
@@ -386,7 +401,7 @@ protected:
                     continue;
                 }
                 const auto in_range2 = [&](const std::pair<u32, QueryLocation>& pair) {
-                    return in_range(pair.first);
+                    return overlaps(page_start + pair.first, pair.second);
                 };
                 erase_if(contents, in_range2);
             }
@@ -395,6 +410,24 @@ protected:
 
     using ContentCache = ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>>;
 
+    // Caller holds cache_mutex. A wide report occupies [base, base + 16).
+    // Payload writes replace only the bytes they touch. Explicit invalidation
+    // retires the whole report, including the first eight bytes.
+    void CancelPendingTimestamps(DAddr addr, u64 size, u64 field_offset = 0) {
+        const auto end = addr + size;
+        if (end <= field_offset) {
+            return;
+        }
+        auto it = pending_timestamps.lower_bound(addr >= 15 ? addr - 15 : 0);
+        while (it != pending_timestamps.end() && it->first < end - field_offset) {
+            it = pending_timestamps.erase(it);
+        }
+        if (pending_timestamps.empty()) {
+            has_pending_timestamps.store(false, std::memory_order_release);
+        }
+    }
+
+    bool IsWideQuery(QueryLocation location);
     void InvalidateQuery(QueryLocation location);
     bool IsQueryDirty(QueryLocation location);
     bool SemiFlushQueryDirty(QueryLocation location);
@@ -406,6 +439,10 @@ protected:
 
     ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>> cached_queries;
     std::mutex cache_mutex;
+    // Report base -> timestamp, protected by cache_mutex. Query slots can be reused
+    // before WFI, so keep values independent of streamer-local query IDs.
+    std::map<DAddr, u64> pending_timestamps;
+    std::atomic_bool has_pending_timestamps{};
     struct PendingPage {
         std::array<u64, 4> mask{};
         std::array<u16, 256> slot_counts{};

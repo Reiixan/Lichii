@@ -5,7 +5,6 @@ package io.github.zortos293.lichii.utils
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.Intent
-import android.content.IntentFilter
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.tech.NfcA
@@ -32,9 +31,6 @@ class NfcReader(private val activity: Activity) {
                 PendingIntent.FLAG_UPDATE_CURRENT
             }
         )
-
-        val tagDetected = IntentFilter(NfcAdapter.ACTION_TAG_DISCOVERED)
-        tagDetected.addCategory(Intent.CATEGORY_DEFAULT)
     }
 
     fun startScanning() {
@@ -111,59 +107,12 @@ class NfcReader(private val activity: Activity) {
         return tagData
     }
 
-    private fun ntag215Read(amiibo: NfcA, page: Int): ByteArray? {
-        return amiibo.transceive(
-            byteArrayOf(
-                0x30.toByte(),
-                (page and 0xFF).toByte()
-            )
-        )
-    }
-
     private fun ntag215FastRead(amiibo: NfcA, start: Int, end: Int): ByteArray? {
         return amiibo.transceive(
             byteArrayOf(
                 0x3A.toByte(),
                 (start and 0xFF).toByte(),
                 (end and 0xFF).toByte()
-            )
-        )
-    }
-
-    private fun ntag215PWrite(
-        amiibo: NfcA,
-        page: Int,
-        data1: Int,
-        data2: Int,
-        data3: Int,
-        data4: Int
-    ): ByteArray? {
-        return amiibo.transceive(
-            byteArrayOf(
-                0xA2.toByte(),
-                (page and 0xFF).toByte(),
-                (data1 and 0xFF).toByte(),
-                (data2 and 0xFF).toByte(),
-                (data3 and 0xFF).toByte(),
-                (data4 and 0xFF).toByte()
-            )
-        )
-    }
-
-    private fun ntag215PwdAuth(
-        amiibo: NfcA,
-        data1: Int,
-        data2: Int,
-        data3: Int,
-        data4: Int
-    ): ByteArray? {
-        return amiibo.transceive(
-            byteArrayOf(
-                0x1B.toByte(),
-                (data1 and 0xFF).toByte(),
-                (data2 and 0xFF).toByte(),
-                (data3 and 0xFF).toByte(),
-                (data4 and 0xFF).toByte()
             )
         )
     }

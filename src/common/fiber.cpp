@@ -31,21 +31,15 @@ struct Fiber::FiberImpl {
     u32 canary_2 = CANARY_VALUE;
 
     boost::context::detail::fcontext_t context{};
-    boost::context::detail::fcontext_t rewind_context{};
 
     std::mutex guard;
     std::function<void()> entry_point;
-    std::function<void()> rewind_point;
     std::shared_ptr<Fiber> previous_fiber;
 
     u8* stack_limit = nullptr;
     bool is_thread_fiber = false;
     bool released = false;
 };
-
-void Fiber::SetRewindPoint(std::function<void()>&& rewind_func) {
-    impl->rewind_point = std::move(rewind_func);
-}
 
 Fiber::Fiber(std::function<void()>&& entry_point_func) : impl{std::make_unique<FiberImpl>()} {
     impl->entry_point = std::move(entry_point_func);

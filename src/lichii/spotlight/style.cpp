@@ -24,6 +24,7 @@
 #include <QStyleOptionButton>
 #include <QStylePainter>
 
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 
@@ -210,13 +211,13 @@ protected:
             if (auto* button = qobject_cast<QPushButton*>(watched)) {
                 return PaintIconButton(button);
             }
-            if (IsComboPopup(watched)) {
+            if (IsComboPopup(watched) && !IsBigPictureActive()) {
                 PaintComboPopup(static_cast<QWidget*>(watched));
                 return true;
             }
             return false;
         case QEvent::Show:
-            if (IsComboPopup(watched)) {
+            if (IsComboPopup(watched) && !IsBigPictureActive()) {
                 auto* popup = static_cast<QWidget*>(watched);
                 PrepareComboPopup(popup);
                 FitComboPopup(popup);

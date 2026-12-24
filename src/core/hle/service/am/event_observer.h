@@ -35,7 +35,7 @@ private:
     void Process(MultiWaitHolder* holder);
     bool WaitAndProcessImpl();
     void LoopProcess();
-    void OnWakeupEvent(MultiWaitHolder* holder);
+    void OnWakeupEvent();
     void OnProcessEvent(ProcessHolder* holder);
     void DestroyAppletProcessHolderLocked(ProcessHolder* holder);
 

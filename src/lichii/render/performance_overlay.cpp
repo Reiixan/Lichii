@@ -18,6 +18,7 @@
 
 #include "common/settings.h"
 #include "core/core.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 #include "main_window.h"
 #include "qt_common/config/shared_translation.h"
@@ -100,7 +101,24 @@ PerformanceOverlay::PerformanceOverlay(MainWindow* parent, QWidget* anchor)
     m_anchor->installEventFilter(this);
     connect(parent, &MainWindow::positionChanged, this, &PerformanceOverlay::ResetPosition);
     connect(parent, &MainWindow::statsUpdated, this, &PerformanceOverlay::updateStats);
+    SetBigPictureMode(IsBigPictureActive());
     ResetPosition();
+}
+
+void PerformanceOverlay::SetBigPictureMode(bool enabled) {
+    if (!QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+        return;
+    }
+    const auto type = enabled ? Qt::ToolTip : Qt::Tool;
+    if (windowType() == type) {
+        return;
+    }
+    const bool visible = isVisible();
+    setParent(m_anchor->window(), type | Qt::FramelessWindowHint);
+    setAttribute(Qt::WA_TranslucentBackground);
+    setAttribute(Qt::WA_ShowWithoutActivating);
+    ResetPosition();
+    setVisible(visible);
 }
 
 QRect PerformanceOverlay::Card() const {

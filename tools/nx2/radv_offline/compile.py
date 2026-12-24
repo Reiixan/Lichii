@@ -1089,23 +1089,25 @@ def cmd_check(args):
     return 1 if counts["error"] else 0
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    chip_choices = sorted(CHIPS) + sorted(s for s in SHIM_NAMES if s not in CHIPS)
 
-    def compile_options(p):
-        p.add_argument("--chip", dest="chips", action="append", choices=sorted(CHIPS) + sorted(SHIM_NAMES),
+    def compile_options(p, *, pipeline_state=True):
+        p.add_argument("--chip", dest="chips", action="append", choices=chip_choices,
                        help="AMD chip, repeatable (default: all six)")
         p.add_argument("--variant", action="append", metavar="NAME:VAR=VALUE[,...]",
                        help="also compile with these driver variables, e.g. wave32:RADV_PERFTEST=pswave32")
-        p.add_argument("--color", action="append", metavar="FORMAT",
-                       help="colour attachment format per location, a name or VkFormat number "
-                            "(default R16G16B16A16_SFLOAT, or R32G32B32A32 for integer outputs)")
-        p.add_argument("--depth", metavar="FORMAT", help="depth attachment format")
-        p.add_argument("--subgroup", choices=("lichii", "32", "default"), default="lichii",
-                       help="lichii (default): ask for 32 where the shader uses subgroup operations")
-        p.add_argument("--robust", choices=("lichii", "none"), default="lichii",
-                       help="lichii (default): robustBufferAccess on, robustness2 access off")
+        if pipeline_state:
+            p.add_argument("--color", action="append", metavar="FORMAT",
+                           help="colour attachment format per location, a name or VkFormat number "
+                                "(default R16G16B16A16_SFLOAT, or R32G32B32A32 for integer outputs)")
+            p.add_argument("--depth", metavar="FORMAT", help="depth attachment format")
+            p.add_argument("--subgroup", choices=("lichii", "32", "default"), default="lichii",
+                           help="lichii (default): ask for 32 where the shader uses subgroup operations")
+            p.add_argument("--robust", choices=("lichii", "none"), default="lichii",
+                           help="lichii (default): robustBufferAccess on, robustness2 access off")
         p.add_argument("--timeout", type=int, default=300)
         p.add_argument("-o", "--output", required=True)
 
@@ -1136,15 +1138,18 @@ def main():
 
     p = sub.add_parser("foz", help="compile a Fossilize database")
     p.add_argument("database")
-    compile_options(p)
+    compile_options(p, pipeline_state=False)
     p.set_defaults(run=cmd_foz)
 
     p = sub.add_parser("check", help="only spirv-val and the driver-difference checks")
     p.add_argument("modules", nargs="+")
     p.add_argument("-o", "--output", required=True)
     p.set_defaults(run=cmd_check)
+    return parser
 
-    args = parser.parse_args()
+
+def main():
+    args = build_parser().parse_args()
     if hasattr(args, "chips"):
         args.chips = [SHIM_NAMES.get(c, c) for c in (args.chips or list(CHIPS))]
     return args.run(args)

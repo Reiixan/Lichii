@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <memory>
 
 #include <catch2/catch_test_macros.hpp>
@@ -9,6 +10,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/service/nvdrv/core/syncpoint_manager.h"
+#include "core/hle/service/nvdrv/devices/ioctl_serialization.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
@@ -103,4 +105,42 @@ TEST_CASE("Completing a syncpoint leaves values it cannot be short of alone",
     CHECK(host1x_syncpoints.GetGuestSyncpointValue(other) == start);
     CHECK(reached == 0);
     host1x_syncpoints.DeregisterHostAction(other, handle);
+}
+
+TEST_CASE("WrapFixedInlOut zero-fills trailing output bytes past the copied struct",
+          "[core][nvdrv][ioctl_serialization]") {
+    struct FixedParams {
+        u32 value{0x12345678U};
+    };
+    struct InlineStruct {
+        u32 head{0xabcdef01U};
+        u32 tail{0x01234567U};
+    };
+    struct DummyDevice {
+        Service::Nvidia::NvResult Call(FixedParams& params, std::span<InlineStruct> out) {
+            params.value = 0x55aa55aaU;
+            out[0].head = 0xdeadbeefU;
+            out[0].tail = 0x13579bdfU;
+            return Service::Nvidia::NvResult::Success;
+        }
+    } device;
+
+    std::array<u8, 16> input{};
+    std::array<u8, 16> output{};
+    std::array<u8, 20> inline_output{};
+    output.fill(0xcc);
+    inline_output.fill(0xdd);
+
+    const auto result = Service::Nvidia::Devices::WrapFixedInlOut(
+        &device, &DummyDevice::Call, input, output, inline_output);
+    REQUIRE(result == Service::Nvidia::NvResult::Success);
+    // Copied prefix matches, trailing bytes beyond the copied struct array are zeroed.
+    for (size_t i = sizeof(FixedParams); i < output.size(); ++i) {
+        CHECK(output[i] == 0);
+    }
+    const size_t copied_inline_bytes = (inline_output.size() / sizeof(InlineStruct)) * sizeof(InlineStruct);
+    REQUIRE(copied_inline_bytes < inline_output.size());
+    for (size_t i = copied_inline_bytes; i < inline_output.size(); ++i) {
+        CHECK(inline_output[i] == 0);
+    }
 }

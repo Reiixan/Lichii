@@ -27,7 +27,6 @@ public:
 private:
     struct IPSwitchPatch;
 
-    void ParseFlag(const std::string& flag);
     void Parse(std::span<u8 const> bytes);
 
     VirtualFile patch_text;

@@ -601,8 +601,6 @@ bool PostProcessChain::BuildEffects(const Device& device, MemoryAllocator& alloc
                                             *vertex_shader->second, *fragment_shader->second, pass);
 
             if (out.writes_backbuffer) {
-                out.backbuffer_slot = static_cast<u32>(effect.backbuffer_pass_count % 2);
-                ++effect.backbuffer_pass_count;
                 for (u32 image = 0; image < m_image_count; ++image) {
                     for (size_t slot = 0; slot < 2; ++slot) {
                         out.framebuffers.push_back(CreateWrappedFramebuffer(
@@ -666,7 +664,7 @@ bool PostProcessChain::BuildEffects(const Device& device, MemoryAllocator& alloc
     return true;
 }
 
-void PostProcessChain::PrepareImages(const Device& device, Scheduler& scheduler) {
+void PostProcessChain::PrepareImages(Scheduler& scheduler) {
     if (m_images_ready) {
         return;
     }
@@ -840,7 +838,7 @@ void PostProcessChain::Draw(const Device& device, Scheduler& scheduler, size_t i
         return;
     }
 
-    PrepareImages(device, scheduler);
+    PrepareImages(scheduler);
 
     const auto now = std::chrono::steady_clock::now();
     const f32 delta_seconds = std::chrono::duration<f32>(now - m_previous).count();

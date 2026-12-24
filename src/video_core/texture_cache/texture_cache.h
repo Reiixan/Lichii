@@ -3450,6 +3450,17 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear, u32 clear_layers, u32 b
     drawing_render_targets = !is_clear;
     clear_layer_count = clear_layers;
     auto& flags = maxwell3d->dirty.flags;
+    const s32 rt_layer_override =
+        (!is_clear && maxwell3d->regs.rt_layer.control ==
+                          static_cast<u32>(Tegra::Engines::Maxwell3D::Regs::RtLayer::Control::
+                                               LayerSelectsLayer))
+            ? static_cast<s32>(maxwell3d->regs.rt_layer.layer.Value())
+            : -1;
+    if (rt_layer_override != active_rt_layer_override) {
+        active_rt_layer_override = rt_layer_override;
+        flags[Dirty::RenderTargets] = true;
+        flags[Dirty::RenderTargetControl] = true;
+    }
     // A bound target whose view failed is created again here, whatever else is dirty, so the
     // failure costs at most the draws recorded before this point.
     if (has_failed_render_target) [[unlikely]] {
@@ -3885,6 +3896,182 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
             MarkImageWritten(image_id, image, *dest, size);
         }
     });
+}
+
+template <class P>
+bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_offset,
+                                                 DAddr device_addr, GPUVAddr gpu_addr,
+                                                 u32 write_size, bool exact_size) {
+    if constexpr (requires(Image& img) {
+                      runtime.CopyImageToBufferForCompute(img, dst_buffer, u64{}, u64{});
+                  }) {
+        VideoCommon::GpuSplit::RenderOwned("TextureCache::PrepareComputeStorageWrite");
+        if (write_size == 0 || device_addr == 0) {
+            return false;
+        }
+        boost::container::small_vector<ImageId, 4> covered;
+        ForEachImageInRegion(device_addr, write_size, [&](ImageId image_id, Image& image) {
+            if (image.info.type == ImageType::Buffer ||
+                True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::Sparse |
+                                    ImageFlagBits::NonContiguous)) ||
+                !HasGuestRange(image)) {
+                return;
+            }
+            if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
+                return;
+            }
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+                covered.push_back(image_id);
+            }
+        });
+        if (covered.empty()) {
+            return false;
+        }
+        std::ranges::sort(covered, [&](ImageId lhs, ImageId rhs) {
+            return slot_images[lhs].guest_size_bytes > slot_images[rhs].guest_size_bytes;
+        });
+        boost::container::small_vector<ImageId, 4> prepared;
+        bool recorded = false;
+        for (const ImageId image_id : covered) {
+            Image& image = slot_images[image_id];
+            const bool subsumed_by_alias =
+                std::ranges::any_of(prepared, [&](ImageId other_id) {
+                    const Image& other = slot_images[other_id];
+                    if (other.guest_size_bytes <= image.guest_size_bytes) {
+                        return false;
+                    }
+                    return std::ranges::any_of(image.aliased_images, [other_id](const auto& alias) {
+                        return alias.id == other_id;
+                    });
+                });
+            if (subsumed_by_alias) {
+                continue;
+            }
+            const bool has_newer_clean_alias =
+                !image.aliased_images.empty() &&
+                image.newest_alias_tick > image.modification_tick &&
+                std::ranges::any_of(image.aliased_images, [&](const AliasedImage& alias) {
+                    const Image& other = slot_images[alias.id];
+                    return other.modification_tick > image.modification_tick &&
+                           False(other.flags &
+                                 (ImageFlagBits::CpuModified | ImageFlagBits::GuestReplacedContents |
+                                  ImageFlagBits::Unbacked));
+                });
+            if (True(image.flags & ImageFlagBits::GuestReplacedContents) &&
+                !has_newer_clean_alias) {
+                continue;
+            }
+            if (True(image.flags & ImageFlagBits::CpuModified)) {
+                if (image.dirty_ranges.empty() && image.dirty_layers.empty() &&
+                    !has_newer_clean_alias) {
+                    continue;
+                }
+                RefreshContents(image, image_id);
+                if (True(image.flags & ImageFlagBits::CpuModified)) {
+                    continue;
+                }
+            }
+            if (has_newer_clean_alias) {
+                bool alias_refresh_failed = false;
+                for (const AliasedImage& alias : image.aliased_images) {
+                    Image& other = slot_images[alias.id];
+                    if (other.modification_tick > image.modification_tick &&
+                        True(other.flags & ImageFlagBits::CpuModified)) {
+                        RefreshContents(other, alias.id);
+                        if (True(other.flags & ImageFlagBits::CpuModified)) {
+                            alias_refresh_failed = true;
+                        }
+                    }
+                }
+                if (alias_refresh_failed) {
+                    continue;
+                }
+                SynchronizeAliases(image_id);
+            }
+            if (False(image.flags & ImageFlagBits::GpuModified)) {
+                continue;
+            }
+            ScaleDown(image);
+            const u64 img_offset = dst_offset + (image.cpu_addr - device_addr);
+            if (runtime.CopyImageToBufferForCompute(image, dst_buffer, img_offset,
+                                                    image.guest_size_bytes)) {
+                prepared.push_back(image_id);
+                recorded = true;
+            }
+        }
+        return recorded;
+    } else {
+        return false;
+    }
+}
+
+template <class P>
+void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_offset,
+                                              DAddr device_addr, GPUVAddr gpu_addr, u32 write_size,
+                                              bool exact_size) {
+    if constexpr (requires(Image& img) {
+                      runtime.CopyBufferToImageFromCompute(img, src_buffer, u64{}, u64{});
+                  }) {
+        VideoCommon::GpuSplit::RenderOwned("TextureCache::SyncComputeStorageWrite");
+        if (write_size == 0 || device_addr == 0) {
+            return;
+        }
+        boost::container::small_vector<ImageId, 4> covered;
+        ForEachImageInRegion(device_addr, write_size, [&](ImageId image_id, Image& image) {
+            if (image.info.type == ImageType::Buffer ||
+                True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::Sparse |
+                                    ImageFlagBits::NonContiguous)) ||
+                !HasGuestRange(image)) {
+                return;
+            }
+            if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
+                return;
+            }
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+                covered.push_back(image_id);
+            }
+        });
+        if (covered.empty()) {
+            return;
+        }
+        std::ranges::sort(covered, [&](ImageId lhs, ImageId rhs) {
+            return slot_images[lhs].guest_size_bytes > slot_images[rhs].guest_size_bytes;
+        });
+        boost::container::small_vector<ImageId, 4> synced;
+        for (const ImageId image_id : covered) {
+            Image& image = slot_images[image_id];
+            // If a strictly larger covered alias was already synced, let SynchronizeAliases
+            // propagate its updated contents rather than unswizzling the smaller alias separately.
+            const bool subsumed_by_alias =
+                std::ranges::any_of(synced, [&](ImageId other_id) {
+                    const Image& other = slot_images[other_id];
+                    if (other.guest_size_bytes <= image.guest_size_bytes) {
+                        return false;
+                    }
+                    return std::ranges::any_of(image.aliased_images, [other_id](const auto& alias) {
+                        return alias.id == other_id;
+                    });
+                });
+            if (subsumed_by_alias) {
+                continue;
+            }
+            ScaleDown(image);
+            const u64 img_offset = src_offset + (image.cpu_addr - device_addr);
+            if (!runtime.CopyBufferToImageFromCompute(image, src_buffer, img_offset,
+                                                      image.guest_size_bytes)) {
+                continue;
+            }
+            synced.push_back(image_id);
+            ClearStale(image.cpu_addr, image.guest_size_bytes);
+            image.flags &= ~(ImageFlagBits::CpuModified | ImageFlagBits::GuestReplacedContents);
+            image.dirty_ranges.clear();
+            image.dirty_layers.clear();
+            if (False(image.flags & ImageFlagBits::Tracked)) {
+                TrackImage(image, image_id);
+            }
+            MarkModification(image);
+        }
+    }
 }
 
 template <class P>
@@ -7376,9 +7563,11 @@ ImageViewId TextureCache<P>::FindRenderTargetPending(const ImageInfo& info, GPUV
     const bool use_rt_cache = !RenderTrace::Enabled();
     const u64 host_serial = use_rt_cache ? gpu_memory->HostPointerSerial() : 0;
     const bool uses_native_tiling = use_rt_cache ? gpu_memory->UsesNativeTiling() : false;
+    const s32 rt_layer_override = active_rt_layer_override;
     const size_t rt_cache_idx =
         static_cast<size_t>(((gpu_addr >> 8) ^ (gpu_addr >> 16) ^
-                             (static_cast<u64>(info.format) << 3)) &
+                             (static_cast<u64>(info.format) << 3) ^
+                             (static_cast<u64>(rt_layer_override + 1) << 7)) &
                             (RenderTargetViewCacheSize - 1));
     if (use_rt_cache) {
         const auto& cached = rt_view_cache[rt_cache_idx];
@@ -7394,6 +7583,7 @@ ImageViewId TextureCache<P>::FindRenderTargetPending(const ImageInfo& info, GPUV
             cached.layer_stride == info.layer_stride &&
             cached.num_samples == info.num_samples &&
             cached.tile_width_spacing == info.tile_width_spacing &&
+            cached.rt_layer_override == rt_layer_override &&
             cached.uses_native_tiling == uses_native_tiling &&
             cached.maxwell_gob_layout == info.maxwell_gob_layout &&
             cached.rescaleable == info.rescaleable &&
@@ -7434,14 +7624,22 @@ ImageViewId TextureCache<P>::FindRenderTargetPending(const ImageInfo& info, GPUV
         image.flags |= ImageFlagBits::TransientTarget;
         transient_targets.push_back({image_id, image.allocation_tick, frame_tick, 0});
     }
-    const ImageViewType view_type = RenderTargetImageViewType(info);
+    ImageViewType view_type = RenderTargetImageViewType(info);
     SubresourceBase base;
     if (image.info.type == ImageType::Linear) {
         base = SubresourceBase{.level = 0, .layer = 0};
     } else {
         base = image.TryFindBase(gpu_addr).value();
     }
-    const s32 layers = image.info.type == ImageType::e3D ? info.size.depth : info.resources.layers;
+    s32 layers = image.info.type == ImageType::e3D ? info.size.depth : info.resources.layers;
+    if (rt_layer_override >= 0 && layers > 1) {
+        const s32 selected_layer = (std::min)(rt_layer_override, layers - 1);
+        base.layer += selected_layer;
+        layers = 1;
+        if (image.info.type != ImageType::e3D) {
+            view_type = ImageViewType::e2D;
+        }
+    }
     if (RenderTrace::SampleFrame(frame_tick)) {
         LOG_DEBUG(HW_GPU,
                   "Render trace target match: docked={} requested={:#x} {}x{} layers={} format={} "
@@ -7471,6 +7669,7 @@ ImageViewId TextureCache<P>::FindRenderTargetPending(const ImageInfo& info, GPUV
         .info = info,
         .gpu_addr = gpu_addr,
         .rt_cache_idx = rt_cache_idx,
+        .rt_layer_override = rt_layer_override,
         .uses_native_tiling = uses_native_tiling,
         .can_cache = use_rt_cache,
     };
@@ -7505,6 +7704,7 @@ ImageViewId TextureCache<P>::FinalizePendingRenderTarget(const PendingRenderTarg
         entry.layer_stride = pending.info.layer_stride;
         entry.num_samples = pending.info.num_samples;
         entry.tile_width_spacing = pending.info.tile_width_spacing;
+        entry.rt_layer_override = pending.rt_layer_override;
         entry.uses_native_tiling = pending.uses_native_tiling;
         entry.maxwell_gob_layout = pending.info.maxwell_gob_layout;
         entry.rescaleable = pending.info.rescaleable;

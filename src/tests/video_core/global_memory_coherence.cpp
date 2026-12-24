@@ -11,10 +11,6 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
-#ifdef HAS_OPENGL
-#include "shader_recompiler/backend/glasm/emit_glasm.h"
-#include "shader_recompiler/backend/glsl/emit_glsl.h"
-#endif
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
@@ -270,61 +266,6 @@ TEST_CASE("Coherent storage aliases and barrier semantics are emitted in SPIR-V"
     }
 }
 
-#ifdef HAS_OPENGL
-TEST_CASE("GLSL and GLASM emit coherent storage and barrier operations",
-          "[video_core][coherence]") {
-    for (const bool coherent : {false, true}) {
-        for (const bool pointer : {false, true}) {
-            for (const bool fallback : {false, true}) {
-              for (const bool glsl_backend : {false, true}) {
-                Program fixture;
-                auto& info = fixture.program.info;
-                info.requires_coherent_global_memory = coherent;
-                info.used_storage_buffer_types = IR::Type::U32;
-                info.storage_buffers_descriptors = {{0, 0, 1, true}};
-                info.nvn_buffer_used.set(0);
-                info.uses_global_memory = fallback;
-                info.constant_buffer_descriptors = {{0, 1}};
-                fixture.profile.support_int64 = true;
-                IR::IREmitter ir{fixture.block};
-                const auto offset = ir.LocalInvocationIdX();
-                info.uses_local_invocation_id = true;
-                if (fallback) {
-                    const auto addr = ir.PackUint2x32(ir.CompositeConstruct(offset, ir.Imm32(0)));
-                    const auto value = ir.LoadGlobal32(addr, coherent);
-                    ir.WriteGlobal32(addr, value);
-                } else {
-                    fixture.block.AppendNewInst(IR::Opcode::LoadStorage32, {ir.Imm32(0), offset});
-                    fixture.block.AppendNewInst(IR::Opcode::WriteStorage32,
-                                                {ir.Imm32(0), offset, ir.Imm32(42)});
-                }
-                ir.Barrier();
-                if (glsl_backend) {
-                    const auto glsl = Backend::GLSL::EmitGLSL(fixture.profile, fixture.program);
-                    CHECK((glsl.find("coherent ") != std::string::npos) == coherent);
-                    CHECK((glsl.find("groupMemoryBarrier();") != std::string::npos) == coherent);
-                    CHECK(glsl.find("barrier();") != std::string::npos);
-                    if (fallback) {
-                        CHECK(glsl.find("uint LoadGlobal32(uint64_t addr)") != std::string::npos);
-                        CHECK(glsl.find("void WriteGlobal32(uint64_t addr,uint data)") != std::string::npos);
-                    }
-                } else {
-                    RuntimeInfo runtime{};
-                    runtime.glasm_use_storage_buffers = !pointer;
-                    const auto code = Backend::GLASM::EmitGLASM(fixture.profile, runtime, fixture.program);
-                    const std::string load = pointer ? "LOAD" : "LDB";
-                    const std::string store = pointer ? "STORE" : "STB";
-                    CHECK(code.find(load + (coherent ? ".COH.U32" : ".U32")) != std::string::npos);
-                    CHECK(code.find(store + (coherent ? ".COH.U32" : ".U32")) != std::string::npos);
-                    CHECK((code.find("MEMBAR.CTA;\nBAR;") != std::string::npos) == coherent);
-                }
-              }
-            }
-        }
-    }
-}
-#endif
-
 TEST_CASE("Joining vertex storage preserves coherent memory requirement", "[video_core][coherence]") {
     for (const bool a : {false, true}) {
         for (const bool b : {false, true}) {
@@ -337,13 +278,9 @@ TEST_CASE("Joining vertex storage preserves coherent memory requirement", "[vide
     }
 }
 
-TEST_CASE("Global fallback backends address sparse guest slots through compact bindings",
+TEST_CASE("Global fallback backend addresses sparse guest slots through compact bindings",
           "[shader][storage_buffer][nvn]") {
-#ifdef HAS_OPENGL
-    constexpr std::array<u32, 3> backends{0U, 1U, 2U};
-#else
     constexpr std::array<u32, 1> backends{0U};
-#endif
     for (const u32 backend : backends) {
         CAPTURE(backend);
         Program fixture;
@@ -403,25 +340,7 @@ TEST_CASE("Global fallback backends address sparse guest slots through compact b
             }
             CHECK(accessed_bindings == expected_bindings);
         }
-#ifdef HAS_OPENGL
-        else if (backend == 1) {
-            const auto code = Backend::GLSL::EmitGLSL(fixture.profile, fixture.program);
-            CHECK(code.find("uint64_t ssbo_addr1=") != std::string::npos);
-            CHECK(code.find("uint64_t ssbo_addr2=") != std::string::npos);
-            CHECK(code.find("uint64_t ssbo_addr0=") == std::string::npos);
-            CHECK(code.find("uint64_t ssbo_addr3=") == std::string::npos);
-        } else {
-            RuntimeInfo runtime{};
-            runtime.glasm_use_storage_buffers = true;
-            const auto code = Backend::GLASM::EmitGLASM(fixture.profile, runtime, fixture.program);
-            CHECK(code.find("LDC.U64 DC.x,c0[832];") != std::string::npos);
-            CHECK(code.find("LDC.U64 DC.x,c0[1024];") != std::string::npos);
-            CHECK(code.find("LDC.U64 DC.x,c1[832];") == std::string::npos);
-            CHECK(code.find("LDC.U64 DC.x,c0[816];") == std::string::npos);
-            CHECK(code.find("ssbo1[RC.x]") != std::string::npos);
-            CHECK(code.find("ssbo2[RC.x]") != std::string::npos);
-        }
-#endif
+
     }
 }
 

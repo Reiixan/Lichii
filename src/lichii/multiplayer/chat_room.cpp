@@ -22,14 +22,15 @@
 #include <QUrl>
 #include <QtConcurrentRun>
 #include "common/logging.h"
-#include "network/announce_multiplayer_session.h"
-#include "qt_common/config/uisettings.h"
-#include "ui_chat_room.h"
-#include "qt_common/game_list/game_list_p.h"
 #include "lichii/multiplayer/chat_room.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/room_layout.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/theme.h"
+#include "network/announce_multiplayer_session.h"
+#include "qt_common/config/uisettings.h"
+#include "qt_common/game_list/game_list_p.h"
+#include "ui_chat_room.h"
 #ifdef ENABLE_WEB_SERVICE
 #include "web_service/web_backend.h"
 #endif
@@ -178,7 +179,10 @@ public:
     using QStyledItemDelegate::QStyledItemDelegate;
 
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const override {
-        return {option.rect.width(), MemberRowHeight};
+        const int height = Spotlight::IsBigPictureActive()
+                               ? qMax(MemberRowHeight, option.fontMetrics.height() * 3)
+                               : MemberRowHeight;
+        return {option.rect.width(), height};
     }
 
     void paint(QPainter* painter, const QStyleOptionViewItem& option,
@@ -186,7 +190,12 @@ public:
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         const QRect row = option.rect;
-        if (option.state & (QStyle::State_Selected | QStyle::State_MouseOver)) {
+        const bool bp = Spotlight::IsBigPictureActive();
+        if (bp && (option.state & QStyle::State_Selected)) {
+            painter->setPen(QPen(Spotlight::Color::Accent(), 2));
+            painter->setBrush(Spotlight::Color::AccentSoft());
+            painter->drawRoundedRect(row.adjusted(2, 2, -2, -2), 12, 12);
+        } else if (option.state & (QStyle::State_Selected | QStyle::State_MouseOver)) {
             painter->setPen(Qt::NoPen);
             painter->setBrush(Spotlight::Color::FillFaint());
             painter->drawRect(row);
@@ -218,11 +227,14 @@ public:
             version.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(version);
         const int text_left = row.left() + 14 + 32 + 12;
         const int text_width = row.right() - 14 - text_left;
-        const QFont name_font = Spotlight::Font(14, 600);
-        const QFont game_font = Spotlight::Font(12, 400);
+        const int pixels = bp ? option.font.pixelSize() : 14;
+        const QFont name_font = Spotlight::Font(pixels, 600);
+        const QFont game_font = Spotlight::Font(qRound(pixels * 0.85), 400);
         painter->setFont(name_font);
         painter->setPen(Spotlight::Color::Text());
-        painter->drawText(QRect(text_left, row.top() + 10, text_width, 19),
+        const int middle = bp ? row.center().y() : row.top() + 30;
+        const int line = bp ? QFontMetrics(name_font).height() : 19;
+        painter->drawText(QRect(text_left, bp ? middle - line : row.top() + 10, text_width, line),
                           Qt::AlignLeft | Qt::AlignVCenter,
                           QFontMetrics(name_font).elidedText(name, Qt::ElideRight, text_width));
         const QFontMetrics game_metrics(game_font);
@@ -233,7 +245,7 @@ public:
             version_suffix;
         painter->setFont(game_font);
         painter->setPen(Spotlight::Color::TextSecondary());
-        painter->drawText(QRect(text_left, row.top() + 30, text_width, 16),
+        painter->drawText(QRect(text_left, middle, text_width, bp ? line : 16),
                           Qt::AlignLeft | Qt::AlignVCenter,
                           game_metrics.elidedText(game, Qt::ElideRight, text_width));
         painter->restore();
@@ -269,7 +281,9 @@ ChatRoom::ChatRoom(QWidget* parent) : QWidget(parent), ui(std::make_unique<Ui::C
         ui->splitter->setSizes({width() - 234 - ui->splitter->handleWidth(), 234});
     }
     connect(ui->splitter, &QSplitter::splitterMoved, this, [this] {
-        UISettings::values.chat_room_splitter_state = ui->splitter->saveState();
+        if (desktop_splitter.isEmpty()) {
+            UISettings::values.chat_room_splitter_state = ui->splitter->saveState();
+        }
     });
 
     ui->chat_label->setFont(Spotlight::Font(13, 600));
@@ -298,12 +312,48 @@ ChatRoom::ChatRoom(QWidget* parent) : QWidget(parent), ui(std::make_unique<Ui::C
     // Connect all the widgets to the appropriate events
     connect(ui->player_view, &QTreeView::customContextMenuRequested, this,
             &ChatRoom::PopupContextMenu);
+    connect(ui->player_view, &QTreeView::activated, this, [this](const QModelIndex& index) {
+        if (!desktop_splitter.isEmpty()) {
+            PopupContextMenu(ui->player_view->visualRect(index).center());
+        }
+    });
     connect(ui->chat_message, &QLineEdit::returnPressed, this, &ChatRoom::OnSendChat);
     connect(ui->chat_message, &QLineEdit::textChanged, this, &ChatRoom::OnChatTextChanged);
     connect(ui->send_message, &QPushButton::clicked, this, &ChatRoom::OnSendChat);
 }
 
 ChatRoom::~ChatRoom() = default;
+
+void ChatRoom::PrepareForShow(QSize host_size) {
+    if (!Spotlight::IsBigPictureActive()) {
+        if (!desktop_splitter.isEmpty()) {
+            ui->splitter->restoreState(desktop_splitter);
+            desktop_splitter.clear();
+            ui->splitter->setStretchFactor(1, 0);
+            ui->player_view->setFont(font());
+            ui->chat_history->setFont(Spotlight::Font(14, 400));
+            ui->members_label->setFont(Spotlight::Font(11, 600));
+            ui->chat_label->setFont(Spotlight::Font(13, 600));
+        }
+        return;
+    }
+    const Multiplayer::RoomMetrics metrics(host_size);
+    if (desktop_splitter.isEmpty()) {
+        desktop_splitter = ui->splitter->saveState();
+    }
+    ui->splitter->setOrientation(metrics.Phone() ? Qt::Vertical : Qt::Horizontal);
+    ui->splitter->setStretchFactor(1, 1);
+    ui->splitter->setSizes(metrics.Phone() ? QList<int>{284, 217} : QList<int>{960, 420});
+    ui->chat_label->setFont(Spotlight::Font(metrics.Pixels(19, 13, 13), 600));
+    ui->members_label->setFont(ui->chat_label->font());
+    ui->chat_history->setFont(Spotlight::Font(metrics.Text(), 400));
+    ui->player_view->setFont(Spotlight::Font(metrics.Text(), 600));
+    ui->player_view->setMaximumHeight(QWIDGETSIZE_MAX);
+    ui->player_view->setFocus();
+    if (player_list->rowCount() && !ui->player_view->currentIndex().isValid()) {
+        ui->player_view->setCurrentIndex(player_list->index(0, 0));
+    }
+}
 
 void ChatRoom::Initialize() {
     // setup the callbacks for network updates
@@ -493,6 +543,7 @@ void ChatRoom::UpdateIconDisplay() {
 
 void ChatRoom::SetPlayerList(const Network::RoomMember::MemberList& member_list) {
     // TODO(B3N30): Remember which row is selected
+    const auto selected = ui->player_view->currentIndex().data(PlayerListItem::NicknameRole);
     player_list->removeRows(0, player_list->rowCount());
     for (const auto& member : member_list) {
         if (member.nickname.empty())
@@ -533,11 +584,16 @@ void ChatRoom::SetPlayerList(const Network::RoomMember::MemberList& member_list)
 #endif
 
         player_list->invisibleRootItem()->appendRow(name_item);
+        if (!desktop_splitter.isEmpty() &&
+            selected == name_item->data(PlayerListItem::NicknameRole)) {
+            ui->player_view->setCurrentIndex(name_item->index());
+        }
     }
     UpdateIconDisplay();
-    ui->player_view->setMaximumHeight(std::max(1, player_list->rowCount()) * MemberRowHeight +
-                                      2 * ui->player_view->frameWidth());
-    // TODO(B3N30): Restore row selection
+    if (desktop_splitter.isEmpty()) {
+        ui->player_view->setMaximumHeight(std::max(1, player_list->rowCount()) * MemberRowHeight +
+                                          2 * ui->player_view->frameWidth());
+    }
 }
 
 void ChatRoom::OnChatTextChanged() {

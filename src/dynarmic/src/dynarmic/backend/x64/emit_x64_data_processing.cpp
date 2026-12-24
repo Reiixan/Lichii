@@ -1536,11 +1536,21 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
     EmitZeroExtendHalfToWord(ctx, inst);
 }
 
+/// fp_memory_in_xmm: a load that went straight into an XMM register, or reached one through a GPR
+/// or spill slot, is zero above its width.
+static bool IsLoadInXmm(BlockOfCode& code, EmitContext& ctx, Argument& arg, IR::Opcode load) {
+    return code.fp_memory_in_xmm && !arg.IsImmediate() && arg.GetInst()->GetOpcode() == load && arg.IsInXmm(ctx.reg_alloc);
+}
+
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     // Only a register is known to be zero-extended: a spill slot holds just the 32 bits written to
     // it, and the 64-bit value aliasing it may be read straight from the slot as a memory operand.
     if (code.elide_redundant_zext && !args[0].IsImmediate() && IsZeroExtendedU32Producer(args[0].GetInst()) && args[0].IsInGpr(ctx.reg_alloc)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
+    if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory32)) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
     }
@@ -1570,6 +1580,8 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
     } else if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) &&
                args[0].GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong &&
                code.HasHostFeature(HostFeature::SSE41)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+    } else if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory64)) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
     } else {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);

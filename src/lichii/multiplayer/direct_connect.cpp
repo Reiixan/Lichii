@@ -13,17 +13,18 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/internal_network/network_interface.h"
-#include "network/network.h"
-#include "qt_common/config/uisettings.h"
-#include "ui_direct_connect.h"
 #include "lichii/main_window.h"
 #include "lichii/multiplayer/client_room.h"
 #include "lichii/multiplayer/direct_connect.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "network/network.h"
+#include "qt_common/config/uisettings.h"
+#include "ui_direct_connect.h"
 
 enum class ConnectionType : u8 { TraversalServer, IP };
 
@@ -65,6 +66,33 @@ DirectConnectWindow::DirectConnectWindow(Core::System& system_, QWidget* parent)
 }
 
 DirectConnectWindow::~DirectConnectWindow() = default;
+
+void DirectConnectWindow::PrepareForShow() {
+    if (room_form) {
+        room_form.reset();
+        ui->port->setFixedWidth(96);
+        SetIcon(u"link", Spotlight::Color::Info());
+    }
+    if (!Spotlight::IsBigPictureActive()) {
+        return;
+    }
+    const Multiplayer::RoomMetrics metrics(parentWidget()->window()->size());
+    SetIcon(u"link", Spotlight::Color::Accent());
+    room_form = std::make_unique<Multiplayer::RoomForm>(this, metrics, 1000, 620);
+    ui->port->setMinimumWidth(0);
+    ui->port->setMaximumWidth(QWIDGETSIZE_MAX);
+    auto* hint = new QLabel(tr("Server address of the host"));
+    Spotlight::SetTextColor(hint, Spotlight::Color::TextSecondary());
+    room_form->Field(0, 0, 2, ui->label_2, ui->ip);
+    room_form->grid->addWidget(hint, 1, 0, 1, 2);
+    room_form->Field(2, 0, 1, ui->label_3, ui->port);
+    room_form->Field(2, 1, 1, ui->label_5, ui->nickname);
+    room_form->Field(3, 0, 2, ui->label, ui->password);
+    room_form->grid->setRowStretch(4, 1);
+    room_form->buttons->addWidget(room_form->Take(ui->connect));
+    room_form->Finish(metrics);
+    ui->ip->setFocus();
+}
 
 void DirectConnectWindow::RetranslateUi() {
     ui->retranslateUi(this);

@@ -32,7 +32,7 @@ object SoftwareKeyboard {
         fragment.show(emulationActivity!!.supportFragmentManager, KeyboardDialogFragment.TAG)
     }
 
-    private fun executeInlineImpl(config: KeyboardConfig) {
+    private fun executeInlineImpl() {
         val emulationActivity = NativeLibrary.sEmulationActivity.get()
 
         val overlayView = emulationActivity!!.findViewById<View>(R.id.surface_input_overlay)
@@ -74,7 +74,7 @@ object SoftwareKeyboard {
 
     @JvmStatic
     fun executeInline(config: KeyboardConfig) {
-        NativeLibrary.sEmulationActivity.get()!!.runOnUiThread { executeInlineImpl(config) }
+        NativeLibrary.sEmulationActivity.get()!!.runOnUiThread { executeInlineImpl() }
     }
 
     // Corresponds to Service::AM::Applets::SwkbdType

@@ -54,6 +54,9 @@ public:
     explicit InputBindingButton(QWidget* parent = nullptr);
 
     void SetWaiting(bool waiting);
+    bool IsWaiting() const {
+        return waiting;
+    }
 
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
@@ -174,6 +177,8 @@ private:
 
     /// Puts the right column beside the controller, or under the left one when the page is narrow.
     void ArrangeColumns();
+    void SetupControllerCards();
+    void ArrangeBindings();
 
     /// Sets the available controllers.
     void SetConnectableControllers();
@@ -240,6 +245,8 @@ private:
     /// The binding that waits for input while input_setter is set.
     InputBindingButton* waiting_button{};
     QWidget* binding_list = nullptr;
+    QWidget* motion_card = nullptr;
+    int card_font_size = 0;
 
     /// Whether ArrangeColumns stacked the side columns, once it has run.
     std::optional<bool> narrow_columns;

@@ -11,6 +11,8 @@ class QVBoxLayout;
 
 namespace Spotlight {
 
+class PromptCard;
+
 /// A warning or question Lichii asks while it starts (Paper: Startup warnings and setup prompts):
 /// a card with a tinted icon, a title, text, an optional check box and pill buttons. Enter clicks
 /// the focused button or else the accent one; Escape rejects with no button clicked.
@@ -46,8 +48,9 @@ private:
     QPoint manual_drag_offset;
     bool drag_pending = false;
     bool manual_drag = false;
-    QVBoxLayout* column;
-    QHBoxLayout* buttons;
+    PromptCard* prompt = nullptr;
+    QVBoxLayout* column = nullptr;
+    QHBoxLayout* buttons = nullptr;
     QAbstractButton* default_button = nullptr;
     QAbstractButton* clicked = nullptr;
 };

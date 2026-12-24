@@ -307,8 +307,8 @@ void CommandBuffer::GenerateBiquadFilterCommand(const s32 node_id, EffectInfoBas
 }
 
 void CommandBuffer::GenerateMixCommand(const s32 node_id, const s16 input_index,
-                                       const s16 output_index, const s16 buffer_offset,
-                                       const f32 volume, const u8 precision) {
+                                       const s16 output_index, const f32 volume,
+                                       const u8 precision) {
     auto& cmd{GenerateStart<MixCommand, CommandId::Mix>(node_id)};
 
     cmd.input_index = input_index;
@@ -319,11 +319,10 @@ void CommandBuffer::GenerateMixCommand(const s32 node_id, const s16 input_index,
     GenerateEnd<MixCommand>(cmd);
 }
 
-void CommandBuffer::GenerateMixRampCommand(const s32 node_id,
-                                           [[maybe_unused]] const s16 buffer_count,
-                                           const s16 input_index, const s16 output_index,
-                                           const f32 volume, const f32 prev_volume,
-                                           const CpuAddr prev_samples, const u8 precision) {
+void CommandBuffer::GenerateMixRampCommand(const s32 node_id, const s16 input_index,
+                                           const s16 output_index, const f32 volume,
+                                           const f32 prev_volume, const CpuAddr prev_samples,
+                                           const u8 precision) {
     if (volume == 0.0f && prev_volume == 0.0f) {
         return;
     }

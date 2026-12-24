@@ -152,18 +152,6 @@ class CarouselRecyclerView @JvmOverloads constructor(
         return calculateCenter(width, paddingLeft, paddingRight).toFloat()
     }
 
-    private fun getLayoutManagerCenter(layoutManager: RecyclerView.LayoutManager): Int {
-        if (isCarouselMode) {
-            return calculateCenter(
-                layoutManager.width,
-                layoutManager.paddingStart,
-                layoutManager.paddingEnd
-            )
-        } else {
-            return width / 2
-        }
-    }
-
     private fun getChildDistanceToCenter(view: View): Float {
         return 0.5f * (view.left + view.right) - getRecyclerViewCenter()
     }

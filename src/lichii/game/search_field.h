@@ -18,6 +18,7 @@ public:
     explicit GameListSearchField(QWidget* parent = nullptr);
     QSize sizeHint() const override;
     void SetShortcutLabel(const QString& label);
+    void SetFieldHeight(int next_height, int max_width = 300);
 
 signals:
     void Submitted();

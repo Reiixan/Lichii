@@ -674,3 +674,35 @@ TEST_CASE("Iterator analysis handles deep loop-carried shader graphs",
     entry.WriteGlobal32(Address(entry, Word(entry, 0x310), Word(entry, 0x314)), entry.Imm32(1));
     CHECK(fixture.TrackedOffsets() == std::vector<u32>{0x310});
 }
+
+TEST_CASE("Bindless cbuf descriptor loads promote to storage buffers",
+          "[shader][storage_buffer]") {
+    KernelProgram fixture;
+    fixture.env.native = true;
+    // Bank 17 is not reported as a raw pointer by IsCbufStorageBufferPointer.
+    IR::IREmitter ir{fixture.entry};
+    fixture.entry.AppendNewInst(IR::Opcode::GetCbufU32x2, {ir.Imm32(17), ir.Imm32(0x540)});
+    const IR::Value pair{&fixture.entry.back()};
+    const IR::U32 lo{ir.CompositeExtract(pair, 0)};
+    const IR::U32 hi{ir.CompositeExtract(pair, 1)};
+    const IR::U32 addr_lo{ir.ShiftLeftLogical(lo, ir.Imm32(4))};
+    const IR::U32 addr_hi{ir.BitwiseOr(
+        ir.ShiftLeftLogical(ir.BitwiseAnd(hi, ir.Imm32(0x1fff)), ir.Imm32(4)),
+        ir.ShiftRightLogical(lo, ir.Imm32(28)))};
+    const IR::U64 base_addr{Address(ir, addr_lo, addr_hi)};
+    const IR::U64 load_addr{ir.IAdd(base_addr, ir.Imm64(u64{0x18}))};
+    (void)ir.LoadGlobal32(load_addr);
+
+    CHECK(fixture.TrackedOffsets() == std::vector<u32>{0x540});
+    REQUIRE(fixture.program.info.storage_buffers_descriptors.size() == 1);
+    const auto& desc = fixture.program.info.storage_buffers_descriptors[0];
+    CHECK(desc.cbuf_index == 17U);
+    CHECK(desc.cbuf_offset == 0x540U);
+    CHECK_FALSE(desc.is_written);
+    CHECK(desc.is_bindless_cbuf);
+    const bool has_load_storage =
+        std::ranges::any_of(fixture.entry.Instructions(), [](const IR::Inst& inst) {
+            return inst.GetOpcode() == IR::Opcode::LoadStorage32;
+        });
+    CHECK(has_load_storage);
+}

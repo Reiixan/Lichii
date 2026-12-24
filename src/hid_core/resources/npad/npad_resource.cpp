@@ -12,7 +12,7 @@
 
 namespace Service::HID {
 
-NPadResource::NPadResource(Kernel::KernelCore& kernel_, KernelHelpers::ServiceContext& context)
+NPadResource::NPadResource(KernelHelpers::ServiceContext& context)
     : service_context{context}
 {}
 

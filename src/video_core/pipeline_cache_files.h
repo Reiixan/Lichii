@@ -18,8 +18,6 @@
 
 namespace VideoCommon {
 
-inline constexpr u32 OpenGLPipelineCacheVersion = 48;
-
 // The Vulkan disk cache holds guest environments (the guest code and the values its translation
 // read), not SPIR-V: whatever is built from it is translated and emitted by the running build, so
 // an emitter change needs no new version. Bump the version when the record layout changes. When

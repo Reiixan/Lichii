@@ -19,6 +19,7 @@
 #include "ui_configure_ringcon.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_ringcon.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 
 const std::array<std::string, ConfigureRingController::ANALOG_SUB_BUTTONS_NUM>
@@ -127,6 +128,21 @@ ConfigureRingController::ConfigureRingController(QWidget* parent,
     ui->setupUi(this);
     SetIcon(QStringLiteral("circle-notch"), Spotlight::Color::Success());
     SetSubtitle(tr("Map the flex sensor"));
+    if (Spotlight::IsBigPictureActive()) {
+        ui->label_2->setMinimumWidth(0);
+        ui->buttonRingAnalogPull->setAccessibleName(ui->buttonRingAnalogPullGroupLabel->text());
+        ui->buttonRingAnalogPush->setAccessibleName(ui->buttonRingAnalogPushGroupLabel->text());
+        ui->sliderRingAnalogDeadzone->setAccessibleName(tr("Deadzone"));
+        auto* actions = new QHBoxLayout;
+        ui->rows->insertLayout(1, actions);
+        for (auto* group : {ui->buttonRingAnalogPullGroup, ui->buttonRingAnalogPushGroup}) {
+            group->setMinimumWidth(0);
+            group->setMaximumWidth(QWIDGETSIZE_MAX);
+            actions->addWidget(group);
+        }
+        ui->ring_controller_sensor_value->setWordWrap(true);
+        ui->sliderRingAnalogDeadzone->setMinimumWidth(72);
+    }
 
     analog_map_buttons = {
         ui->buttonRingAnalogPull,
@@ -382,7 +398,16 @@ void ConfigureRingController::mousePressEvent(QMouseEvent* event) {
 }
 
 void ConfigureRingController::keyPressEvent(QKeyEvent* event) {
+    if (Spotlight::IsBigPictureActive() && !input_setter) {
+        Spotlight::Dialog::keyPressEvent(event);
+        return;
+    }
     if (!input_setter || !event) {
+        return;
+    }
+    if (Spotlight::IsBigPictureActive() && event->key() == Qt::Key_Escape) {
+        SetPollingResult({}, true);
+        event->accept();
         return;
     }
     event->ignore();

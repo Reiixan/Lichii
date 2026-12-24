@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <common/scope_exit.h>
 
@@ -15,6 +16,7 @@
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/frontend/input_converter.h"
+#include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
 
 namespace Core::HID {
@@ -27,6 +29,17 @@ constexpr Common::UUID VIRTUAL_UUID =
     Common::UUID{{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x7, 0xFF, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}};
 
 namespace {
+constexpr float ReleaseThreshold = 0.05f;
+
+bool StickHeld(const Common::Input::StickStatus& stick) {
+    return stick.left || stick.right || stick.up || stick.down ||
+           std::abs(stick.x.value) > ReleaseThreshold || std::abs(stick.y.value) > ReleaseThreshold;
+}
+
+bool TriggerHeld(const Common::Input::TriggerStatus& trigger) {
+    return trigger.pressed.value || trigger.analog.value > ReleaseThreshold;
+}
+
 // A button with a second binding ("alt" in its params) is pressed while either binding is.
 class ButtonPairDevice final : public Common::Input::InputDevice {
 public:
@@ -762,17 +775,37 @@ void EmulatedController::DisableConfiguration() {
     }
 }
 
+void EmulatedController::SetControllerInputMode(ControllerInputMode mode) {
+    std::scoped_lock lock{input_mutex};
+    if (input_mode == mode) {
+        return;
+    }
+    input_mode = mode;
+    controller.home_button_state = {};
+    if (mode == ControllerInputMode::Overlay) {
+        std::ranges::transform(controller.stick_values, held_sticks.begin(), StickHeld);
+        std::ranges::transform(controller.trigger_values, held_triggers.begin(), TriggerHeld);
+        controller.capture_button_state = {};
+        controller.npad_button_state = {};
+        controller.debug_pad_button_state = {};
+        controller.analog_stick_state = {};
+        controller.gc_trigger_state = {};
+    }
+}
+
 void EmulatedController::EnableSystemButtons() {
     system_buttons_enabled = true;
 }
 
 void EmulatedController::DisableSystemButtons() {
+    std::scoped_lock lock{input_mutex};
     system_buttons_enabled = false;
     controller.home_button_state.raw = 0;
     controller.capture_button_state.raw = 0;
 }
 
 void EmulatedController::ResetSystemButtons() {
+    std::scoped_lock lock{input_mutex};
     controller.home_button_state.home.Assign(false);
     controller.capture_button_state.capture.Assign(false);
 }
@@ -926,6 +959,7 @@ void EmulatedController::SetButton(const Common::Input::CallbackStatus& callback
 
     bool value_changed = false;
     const auto new_status = TransformToButton(callback);
+    std::unique_lock input_lock{input_mutex};
     auto& current_status = controller.button_values[index];
 
     // Only read button values that have the same uuid or are pressed once
@@ -964,11 +998,12 @@ void EmulatedController::SetButton(const Common::Input::CallbackStatus& callback
         return;
     }
 
-    if (is_configuring) {
+    if (is_configuring || input_mode == ControllerInputMode::Overlay) {
         controller.npad_button_state.raw = NpadButton::None;
         controller.debug_pad_button_state.raw = 0;
         controller.home_button_state.raw = 0;
         controller.capture_button_state.raw = 0;
+        input_lock.unlock();
         TriggerOnChange(ControllerTriggerType::Button, false);
         return;
     }
@@ -1072,6 +1107,7 @@ void EmulatedController::SetButton(const Common::Input::CallbackStatus& callback
         break;
     }
 
+    input_lock.unlock();
     {
         std::scoped_lock reconnect_lock{input_reconnect_mutex};
         const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
@@ -1092,6 +1128,7 @@ void EmulatedController::SetStick(const Common::Input::CallbackStatus& callback,
         TriggerOnChange(ControllerTriggerType::Stick, !is_configuring);
     };
     const auto stick_value = TransformToStick(callback);
+    std::scoped_lock lock{input_mutex};
 
     // Only read stick values that have the same uuid or are over the threshold to avoid flapping
     if (controller.stick_values[index].uuid != uuid) {
@@ -1109,6 +1146,11 @@ void EmulatedController::SetStick(const Common::Input::CallbackStatus& callback,
 
     controller.stick_values[index] = stick_value;
     controller.stick_values[index].uuid = uuid;
+
+    if (input_mode == ControllerInputMode::Overlay || held_sticks[index]) {
+        held_sticks[index] = StickHeld(stick_value);
+        return;
+    }
 
     if (is_configuring) {
         controller.analog_stick_state.left = {};
@@ -1148,6 +1190,7 @@ void EmulatedController::SetTrigger(const Common::Input::CallbackStatus& callbac
         TriggerOnChange(ControllerTriggerType::Trigger, !is_configuring);
     };
     const auto trigger_value = TransformToTrigger(callback);
+    std::scoped_lock lock{input_mutex};
 
     // Only read trigger values that have the same uuid or are pressed once
     if (controller.trigger_values[index].uuid != uuid) {
@@ -1158,6 +1201,11 @@ void EmulatedController::SetTrigger(const Common::Input::CallbackStatus& callbac
 
     controller.trigger_values[index] = trigger_value;
     controller.trigger_values[index].uuid = uuid;
+
+    if (input_mode == ControllerInputMode::Overlay || held_triggers[index]) {
+        held_triggers[index] = TriggerHeld(trigger_value);
+        return;
+    }
 
     if (is_configuring) {
         controller.gc_trigger_state.left = 0;
@@ -2076,14 +2124,17 @@ LedPattern EmulatedController::GetLedPattern() const {
 }
 
 ButtonValues EmulatedController::GetButtonsValues() const {
+    std::scoped_lock lock{input_mutex};
     return controller.button_values;
 }
 
 SticksValues EmulatedController::GetSticksValues() const {
+    std::scoped_lock lock{input_mutex};
     return controller.stick_values;
 }
 
 TriggerValues EmulatedController::GetTriggersValues() const {
+    std::scoped_lock lock{input_mutex};
     return controller.trigger_values;
 }
 
@@ -2108,21 +2159,32 @@ RingAnalogValue EmulatedController::GetRingSensorValues() const {
 }
 
 HomeButtonState EmulatedController::GetHomeButtons() const {
+    std::scoped_lock lock{input_mutex};
+    if (is_configuring || input_mode != ControllerInputMode::Normal)
+        return {};
+    return controller.home_button_state;
+}
+
+HomeButtonState EmulatedController::GetHomeButtonsForChord() const {
+    std::scoped_lock lock{input_mutex};
     if (is_configuring)
         return {};
     return controller.home_button_state;
 }
 
 CaptureButtonState EmulatedController::GetCaptureButtons() const {
+    std::scoped_lock lock{input_mutex};
     if (is_configuring)
         return {};
     return controller.capture_button_state;
 }
 
 NpadButtonState EmulatedController::GetNpadButtons() const {
-    if (is_configuring)
+    std::unique_lock lock{input_mutex};
+    if (is_configuring || input_mode == ControllerInputMode::Overlay)
         return {};
     NpadButtonState state{controller.npad_button_state.raw & GetTurboButtonMask()};
+    lock.unlock();
     const auto injected = Injected();
     if (!injected) {
         return state;
@@ -2149,15 +2211,18 @@ NpadButtonState EmulatedController::GetNpadButtons() const {
 }
 
 DebugPadButton EmulatedController::GetDebugPadButtons() const {
+    std::scoped_lock lock{input_mutex};
     if (is_configuring)
         return {};
     return controller.debug_pad_button_state;
 }
 
 AnalogSticks EmulatedController::GetSticks() const {
-    if (is_configuring)
+    std::unique_lock lock{input_mutex};
+    if (is_configuring || input_mode == ControllerInputMode::Overlay)
         return {};
     AnalogSticks sticks = controller.analog_stick_state;
+    lock.unlock();
     if (const auto injected = Injected()) {
         sticks.left = injected->left.value_or(sticks.left);
         sticks.right = injected->right.value_or(sticks.right);
@@ -2180,6 +2245,7 @@ std::optional<InjectedInput> EmulatedController::Injected() const {
 }
 
 NpadGcTriggerState EmulatedController::GetTriggers() const {
+    std::scoped_lock lock{input_mutex};
     if (is_configuring)
         return {};
     return controller.gc_trigger_state;
@@ -2243,7 +2309,10 @@ void EmulatedController::DeleteCallback(int key) {
 }
 
 void EmulatedController::StatusUpdate() {
-    turbo_button_state = (turbo_button_state + 1) % (TURBO_BUTTON_DELAY * 2);
+    {
+        std::scoped_lock lock{input_mutex};
+        turbo_button_state = (turbo_button_state + 1) % (TURBO_BUTTON_DELAY * 2);
+    }
 
     // Some drivers like key motion need constant refreshing
     for (std::size_t index = 0; index < motion_devices.size(); ++index) {

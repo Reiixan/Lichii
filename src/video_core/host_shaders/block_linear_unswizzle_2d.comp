@@ -2,8 +2,6 @@
 
 #version 430
 
-#ifdef VULKAN
-
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_8bit_storage : require
 #define HAS_EXTENDED_TYPES 1
@@ -12,22 +10,6 @@
 #define UNIFORM(n)
 #define BINDING_INPUT_BUFFER 0
 #define BINDING_OUTPUT_IMAGE 1
-
-#else // ^^^ Vulkan ^^^ // vvv OpenGL vvv
-
-#extension GL_NV_gpu_shader5 : enable
-#ifdef GL_NV_gpu_shader5
-#define HAS_EXTENDED_TYPES 1
-#else
-#define HAS_EXTENDED_TYPES 0
-#endif
-#define BEGIN_PUSH_CONSTANTS
-#define END_PUSH_CONSTANTS
-#define UNIFORM(n) layout (location = n) uniform
-#define BINDING_INPUT_BUFFER 0
-#define BINDING_OUTPUT_IMAGE 0
-
-#endif
 
 BEGIN_PUSH_CONSTANTS
 UNIFORM(0) uvec3 origin;
@@ -51,7 +33,7 @@ layout(binding = BINDING_INPUT_BUFFER, std430) buffer InputBufferU128 { uvec4 u1
 
 layout(binding = BINDING_OUTPUT_IMAGE) uniform writeonly uimage2DArray output_image;
 
-layout(local_size_x = 32, local_size_y = 32, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 const uint GOB_SIZE_X = 64;
 const uint GOB_SIZE_Y = 8;
@@ -109,6 +91,10 @@ uvec4 ReadTexel(uint offset) {
 }
 
 void main() {
+    const ivec3 coord = ivec3(gl_GlobalInvocationID) + destination;
+    if (any(greaterThanEqual(coord, imageSize(output_image)))) {
+        return;
+    }
     uvec3 pos = gl_GlobalInvocationID + origin;
     pos.x <<= bytes_per_block_log2;
 
@@ -125,11 +111,5 @@ void main() {
     offset += swizzle;
 
     const uvec4 texel = ReadTexel(offset);
-    const ivec3 coord = ivec3(gl_GlobalInvocationID) + destination;
-    // Workgroups round the dispatch up past the image; on AMD a store outside it lands in other
-    // memory (see astc_decoder.comp).
-    if (any(greaterThanEqual(coord, imageSize(output_image)))) {
-        return;
-    }
     imageStore(output_image, coord, texel);
 }

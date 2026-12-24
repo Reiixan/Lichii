@@ -241,7 +241,7 @@ fails when the follower isn't running.
 **`capture_bundle`** `{description?, size_limit_mib?, timeout_s?}` (`index?` in the adapter). It
 writes the bug-report bundle that Help → Report a Bug writes ([bug-bundle.md](bug-bundle.md)):
 logs, system and settings, screenshot, the last 10 s of frame times, and the next frame captured
-with its shaders, SPIR-V and pipeline keys, zipped under `size_limit_mib` (default 19, 1 to 100)
+with its shaders, SPIR-V and pipeline keys, zipped under `size_limit_mib` (default 19, 1 to 256)
 into `<log dir>/bug-reports`. It waits up to `timeout_s` (default 90) for the frame capture and
 returns `path`, `bytes`, `dropped`, `frame_error`, `manifest` (the bundle's `bundle.json`) and
 `index_command`. In the adapter, `index` runs `bundle_index.py` on the zip and returns its
@@ -470,8 +470,7 @@ the server again on the same port.
 ## Phase 1 limits
 
 - Vulkan only for `capture_frame`, `reject_shaders` and `read_gpu_memory`. The drain point is in
-  `RasterizerVulkan`. OpenGL would need the same three lines in `RasterizerOpenGL::TickFrame`,
-  plus a frame dump it does not have.
+  `RasterizerVulkan`.
 - A runtime capture uses up an `EDEN_NX2_FRAME_DUMP_AT` capture that has not fired yet. They share
   one `FrameDump`.
 - One request at a time. A second client waits while a capture runs.

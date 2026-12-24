@@ -1,40 +1,35 @@
 {
-  "summary": "Faster shader compilation and CPU startup, Mario Kart 8 Deluxe 8-player 60 FPS, Metroid Prime 4 120 FPS Performance mode, Pokémon Legends: Z-A & Scarlet, Super Mario Odyssey, Splatoon Raiders, Mario Kart World, and JoyCon2Link Direct support.",
+  "summary": "Send bug reports from inside Lichii, fixes for Hogwarts Legacy, Super Mario Galaxy 2, Minecraft and Fast Fusion, an optional Big Picture mode, and less CPU work in many games.",
   "changes": [
     {
-      "icon": "clock",
-      "title": "Faster shader compilation, caching, and CPU startup",
-      "body": "Reworks shader compilation with asynchronous stage translation, stage reuse across pipelines, cached Graphics Pipeline Libraries, boot compute filtering, and a 10x speedup in GlobalMemoryToStorageBufferPass. Adds an opt-in Compile CPU code at startup setting for multicore x64 Dynarmic (very experimental — only enable if you know what you're doing) and reduces A64 JIT cache clears."
+      "icon": "bug",
+      "title": "Send a bug report from inside Lichii",
+      "body": "Press Ctrl+F12 or choose Help → Report a Bug to send a report straight to Lichii's private server. It is not anonymous: the panel lists what is in it before you send. You can save it on your PC instead."
     },
     {
       "icon": "gamepad",
-      "title": "Mario Kart 8 Deluxe and Super Mario Odyssey (Switch 2)",
-      "body": "Mario Kart 8 Deluxe runs at 60 FPS (including 8-player races), fixes corrupted Switch 1-style GOB textures alongside Super Mario Odyssey, adds Switch 2 MiiModel archive support (adapting installed Switch 1 firmware or showing a stand-in head), and fixes the Create a Mii applet."
-    },
-    {
-      "icon": "gamepad",
-      "title": "Metroid Prime 4: Beyond (Switch 2 Edition)",
-      "body": "120 FPS Performance mode works, and audio burst refills are spaced for smoother playback pacing."
-    },
-    {
-      "icon": "gamepad",
-      "title": "Pokémon Legends: Z-A and Pokémon Scarlet (Switch 2)",
-      "body": "Fixes black scenes, flickering patches, and shimmer in Pokémon Legends: Z-A on Switch 2. Fixes world vibration on Linux/Vulkan in Pokémon Scarlet Switch 2 by routing temporal upscaling through host FSR 3.1 when Streamline DLSS is unavailable."
-    },
-    {
-      "icon": "gamepad",
-      "title": "Splatoon Raiders, Mario Kart World, and Xenoblade",
-      "body": "Fixes flickering water in Splatoon Raiders by preserving opaque depth for refraction, fixes Mario Kart World map terrain with GPU-accelerated MaxwellDMA depth-stencil downloads, and preserves native GOB provenance in Xenoblade Switch 2 textures."
-    },
-    {
-      "icon": "cpu",
-      "title": "Vulkan, memory, and session stability",
-      "body": "Clears Switch 2 QMD scheduler state cleanly between sessions, avoids push descriptors on Qualcomm 512.676.53, invalidates GPU memory on Mapped-to-Mapped remaps, preserves newer buffer writes across posted downloads, and rerecords dynamic vertex input on stride changes."
+      "title": "Game fixes",
+      "body": "Fixes the lighting and blocky picture in Hogwarts Legacy, launch and rendering problems in Super Mario Galaxy 2 and Minecraft Switch 2 Edition, color flashes in Fast Fusion's Pure mode, and slowdowns when entering shrines in Tears of the Kingdom. Also includes a fix for the first-launch crash in Kirby and the Forgotten Land – Switch 2 Edition, which has not been confirmed in the game yet."
     },
     {
       "icon": "apps",
-      "title": "JoyCon2Link Direct, daily nightlies, and UI polish",
-      "body": "Adds optional JoyCon2Link Direct support for Switch 2 Joy-Con controllers (with Join/Split controls and GL/GR bindings), daily UTC nightly builds, zero-based NUP display versions, and fixes for Windows 10 titlebars, Add-ons layout, and Public Room Browser borders."
+      "title": "Big Picture mode",
+      "body": "A full-screen library, menus and settings that you can use with a controller. It is off by default: turn it on with View → Big Picture Mode."
+    },
+    {
+      "icon": "cpu",
+      "title": "Less CPU work",
+      "body": "Many games need less CPU work. Memory handling is faster too, which raised the FPS in one Ocarina of Time room on our test server. The gain depends on your PC and the game."
+    },
+    {
+      "icon": "layers",
+      "title": "Vulkan is now required",
+      "body": "OpenGL rendering has been removed. If you used OpenGL, your settings switch to Vulkan automatically."
+    },
+    {
+      "icon": "sparkles",
+      "title": "Desktop improvements",
+      "body": "The in-game title bar has a Help menu, the library marks Switch 1 and Switch 2 games, and you can load raw .nfc Amiibo files. Discord can show the game you are playing if you turn that on in Settings."
     }
   ]
 }

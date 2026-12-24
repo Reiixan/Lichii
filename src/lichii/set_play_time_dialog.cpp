@@ -11,6 +11,7 @@
 #include <QVBoxLayout>
 
 #include "frontend_common/play_time_manager.h"
+#include "lichii/game_dialog_layout.h"
 #include "lichii/set_play_time_dialog.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
@@ -18,23 +19,36 @@
 
 namespace {
 
-QSpinBox* AddField(QHBoxLayout* row, const QString& label_text, int maximum,
-                   const std::string& value) {
+QSpinBox* AddField(const Spotlight::GameDialogLayout& metrics, QHBoxLayout* row,
+                   const QString& label_text, int maximum, const std::string& value) {
     auto* column = new QVBoxLayout;
     column->setSpacing(8);
     auto* label = new QLabel(label_text);
-    label->setFont(Spotlight::Font(13, 600));
+    label->setFont(Spotlight::Font(metrics.active ? metrics.Text() : 13, 600));
     Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
     auto* field = new QSpinBox;
     field->setRange(0, maximum);
     field->setButtonSymbols(QAbstractSpinBox::NoButtons);
     field->ensurePolished();
     const int digits = field->fontMetrics().horizontalAdvance(QString::number(maximum));
-    field->setFixedWidth(std::max(label->sizeHint().width(), digits + 30));
+    if (metrics.active) {
+        field->setFont(Spotlight::Font(metrics.Text(), 500));
+        metrics.StyleField(field);
+        field->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        field->setAccessibleName(label_text);
+    } else {
+        field->setFixedWidth(std::max(label->sizeHint().width(), digits + 30));
+    }
     field->setValue(QString::fromStdString(value).toInt());
     label->setBuddy(field);
     column->addWidget(label);
     column->addWidget(field);
+    if (metrics.active) {
+        auto* range = new QLabel(QStringLiteral("0–%1").arg(maximum));
+        range->setFont(Spotlight::Font(metrics.Text(), 400));
+        Spotlight::SetTextColor(range, Spotlight::Color::TextSecondary());
+        column->addWidget(range);
+    }
     row->addLayout(column);
     return field;
 }
@@ -47,22 +61,31 @@ SetPlayTimeDialog::SetPlayTimeDialog(QWidget* parent, const QString& title, u64 
     SetIcon(u"clock", Spotlight::Color::Info());
     SetSubtitle(title);
     setModal(true);
-    SetCardWidth(440);
+    const Spotlight::GameDialogLayout metrics(this);
+    metrics.Apply(this, 440);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(metrics.Gap());
 
     auto* fields = new QHBoxLayout;
-    fields->setSpacing(10);
-    hours = AddField(fields, tr("Hours"), 9999,
+    fields->setSpacing(metrics.active ? metrics.Gap() : 10);
+    hours = AddField(metrics, fields, tr("Hours"), 9999,
                      PlayTime::PlayTimeManager::GetPlayTimeHours(current_play_time));
-    minutes = AddField(fields, tr("Minutes"), 59,
+    minutes = AddField(metrics, fields, tr("Minutes"), 59,
                        PlayTime::PlayTimeManager::GetPlayTimeMinutes(current_play_time));
-    seconds = AddField(fields, tr("Seconds"), 59,
+    auto* last_row = metrics.active ? new QHBoxLayout : fields;
+    seconds = AddField(metrics, last_row, tr("Seconds"), 59,
                        PlayTime::PlayTimeManager::GetPlayTimeSeconds(current_play_time));
-    fields->addStretch();
     layout->addLayout(fields);
+    if (metrics.active) {
+        fields->setStretch(0, 1);
+        fields->setStretch(1, 1);
+        layout->addLayout(last_row);
+        hours->setFocus(Qt::TabFocusReason);
+    } else {
+        fields->addStretch();
+    }
 
     auto* reset = new QPushButton(
         Spotlight::Icon(u"arrow-counter-clockwise", Spotlight::Color::Destructive(), 15),
@@ -76,7 +99,8 @@ SetPlayTimeDialog::SetPlayTimeDialog(QWidget* parent, const QString& title, u64 
         minutes->setValue(0);
         seconds->setValue(0);
     });
-    layout->addWidget(reset);
+    metrics.StyleButton(reset, false);
+    layout->addWidget(reset, 0, metrics.active ? Qt::AlignLeft : Qt::Alignment{});
 
     error = new Spotlight::Notice;
     error->SetTone(Spotlight::Notice::Tone::Error);
@@ -85,6 +109,13 @@ SetPlayTimeDialog::SetPlayTimeDialog(QWidget* parent, const QString& title, u64 
     layout->addWidget(error);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    if (metrics.active) {
+        buttons->button(QDialogButtonBox::Save)->setText(tr("OK"));
+        for (auto* button : buttons->buttons()) {
+            metrics.StyleButton(button, true);
+        }
+        error->setFont(Spotlight::Font(metrics.Text(), 400));
+    }
     buttons->setContentsMargins(0, 6, 0, 0);
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);

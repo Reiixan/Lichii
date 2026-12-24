@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <cstring>
+#include <string_view>
 #include <fmt/ranges.h>
 
 #include "common/fs/file.h"
@@ -192,6 +193,11 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(const std::string& filename) {
         }
         break;
     default:
+        return Info::NotAnAmiibo;
+    }
+
+    const std::string_view contents{reinterpret_cast<const char*>(data.data()), data.size()};
+    if (contents.starts_with("Filetype: Flipper NFC device")) {
         return Info::NotAnAmiibo;
     }
 

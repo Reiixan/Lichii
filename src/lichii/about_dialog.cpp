@@ -6,11 +6,13 @@
 #include <utility>
 #include <QAbstractButton>
 #include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
 #include <QPainter>
+#include <QPushButton>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <fmt/ranges.h>
@@ -18,6 +20,7 @@
 #include "lichii/about_dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "lichii/tools_dialog_layout.h"
 
 namespace {
 
@@ -33,14 +36,15 @@ QLabel* AboutLabel(QWidget* parent, const QString& name, const QFont& font, cons
 // A row of the links card: an external-link glyph and the link's name.
 class LinkRow final : public QAbstractButton {
 public:
-    LinkRow(const QString& text, const QString& url, QWidget* parent) : QAbstractButton(parent) {
+    LinkRow(const QString& text, const QString& url, QStringView icon, QWidget* parent)
+        : QAbstractButton(parent), glyph(icon) {
         setText(text);
         setToolTip(url);
         setAccessibleName(text);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::TabFocus);
-        setFont(Spotlight::Font(13, 600));
-        setMinimumHeight(44);
+        setFont(Spotlight::Font(look.active ? look.Px(21, 14, 15) : 13, 600));
+        setMinimumHeight(look.active ? look.Px(52, 36, 44) : 44);
         connect(this, &QAbstractButton::clicked, this,
                 [url] { QDesktopServices::openUrl(QUrl(url)); });
     }
@@ -55,6 +59,32 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing);
         const bool focused = Spotlight::HasKeyboardFocus(this);
         const qreal shown = focused ? 1.0 : hover.Value();
+        if (look.active) {
+            const int size = look.Px(25, 17, 18);
+            const int inset = look.Px(17, 11, 12);
+            const int y = (height() - size) / 2;
+            const int radius = look.Px(15, 10, 12);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(shown > 0 ? Spotlight::Color::ControlHover()
+                                       : Spotlight::Color::FillFaint());
+            painter.drawRoundedRect(rect(), radius, radius);
+            if (focused) {
+                Spotlight::PaintBigPictureFocusRing(painter, QRectF(rect()).adjusted(2, 2, -2, -2),
+                                                     radius);
+            }
+            painter.drawPixmap(inset, y, Spotlight::IconPixmap(glyph, size, Spotlight::Color::Text(),
+                                                               devicePixelRatioF()));
+            painter.drawPixmap(width() - inset - size, y,
+                               Spotlight::IconPixmap(u"caret-right", size,
+                                                     Spotlight::Color::TextSecondary(),
+                                                     devicePixelRatioF()));
+            const int margin = inset + size + look.Px(15, 10, 10);
+            const auto bounds = rect().adjusted(margin, 0, -margin, 0);
+            painter.setPen(Spotlight::Color::Text());
+            painter.drawText(bounds, Qt::AlignVCenter | Qt::AlignLeft,
+                             fontMetrics().elidedText(text(), Qt::ElideRight, bounds.width()));
+            return;
+        }
         if (shown > 0) {
             QColor fill = Spotlight::Color::Fill();
             fill.setAlphaF(fill.alphaF() * float(shown));
@@ -80,6 +110,8 @@ protected:
     }
 
 private:
+    const Spotlight::ToolsDialogLayout look{window()};
+    const QStringView glyph;
     Spotlight::HoverFade hover{this};
 };
 
@@ -115,31 +147,41 @@ AboutDialog::AboutDialog(QWidget* parent) : Spotlight::Dialog(parent) {
 
     setObjectName(QStringLiteral("AboutDialog"));
     setWindowTitle(tr("About Lichii"));
-    setFixedWidth(540);
+    const Spotlight::ToolsDialogLayout look(this);
+    if (look.active) {
+        SetIcon(u"info", Spotlight::Color::Accent());
+        SetCardWidth(look.CardWidth(620));
+    } else {
+        setFixedWidth(540);
+    }
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(look.active ? look.Px(22, 14, 14) : 14);
 
     auto* identity_row = new QHBoxLayout;
     identity_row->setSpacing(16);
     auto* logo = new QLabel(this);
     logo->setPixmap(QIcon::fromTheme(QStringLiteral("io.github.zortos293.lichii"),
                                      QIcon(QStringLiteral(":/img/lichii.ico")))
-                        .pixmap(66));
+                        .pixmap(look.active ? look.Px(52, 36, 40) : 66));
     identity_row->addWidget(logo);
     auto* identity = new QVBoxLayout;
     identity->setSpacing(4);
     const auto label = QString::fromUtf8(Common::g_build_label);
     auto* name = new QLabel(label.isEmpty() ? QStringLiteral("Lichii") : label, this);
-    name->setFont(Spotlight::DisplayFont(label.isEmpty() ? 34 : 19));
+    name->setFont(Spotlight::DisplayFont(look.active ? look.Px(25, 17, 18)
+                                                     : label.isEmpty() ? 34 : 19));
     name->setWordWrap(true);
     identity->addWidget(name);
     QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    mono.setPixelSize(12);
+    mono.setPixelSize(look.active ? look.Px(14, 12, 12) : 12);
     auto* build = AboutLabel(this, QStringLiteral("labelBuildInfo"), mono,
                              Spotlight::Color::TextSecondary());
     build->setTextFormat(Qt::PlainText);
+    if (look.active) {
+        build->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    }
     build->setTextInteractionFlags(Qt::TextSelectableByMouse);
     const auto date = QString::fromUtf8(Common::g_build_date).left(10);
     if (label.isEmpty()) {
@@ -155,8 +197,9 @@ AboutDialog::AboutDialog(QWidget* parent) : Spotlight::Dialog(parent) {
     identity_row->addLayout(identity, 1);
     layout->addLayout(identity_row);
 
-    auto* about = AboutLabel(this, QStringLiteral("labelAbout"), Spotlight::Font(13, 400),
-                             Spotlight::Color::TextSecondary());
+    const auto copy = Spotlight::Font(look.active ? look.Px(21, 14, 15) : 13, 400);
+    const auto ink = look.active ? Spotlight::Color::TextSoft() : Spotlight::Color::TextSecondary();
+    auto* about = AboutLabel(this, QStringLiteral("labelAbout"), copy, ink);
     about->setText(tr("Lichii is an experimental open-source emulator for the Nintendo Switch 2, "
                       "based on Eglantine and Eden.\n\nThis software should not be used to play "
                       "games you have not legally obtained."));
@@ -170,27 +213,42 @@ AboutDialog::AboutDialog(QWidget* parent) : Spotlight::Dialog(parent) {
                        "border: 1px solid rgba(255, 255, 255, 20); border-radius: 18px; }"));
     auto* links_layout = new QVBoxLayout(links);
     links_layout->setContentsMargins(0, 0, 0, 0);
-    links_layout->setSpacing(0);
-    const std::pair<QString, QString> link_targets[] = {
-        {tr("Source Code"), QStringLiteral("https://github.com/zortos293/Eglantine")},
-        {tr("Report an Issue"), QStringLiteral("https://github.com/zortos293/Eglantine/issues")},
-        {tr("Credits and License"),
-         QStringLiteral("https://github.com/zortos293/Eglantine#credits-and-license")},
+    if (look.active) {
+        links->setStyleSheet({});
+    }
+    links_layout->setSpacing(look.active ? look.Px(7, 5, 5) : 0);
+    struct Link {
+        QString text;
+        QString url;
+        QStringView icon;
     };
-    for (const auto& [text, url] : link_targets) {
-        if (links_layout->count() > 0) {
+    const Link link_targets[] = {
+        {tr("Source Code"), QStringLiteral("https://github.com/zortos293/Eglantine"), u"github-logo"},
+        {tr("Report an Issue"), QStringLiteral("https://github.com/zortos293/Eglantine/issues"),
+         u"bug"},
+        {tr("Credits and License"),
+         QStringLiteral("https://github.com/zortos293/Eglantine#credits-and-license"), u"info"},
+    };
+    for (const auto& [text, url, icon] : link_targets) {
+        if (!look.active && links_layout->count() > 0) {
             links_layout->addWidget(Divider(links));
         }
-        links_layout->addWidget(new LinkRow(text, url, links));
+        links_layout->addWidget(new LinkRow(text, url, icon, links));
     }
     layout->addWidget(links);
 
-    auto* liability = AboutLabel(this, QStringLiteral("labelLiability"), Spotlight::Font(13, 400),
-                                 Spotlight::Color::TextSecondary());
+    auto* liability = AboutLabel(this, QStringLiteral("labelLiability"), copy, ink);
     liability->setText(tr("\"Nintendo Switch\" is a trademark of Nintendo. Lichii is not "
                           "affiliated with Nintendo in any way."));
     layout->addWidget(liability);
 
+    if (look.active) {
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok);
+        connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+        layout->addWidget(buttons);
+        buttons->button(QDialogButtonBox::Ok)->setFocus();
+        return;
+    }
     auto* footer = new QHBoxLayout;
     footer->setContentsMargins(0, 12, 0, 0);
     footer->addStretch(1);

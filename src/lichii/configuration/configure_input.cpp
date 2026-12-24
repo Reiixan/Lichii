@@ -9,6 +9,9 @@
 #include <thread>
 
 #include <QMessageBox>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QScroller>
 #include <QSignalBlocker>
 #include <QTabBar>
 #include <QVBoxLayout>
@@ -36,10 +39,73 @@
 #include "lichii/configuration/configure_touchscreen_advanced.h"
 #include "lichii/configuration/configure_vibration.h"
 #include "lichii/configuration/input_profiles.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/settings_page.h"
+#include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
 namespace {
+class MappingToolbar final : public QWidget {
+public:
+    MappingToolbar(Spotlight::SegmentedControl* players_, Spotlight::PillButton* view_,
+                   Spotlight::PillButton* reset_)
+        : players{players_}, view{view_}, reset{reset_} {
+        setProperty("spotlightTransparent", true);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(10);
+        strip->setFrameShape(QFrame::NoFrame);
+        strip->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        strip->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        strip->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        strip->setWidget(players);
+        strip->viewport()->setAutoFillBackground(false);
+        players->setAutoFillBackground(false);
+        QScroller::grabGesture(strip->viewport(), QScroller::TouchGesture);
+        layout->addWidget(strip, 1);
+        auto* actions = new QHBoxLayout;
+        actions->setSpacing(8);
+        actions->addWidget(view);
+        actions->addWidget(reset);
+        layout->addLayout(actions);
+        connect(players, &Spotlight::SegmentedControl::CurrentChanged, this,
+                &MappingToolbar::ShowSelection);
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QWidget::resizeEvent(event);
+        using namespace Spotlight;
+        const auto factor = FormFactorForSize(window()->size());
+        const bool tv = factor == BigPictureFormFactor::TV;
+        const bool phone = factor == BigPictureFormFactor::Phone;
+        const int height = tv ? qRound(50 * BigPictureTvScale(window()->size())) : phone ? 34 : 36;
+        players->SetControlHeight(height);
+        ShowSelection();
+        strip->setFixedHeight(height);
+        for (auto* button : {view, reset}) {
+            button->SetButtonHeight(height, tv ? qRound(height * 0.42) : phone ? 14 : 15);
+        }
+        const bool stacked = width() < players->width() + view->sizeHint().width() +
+                                           reset->sizeHint().width() + 18;
+        layout->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    }
+
+private:
+    void ShowSelection() {
+        players->setFont(Spotlight::Font(qRound(players->size().height() * 0.4)));
+        players->adjustSize();
+        auto* scroll = strip->horizontalScrollBar();
+        scroll->setValue(players->CurrentIndex() >= 4 ? scroll->maximum() : 0);
+    }
+
+    Spotlight::SegmentedControl* players;
+    Spotlight::PillButton* view;
+    Spotlight::PillButton* reset;
+    QBoxLayout* layout = new QHBoxLayout(this);
+    QScrollArea* strip = new QScrollArea;
+};
+
 template <typename Dialog, typename... Args>
 void CallConfigureDialog(ConfigureInput& parent, Args&&... args) {
     Dialog dialog(&parent, std::forward<Args>(args)...);
@@ -213,6 +279,10 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
     auto* direct_controls = direct_joycon_actions ? new QHBoxLayout(direct_joycon_actions) : nullptr;
     if (direct_controls) {
         direct_controls->setContentsMargins(0, 0, 0, 0);
+        if (Spotlight::IsBigPictureActive() &&
+            Spotlight::FormFactorForSize(window()->size()) == Spotlight::BigPictureFormFactor::Phone) {
+            direct_controls->setDirection(QBoxLayout::TopToBottom);
+        }
         ui->verticalLayout_5->insertWidget(0, direct_joycon_actions);
     }
     if (can_join) {
@@ -366,7 +436,11 @@ QWidget* ConfigureInput::MappingPage() {
     players->setAccessibleName(tr("Player"));
     const auto show_player = [players, options](int index) {
         const QSignalBlocker blocker(players);
+        const auto font = players->font();
         players->SetOptions(options(index));
+        if (Spotlight::IsBigPictureActive()) {
+            players->setFont(font);
+        }
         players->SetCurrentIndex(index);
     };
     show_player(ui->tabWidget->currentIndex());
@@ -389,15 +463,19 @@ QWidget* ConfigureInput::MappingPage() {
     };
     size_to_current();
     connect(ui->tabWidget, &QTabWidget::currentChanged, mapping_page, size_to_current);
-    auto* actions = new QHBoxLayout;
-    actions->addWidget(players);
-    actions->addStretch();
     auto* view = new Spotlight::PillButton(tr("Controller view"));
-    actions->addWidget(view);
     auto* reset = new Spotlight::PillButton(tr("Restore defaults"),
                                             QStringLiteral("arrow-counter-clockwise"));
-    actions->addWidget(reset);
-    layout->addLayout(actions);
+    if (Spotlight::IsBigPictureActive()) {
+        layout->addWidget(new MappingToolbar(players, view, reset));
+    } else {
+        auto* actions = new QHBoxLayout;
+        actions->addWidget(players);
+        actions->addStretch();
+        actions->addWidget(view);
+        actions->addWidget(reset);
+        layout->addLayout(actions);
+    }
     for (int index = 0; index < static_cast<int>(player_count); ++index) {
         auto* device = Player(index)->findChild<QComboBox*>(QStringLiteral("comboDevices"));
         connect(device, &QComboBox::currentIndexChanged, reset,

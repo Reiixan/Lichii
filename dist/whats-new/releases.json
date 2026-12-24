@@ -1,5 +1,47 @@
 [
   {
+    "build": 731,
+    "date": "2026-12-20",
+    "summary": "Faster shader compilation and CPU startup, Mario Kart 8 Deluxe 8-player 60 FPS, Metroid Prime 4 120 FPS Performance mode, Pokémon Legends: Z-A & Scarlet, Super Mario Odyssey, Splatoon Raiders, Mario Kart World, and JoyCon2Link Direct support.",
+    "changes": [
+      {
+        "icon": "clock",
+        "title": "Faster shader compilation, caching, and CPU startup",
+        "body": "Reworks shader compilation with asynchronous stage translation, stage reuse across pipelines, cached Graphics Pipeline Libraries, boot compute filtering, and a 10x speedup in GlobalMemoryToStorageBufferPass. Adds an opt-in Compile CPU code at startup setting for multicore x64 Dynarmic (very experimental — only enable if you know what you're doing) and reduces A64 JIT cache clears."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Mario Kart 8 Deluxe and Super Mario Odyssey (Switch 2)",
+        "body": "Mario Kart 8 Deluxe runs at 60 FPS (including 8-player races), fixes corrupted Switch 1-style GOB textures alongside Super Mario Odyssey, adds Switch 2 MiiModel archive support (adapting installed Switch 1 firmware or showing a stand-in head), and fixes the Create a Mii applet."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4: Beyond (Switch 2 Edition)",
+        "body": "120 FPS Performance mode works, and audio burst refills are spaced for smoother playback pacing."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Pokémon Legends: Z-A and Pokémon Scarlet (Switch 2)",
+        "body": "Fixes black scenes, flickering patches, and shimmer in Pokémon Legends: Z-A on Switch 2. Fixes world vibration on Linux/Vulkan in Pokémon Scarlet Switch 2 by routing temporal upscaling through host FSR 3.1 when Streamline DLSS is unavailable."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Splatoon Raiders, Mario Kart World, and Xenoblade",
+        "body": "Fixes flickering water in Splatoon Raiders by preserving opaque depth for refraction, fixes Mario Kart World map terrain with GPU-accelerated MaxwellDMA depth-stencil downloads, and preserves native GOB provenance in Xenoblade Switch 2 textures."
+      },
+      {
+        "icon": "cpu",
+        "title": "Vulkan, memory, and session stability",
+        "body": "Clears Switch 2 QMD scheduler state cleanly between sessions, avoids push descriptors on Qualcomm 512.676.53, invalidates GPU memory on Mapped-to-Mapped remaps, preserves newer buffer writes across posted downloads, and rerecords dynamic vertex input on stride changes."
+      },
+      {
+        "icon": "apps",
+        "title": "JoyCon2Link Direct, daily nightlies, and UI polish",
+        "body": "Adds optional JoyCon2Link Direct support for Switch 2 Joy-Con controllers (with Join/Split controls and GL/GR bindings), daily UTC nightly builds, zero-based NUP display versions, and fixes for Windows 10 titlebars, Add-ons layout, and Public Room Browser borders."
+      }
+    ]
+  },
+  {
     "build": 715,
     "date": "2026-12-16",
     "summary": "Metroid Prime 4 Scan Visor and HDR10 improvements, Tears of the Kingdom FPS Unlock, Pokémon Scarlet Switch 2 fixes, Quick settings, Get Started onboarding, and rumble/audio fixes.",

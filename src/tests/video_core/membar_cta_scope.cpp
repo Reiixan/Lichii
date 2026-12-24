@@ -32,10 +32,6 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/program_header.h"
 #include "shader_recompiler/runtime_info.h"
-#ifdef LICHII_TEST_GL_BACKENDS
-#include "shader_recompiler/backend/glasm/emit_glasm.h"
-#include "shader_recompiler/backend/glsl/emit_glsl.h"
-#endif
 
 namespace {
 
@@ -268,31 +264,3 @@ TEST_CASE("BAR in a tessellation control program orders only its outputs unless 
         CHECK(scopes.control_semantics[0] != 0);
     }
 }
-
-#ifdef LICHII_TEST_GL_BACKENDS
-TEST_CASE("MEMBAR.CTA is a workgroup barrier in GLSL and GLASM only in compute programs",
-          "[shader][membar]") {
-    for (const Stage stage : {Stage::VertexB, Stage::TessellationControl, Stage::TessellationEval,
-                              Stage::Geometry, Stage::Fragment, Stage::Compute}) {
-        CAPTURE(StageName(stage));
-        const bool compute{stage == Stage::Compute};
-        {
-            HandWrittenEnvironment env{stage, MembarCta};
-            Translation translation;
-            Shader::IR::Program program{translation.Translate(env)};
-            const std::string glsl{Shader::Backend::GLSL::EmitGLSL(Shader::Profile{}, program)};
-            CHECK((glsl.find("groupMemoryBarrier();") != std::string::npos) == compute);
-            CHECK((glsl.find("memoryBarrier();") != std::string::npos) != compute);
-        }
-        {
-            HandWrittenEnvironment env{stage, MembarCta};
-            Translation translation;
-            Shader::IR::Program program{translation.Translate(env)};
-            const std::string glasm{
-                Shader::Backend::GLASM::EmitGLASM(Shader::Profile{}, {}, program)};
-            CHECK((glasm.find("MEMBAR.CTA;") != std::string::npos) == compute);
-            CHECK((glasm.find("MEMBAR;") != std::string::npos) != compute);
-        }
-    }
-}
-#endif

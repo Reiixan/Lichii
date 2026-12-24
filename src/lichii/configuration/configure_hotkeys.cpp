@@ -14,6 +14,7 @@
 #include "hid_core/hid_core.h"
 
 #include "frontend_common/config.h"
+#include "input_common/main.h"
 #include "lichii/configuration/configure_hotkeys.h"
 #include "lichii/configuration/settings_dialog.h"
 #include "lichii/hotkeys.h"
@@ -42,8 +43,9 @@ static QString HotkeyDisplayName(const QString& action) {
     return QCoreApplication::translate("Hotkeys", qPrintable(action));
 }
 
-ConfigureHotkeys::ConfigureHotkeys(Core::HID::HIDCore& hid_core, QWidget* parent)
-    : QWidget(parent), ui(std::make_unique<Ui::ConfigureHotkeys>()),
+ConfigureHotkeys::ConfigureHotkeys(Core::HID::HIDCore& hid_core, InputCommon::InputSubsystem* input_,
+                                   QWidget* parent)
+    : QWidget(parent), ui(std::make_unique<Ui::ConfigureHotkeys>()), input{input_},
       timeout_timer(std::make_unique<QTimer>()), poll_timer(std::make_unique<QTimer>()) {
     ui->setupUi(this);
     setFocusPolicy(Qt::ClickFocus);
@@ -74,9 +76,39 @@ ConfigureHotkeys::ConfigureHotkeys(Core::HID::HIDCore& hid_core, QWidget* parent
     });
 
     connect(poll_timer.get(), &QTimer::timeout, [this] {
-        pressed_buttons |= controller->GetNpadButtons().raw;
-        pressed_home_button |= this->controller->GetHomeButtons().home != 0;
-        pressed_capture_button |= this->controller->GetCaptureButtons().capture != 0;
+        if (Spotlight::IsBigPictureActive()) {
+            using namespace Settings::NativeButton;
+            using Button = Core::HID::NpadButton;
+            const auto mapped = controller->GetButtonsValues();
+            std::vector<Values> held;
+            for (int i = 0; i < NumButtons; ++i) {
+                if (mapped[i].value) {
+                    held.push_back(static_cast<Values>(i));
+                }
+            }
+            if (held.empty() && input) {
+                held = input->GetPressedGamepadButtons();
+            }
+            if (waiting_for_release) {
+                waiting_for_release = !held.empty();
+                return;
+            }
+            static constexpr std::array buttons{
+                Button::A, Button::B, Button::X, Button::Y, Button::StickL, Button::StickR,
+                Button::L, Button::R, Button::ZL, Button::ZR, Button::Plus, Button::Minus,
+                Button::Left, Button::Up, Button::Right, Button::Down, Button::LeftSL,
+                Button::LeftSR, Button::None, Button::None, Button::RightSL, Button::RightSR};
+            static_assert(buttons.size() == NumButtons);
+            for (const auto key : held) {
+                pressed_home_button |= key == Home;
+                pressed_capture_button |= key == Screenshot;
+                pressed_buttons |= buttons[key];
+            }
+        } else {
+            pressed_buttons |= controller->GetNpadButtons().raw;
+            pressed_home_button |= controller->GetHomeButtons().home != 0;
+            pressed_capture_button |= controller->GetCaptureButtons().capture != 0;
+        }
         if (pressed_buttons != Core::HID::NpadButton::None || pressed_home_button ||
             pressed_capture_button) {
             const QString button_name =
@@ -271,9 +303,11 @@ void ConfigureHotkeys::ConfigureController(QModelIndex index) {
 
     model->setData(index, tr("[waiting]"));
     timeout_timer->start(2500); // Cancel after 2.5 seconds
-    poll_timer->start(100);     // Check for new inputs every 100ms
-    // We need to disable configuration to be able to read npad buttons
-    controller->DisableConfiguration();
+    waiting_for_release = Spotlight::IsBigPictureActive();
+    poll_timer->start(waiting_for_release ? 16 : 100);
+    if (!Spotlight::IsBigPictureActive()) {
+        controller->DisableConfiguration();
+    }
     waiting->adjustSize();
     waiting->open();
 }
@@ -282,8 +316,9 @@ void ConfigureHotkeys::SetPollingResult(const bool cancel) {
     timeout_timer->stop();
     poll_timer->stop();
     (*input_setter)(cancel);
-    // Re-Enable configuration
-    controller->EnableConfiguration();
+    if (!Spotlight::IsBigPictureActive()) {
+        controller->EnableConfiguration();
+    }
 
     input_setter = std::nullopt;
 }

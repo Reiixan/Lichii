@@ -6,12 +6,13 @@
 #include <QHeaderView>
 #include <QStandardItem>
 #include <QStandardItemModel>
+#include "lichii/multiplayer/moderation_dialog.h"
+#include "lichii/multiplayer/room_layout.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
 #include "network/network.h"
 #include "network/room_member.h"
 #include "ui_moderation_dialog.h"
-#include "lichii/multiplayer/moderation_dialog.h"
-#include "lichii/spotlight/theme.h"
-#include "lichii/spotlight/widgets.h"
 
 namespace Column {
 enum {
@@ -63,6 +64,29 @@ ModerationDialog::ModerationDialog(QWidget* parent)
     ui->ban_list_view->header()->setSectionResizeMode(Column::SUBJECT, QHeaderView::Stretch);
     ui->ban_list_view->header()->setStretchLastSection(false);
     ui->ban_list_view->header()->resizeSection(Column::TYPE, 140);
+    if (Spotlight::IsBigPictureActive()) {
+        const Multiplayer::RoomMetrics metrics(parent->parentWidget()->window()->size());
+        SetBigPictureCardWidth(metrics.Pixels(900, 620, parent->width()));
+        SetIcon(u"shield", Spotlight::Color::Accent());
+        metrics.Style(this);
+        ui->verticalLayout->setSpacing(metrics.Gap());
+        ui->ban_list_label->setFont(Spotlight::Font(metrics.Text(), 600));
+        ui->ban_list_view->setFont(Spotlight::Font(metrics.Text()));
+        ui->ban_list_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        ui->ban_list_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+        ui->ban_list_view->header()->resizeSection(Column::TYPE, metrics.Pixels(236, 155, 140));
+        ui->ban_list_view->setMinimumHeight(metrics.Pixels(124, 104, 160));
+        ui->ban_list_view->setStyleSheet(
+            ui->ban_list_view->styleSheet() +
+            QStringLiteral("QTreeView::item { min-height: %1px; }"
+                           "QTreeView::item:selected { color: white; background: #432432; }")
+                .arg(metrics.Pixels(46, 38, 44)));
+        connect(ui->ban_list_view->selectionModel(), &QItemSelectionModel::currentChanged, this,
+                [this](const QModelIndex& index) {
+                    ui->unban->setEnabled(ui->refresh->isEnabled() && index.isValid());
+                });
+        ui->ban_list_view->setFocus();
+    }
 
     // Load the ban list in background
     LoadBanList();
@@ -72,7 +96,9 @@ ModerationDialog::ModerationDialog(QWidget* parent)
         auto index = ui->ban_list_view->currentIndex();
         SendUnbanRequest(model->item(index.row(), 0)->text());
     });
-    connect(ui->ban_list_view, &QTreeView::clicked, [this] { ui->unban->setEnabled(true); });
+    if (!Spotlight::IsBigPictureActive()) {
+        connect(ui->ban_list_view, &QTreeView::clicked, [this] { ui->unban->setEnabled(true); });
+    }
 }
 
 ModerationDialog::~ModerationDialog() {
@@ -115,6 +141,10 @@ void ModerationDialog::PopulateBanList(const Network::Room::BanList& ban_list) {
     ui->refresh->setText(tr("Refresh"));
     ui->refresh->setIcon(Spotlight::Icon(u"arrow-clockwise", Spotlight::Color::Text(), 16));
     ui->unban->setEnabled(false);
+    if (Spotlight::IsBigPictureActive() && model->rowCount()) {
+        ui->ban_list_view->setCurrentIndex(model->index(0, 0));
+        ui->unban->setEnabled(true);
+    }
 }
 
 void ModerationDialog::SendUnbanRequest(const QString& subject) {

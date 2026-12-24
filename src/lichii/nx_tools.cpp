@@ -18,7 +18,6 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
@@ -57,6 +56,7 @@
 #include "core/loader/loader.h"
 #include "core/loader/nx.h"
 #include "frontend_common/nx_archive.h"
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/qt_common.h"
 #include "lichii/nup_dialogs.h"
 #include "lichii/nx_tools.h"
@@ -640,7 +640,7 @@ void NxTools::ManageNx(const std::string& archive_path) {
     }
     case ArchiveContentsDialog::Choice::AddFolder: {
         job->title = tr("Adding to NX");
-        const QString chosen = QFileDialog::getExistingDirectory(
+        const QString chosen = QtCommon::FilePicker::GetExistingDirectory(
             parent_widget, tr("Select the Update Folder"),
             ToQString(ToPath(archive_path).parent_path()));
         if (chosen.isEmpty()) {
@@ -673,7 +673,7 @@ void NxTools::ManageNx(const std::string& archive_path) {
     }
     case ArchiveContentsDialog::Choice::AddFiles: {
         job->title = tr("Adding to NX");
-        const QStringList files = QFileDialog::getOpenFileNames(
+        const QStringList files = QtCommon::FilePicker::GetOpenFileNames(
             parent_widget, tr("Select Updates or DLC"),
             ToQString(ToPath(archive_path).parent_path()), tr("Switch packages (*.nsp *.xci)"));
         if (files.isEmpty()) {

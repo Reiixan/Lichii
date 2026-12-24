@@ -9,6 +9,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include "lichii/configuration/configuration_shared.h"
+#include "lichii/spotlight/big_picture.h"
 
 namespace ConfigurationShared {
 
@@ -50,6 +51,18 @@ void FitToScreen(QWidget* dialog, const QSize& preferred) {
     const QSize available = screen->availableGeometry().size() * 9 / 10;
     dialog->resize(std::min(preferred.width(), available.width()),
                    std::min(preferred.height(), available.height()));
+}
+
+void FitSettingsToScreen(QWidget* dialog) {
+    if (!Spotlight::IsBigPictureActive()) {
+        FitToScreen(dialog, QSize(1280, 800));
+        return;
+    }
+    const auto* parent = dialog->parentWidget();
+    const auto* screen = parent != nullptr ? parent->screen() : dialog->screen();
+    dialog->setWindowFlag(Qt::FramelessWindowHint);
+    dialog->setGeometry(screen->geometry());
+    dialog->setWindowState(Qt::WindowFullScreen);
 }
 
 Tab::Tab(std::shared_ptr<std::vector<Tab*>> group, QWidget* parent) : QWidget(parent) {

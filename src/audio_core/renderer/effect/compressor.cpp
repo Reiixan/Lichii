@@ -33,7 +33,7 @@ void CompressorInfo::UpdateForCommandGeneration() {
 }
 
 CpuAddr CompressorInfo::GetWorkbuffer(s32 index) {
-    return GetSingleBuffer(index);
+    return GetSingleBuffer();
 }
 
 } // namespace AudioCore::Renderer

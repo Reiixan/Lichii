@@ -138,7 +138,7 @@ void CommandGenerator::GenerateVoiceMixCommand(std::span<const f32> mix_volumes,
             const auto prev_samples{render_context.memory_pool_info->Translate(
                 CpuAddr(&voice_state.previous_samples[i]), sizeof(s32))};
 
-            command_buffer.GenerateMixRampCommand(node_id, buffer_count, input_index, output_index,
+            command_buffer.GenerateMixRampCommand(node_id, input_index, output_index,
                                                   mix_volumes[i], prev_mix_volumes[i], prev_samples,
                                                   precision);
         }
@@ -312,7 +312,7 @@ void CommandGenerator::GenerateBufferMixerCommand(const s16 buffer_offset,
             if (parameter.volumes[i] != 0.0f) {
                 command_buffer.GenerateMixCommand(node_id, buffer_offset + parameter.inputs[i],
                                                   buffer_offset + parameter.outputs[i],
-                                                  buffer_offset, parameter.volumes[i], precision);
+                                                  parameter.volumes[i], precision);
             }
         }
     }
@@ -617,8 +617,7 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
                             if (volume != 0.0f) {
                                 command_buffer.GenerateMixCommand(
                                     mix_info.node_id, input_index,
-                                    splitter_mix_info->buffer_offset + i, mix_info.buffer_offset,
-                                    volume, precision);
+                                    splitter_mix_info->buffer_offset + i, volume, precision);
                             }
                         }
                     }
@@ -635,8 +634,8 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
                 auto volume{mix_info.volume * mix_info.mix_volumes[i][j]};
                 if (volume != 0.0f) {
                     command_buffer.GenerateMixCommand(mix_info.node_id, mix_info.buffer_offset + i,
-                                                      dest_mix_info->buffer_offset + j,
-                                                      mix_info.buffer_offset, volume, precision);
+                                                      dest_mix_info->buffer_offset + j, volume,
+                                                      precision);
                 }
             }
         }

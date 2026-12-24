@@ -947,22 +947,56 @@ GpuSplit::FencedHold GpuSplit::TrackFencedWrite() {
         return {};
     }
     std::scoped_lock lock{fenced_mutex};
-    // Never below what the back published as consumed: a hold taken between entries (the idle
-    // hook) holds the entries after it.
-    const u64 tag =
-        std::max(EntryTag(playing ? playing_position : back_entry_start), fenced_sealed);
-    if (fenced_entries.empty() || fenced_entries.back().tag != tag) {
-        fenced_entries.push_back({tag, 0});
+    // A posted op joins the hold PostOp took for its entry, which the back may have sealed since.
+    const u64 entry = EntryTag(playing ? playing_position : back_entry_start);
+    auto it = FindHeldEntry(entry);
+    if (it == fenced_entries.end() || it->tag != entry) {
+        // Never below what the back published as consumed: a hold taken between entries (the idle
+        // hook) holds the entries after it.
+        const u64 tag = std::max(entry, fenced_sealed);
+        it = FindHeldEntry(tag);
+        if (it == fenced_entries.end() || it->tag != tag) {
+            it = fenced_entries.insert(it, {tag, 0});
+        }
     }
-    ++fenced_entries.back().holds;
-    return FencedHold{this, tag};
+    ++it->holds;
+    return FencedHold{this, it->tag};
+}
+
+void GpuSplit::TrackFencedWrite(FencedHold& hold) {
+    if (!hold) {
+        hold = TrackFencedWrite();
+        return;
+    }
+    const bool playing = PlayingUnlent() && playing_position != ~u64{0};
+    if (!OnBackThread() && !playing) {
+        return;
+    }
+    const u64 entry = EntryTag(playing ? playing_position : back_entry_start);
+    if (entry >= hold.tag) {
+        return;
+    }
+    std::scoped_lock lock{fenced_mutex};
+    const auto held = FindHeldEntry(entry);
+    if (held == fenced_entries.end() || held->tag != entry) {
+        return;
+    }
+    ++held->holds;
+    if (const auto old = FindHeldEntry(hold.tag);
+        old != fenced_entries.end() && old->tag == hold.tag) {
+        --old->holds;
+    }
+    hold.tag = entry;
+}
+
+std::deque<GpuSplit::HeldEntry>::iterator GpuSplit::FindHeldEntry(u64 tag) {
+    return std::lower_bound(fenced_entries.begin(), fenced_entries.end(), tag,
+                            [](const HeldEntry& held, u64 value) { return held.tag < value; });
 }
 
 void GpuSplit::ReleaseFencedWrite(u64 tag) {
     std::scoped_lock lock{fenced_mutex};
-    const auto it =
-        std::lower_bound(fenced_entries.begin(), fenced_entries.end(), tag,
-                         [](const HeldEntry& held, u64 value) { return held.tag < value; });
+    const auto it = FindHeldEntry(tag);
     // Stop forgot the entries: a hold of an earlier start lands nothing of this one.
     if (it == fenced_entries.end() || it->tag != tag) {
         return;

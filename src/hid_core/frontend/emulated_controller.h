@@ -170,6 +170,8 @@ struct ControllerStatus {
     Common::Input::PollingMode right_polling_mode{};
 };
 
+enum class ControllerInputMode;
+
 enum class ControllerTriggerType {
     Button,
     Stick,
@@ -267,6 +269,8 @@ public:
     /// Returns the emulated controller into normal mode, allowing the modification of the HID state
     void DisableConfiguration();
 
+    void SetControllerInputMode(ControllerInputMode mode);
+
     /// Enables Home and Screenshot buttons
     void EnableSystemButtons();
 
@@ -353,6 +357,7 @@ public:
 
     /// Returns the latest status of button input for the hid::HomeButton service
     HomeButtonState GetHomeButtons() const;
+    HomeButtonState GetHomeButtonsForChord() const;
 
     /// Returns the latest status of button input for the hid::CaptureButton service
     CaptureButtonState GetCaptureButtons() const;
@@ -722,6 +727,11 @@ private:
     InputInjector injector;
     std::atomic<bool> has_injector{};
     int last_callback_key = 0;
+
+    mutable std::mutex input_mutex;
+    ControllerInputMode input_mode{};
+    std::array<bool, Settings::NativeAnalog::NumAnalogs> held_sticks{};
+    std::array<bool, Settings::NativeTrigger::NumTriggers> held_triggers{};
 
     // Stores the current status of all controller input
     ControllerStatus controller;

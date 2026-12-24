@@ -4,6 +4,7 @@
 #include "common/literals.h"
 
 #include "common/memory_detect.h"
+#include "core/debugger/nx2_bug_bundle.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "frontend_common/data_manager.h"
 #include "hid_core/hid_core.h"
@@ -223,6 +224,7 @@ void Init(QWidget* root) {
 #ifdef _WIN32
     Common::Windows::InstallCrashHandler(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir));
 #endif
+    Core::Nx2Debug::KeepCrashRecord();
 
     Network::Init();
 

@@ -15,7 +15,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
-import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.hardware.input.InputManager
 import android.hardware.Sensor
@@ -66,7 +65,6 @@ import io.github.zortos293.lichii.utils.NfcReader
 import io.github.zortos293.lichii.utils.ParamPackage
 import io.github.zortos293.lichii.utils.ThemeHelper
 import java.text.NumberFormat
-import kotlin.math.roundToInt
 import io.github.zortos293.lichii.utils.ForegroundService
 import androidx.core.os.BundleCompat
 
@@ -846,15 +844,6 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
             return Intent(context, EmulationActivity::class.java).apply {
                 putExtra(EXTRA_OVERLAY_GAMELESS_EDIT_MODE, true)
             }
-        }
-
-        private fun areCoordinatesOutside(view: View?, x: Float, y: Float): Boolean {
-            if (view == null) {
-                return true
-            }
-            val viewBounds = Rect()
-            view.getGlobalVisibleRect(viewBounds)
-            return !viewBounds.contains(x.roundToInt(), y.roundToInt())
         }
     }
 }

@@ -10,23 +10,18 @@
 
 * **[Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/)** - **Make sure to select "Desktop development with C++" support in the installer. Make sure to update to the latest version if already installed.**
 * **[Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows)** - **Make sure to select Latest SDK.**
-  * A convenience script to install the latest SDK is provided in `.ci\windows\install-vulkan-sdk.ps1`.
+  * A convenience script to install the latest SDK is provided in `tools\windows\install-vulkan-sdk.ps1`.
 
-## Cloning Eden with Git
+## Cloning Lichii with Git
 
 ```sh
-git clone --recursive https://git.eden-emu.dev/eden-emu/eden.git
+git clone https://github.com/zortos293/Lichii.git
 ```
-
-Eden by default will be cloned into:
-
-* `C:\Users\<user-name>\eden` on Windows
-* `~/eden` on Linux and macOS
 
 ## Building
 
 1. Start Android Studio, on the startup dialog select `Open`.
-2. Navigate to the `eden/src/android` directory and click on `OK`.
+2. Navigate to the `Lichii/src/android` directory and click on `OK`.
 3. In `Build > Select Build Variant`, select `release` or `relWithDebInfo` as the "Active build variant".
 4. Build the project with `Build > Make Project` or run it on an Android device with `Run > Run 'app'`.
 
@@ -37,7 +32,7 @@ Eden by default will be cloned into:
 3. Then set ANDROID_SDK_ROOT and ANDROID_NDK_ROOT in terminal via
 `export ANDROID_SDK_ROOT=path/to/sdk`
 `export ANDROID_NDK_ROOT=path/to/ndk`.
-4. Navigate to `eden/src/android`.
+4. Navigate to `Lichii/src/android`.
 5. Then Build with `./gradlew assembleRelWithDebInfo`.
 6. To build the optimised build use `./gradlew assembleGenshinSpoofRelWithDebInfo`.
 7. You can pass extra variables to cmake via `-PLICHII_ANDROID_ARGS="-D..."`
@@ -49,8 +44,8 @@ Remember to have a Java SDK installed if not already, on Debian and similar this
 A convenience script for building is provided in `.ci/android/build.sh`. On Windows, this must be run in Git Bash or MSYS2. This script provides the following options:
 
 ```txt
-Usage: build.sh [-c|--chromeos] [-t|--target FLAVOR] [-b|--build-type BUILD_TYPE]
-                [-h|--help] [-r|--release] [extra options]
+Usage: build.sh [-t|--target FLAVOR] [-b|--build-type BUILD_TYPE]
+       [-h|--help] [-r|--release] [-n|--nightly] [extra options]
 
 Build script for Android.
 Associated variables can be set outside the script,
@@ -58,30 +53,31 @@ and will apply both to this script and the packaging script.
 bool values are "true" or "false"
 
 Options:
-    -c, --chromeos          Build for ChromeOS (x86_64) (variable: CHROMEOS, bool)
-                            Default: false
     -r, --release           Enable update checker. If set, sets the DEVEL bool variable to false.
                             By default, DEVEL is true.
     -t, --target <FLAVOR>   Build flavor (variable: TARGET)
-                            Valid values are: legacy, optimized, standard
+                            Valid values are: legacy, optimized, standard, chromeos
                             Default: standard
     -b, --build-type <TYPE> Build type (variable: TYPE)
                             Valid values are: Release, RelWithDebInfo, Debug
                             Default: Debug
+    -n, --nightly           Create a nightly build.
 
 Extra arguments are passed to CMake (e.g. -DCMAKE_OPTION_NAME=VALUE)
 Set the CCACHE variable to "true" to enable build caching.
 The APK and AAB will be output into "artifacts".
 ```
 
+Note: `-r` enables `ENABLE_UPDATE_CHECKER=ON`, but the updater also requires `LICHII_BUILD_TAG` and `LICHII_BUILD_PLATFORM` release metadata (see [CMake Options](../Options.md)) to query releases.
+
 Examples:
 
-* Build legacy release with update checker:
+* Build legacy release with update-checker support compiled in:
   * `.ci/android/build.sh -r -t legacy`
-* Build standard release with debug info without update checker for phones:
+* Build standard release with debug info without update-checker support for phones:
   * `.ci/android/build.sh -b RelWithDebInfo`
-* Build optimized release with update checker for ChromeOS:
-  * `.ci/android/build.sh -c -r -t optimized`
+* Build ChromeOS release with update-checker support compiled in:
+  * `.ci/android/build.sh -r -t chromeos`
 
 ### Additional Resources
 

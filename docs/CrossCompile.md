@@ -71,10 +71,10 @@ From here, CPMUtil will take care of everything else. For extra insurance, you m
 
 ### Building
 
-From here, building is relatively standard. The [cross toolchain file](../CMakeModules/toolchains/GentooCross.cmake) contains a few additional configurations, but generally all you need to do is set `CROSS_TARGET` and `CMAKE_TOOLCHAIN_FILE`. Disabling OpenGL is strongly recommended as well.
+From here, building is relatively standard. The [cross toolchain file](../CMakeModules/toolchains/GentooCross.cmake) contains a few additional configurations, but generally all you need to do is set `CROSS_TARGET` and `CMAKE_TOOLCHAIN_FILE`.
 
 ```sh
-cmake -S . -B build/aarch64 -DCMAKE_TOOLCHAIN_FILE=CMakeModules/toolchains/GentooCross.cmake -GNinja -DCROSS_TARGET=aarch64 -DENABLE_OPENGL=OFF
+cmake -S . -B build/aarch64 -DCMAKE_TOOLCHAIN_FILE=CMakeModules/toolchains/GentooCross.cmake -GNinja -DCROSS_TARGET=aarch64
 ```
 
 With that done, you can build as normal:
@@ -86,5 +86,5 @@ cmake --build build/aarch64
 And finally, run the compiled executable with QEMU!
 
 ```sh
-qemu-aarch64 build/aarch64/bin/eden
+qemu-aarch64 build/aarch64/bin/lichii
 ```

@@ -465,6 +465,30 @@ std::vector<Common::ParamPackage> InputSubsystem::GetInputDevices() const {
     return impl->GetInputDevices();
 }
 
+Common::ParamPackage InputSubsystem::GetGamepadDevice([[maybe_unused]] std::uint32_t instance) const {
+#ifdef HAVE_SDL3
+    return impl->sdl->GetGamepadDevice(instance);
+#else
+    return {};
+#endif
+}
+
+std::vector<Settings::NativeButton::Values> InputSubsystem::GetPressedGamepadButtons() const {
+#ifdef HAVE_SDL3
+    return impl->sdl->GetPressedGamepadButtons();
+#else
+    return {};
+#endif
+}
+
+bool InputSubsystem::IsDispatchingGamepadInput() {
+#ifdef HAVE_SDL3
+    return SDLDriver::IsDispatchingGamepadInput();
+#else
+    return false;
+#endif
+}
+
 AnalogMapping InputSubsystem::GetAnalogMappingForDevice(const Common::ParamPackage& device) const {
     return impl->GetAnalogMappingForDevice(device);
 }

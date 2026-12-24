@@ -78,7 +78,7 @@ void SGSR::UpdateDescriptorSets(const Device& device, VkImageView image_view, si
     device.GetLogical().UpdateDescriptorSets(updates, {});
 }
 
-void SGSR::UploadImages(const Device& device, Scheduler& scheduler) {
+void SGSR::UploadImages(Scheduler& scheduler) {
     if (!m_images_ready) {
         scheduler.Record([&](vk::CommandBuffer cmdbuf) {
             for (auto& image : m_dynamic_images)
@@ -125,7 +125,7 @@ VkImageView SGSR::Draw(const Device& device, Scheduler& scheduler, size_t image_
     viewport_con[7] = std::bit_cast<u32>((std::min)(crop_rect.top, crop_rect.bottom));
     viewport_con[8] = std::bit_cast<u32>(edge_sharpness);
 
-    UploadImages(device, scheduler);
+    UploadImages(scheduler);
     UpdateDescriptorSets(device, source_image_view, image_index);
 
     scheduler.RequestOutsideRenderPassOperationContext();

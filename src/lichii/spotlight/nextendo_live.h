@@ -15,6 +15,7 @@
 
 #include "common/common_types.h"
 #include "common/nextendo.h"
+#include "lichii/spotlight/big_picture.h"
 
 class GameList;
 class QAbstractButton;
@@ -140,6 +141,7 @@ class NextendoBar final : public QWidget {
     Q_OBJECT
 public:
     NextendoBar(GameList* games, QWidget* parent);
+    void SetFormFactor(BigPictureFormFactor factor, qreal tv_scale = 1.0);
 
 private:
     void Refresh();
@@ -148,6 +150,8 @@ private:
     GameList* games;
     QAbstractButton* chip;
     QWidget* scrim;
+    BigPictureFormFactor form_factor = BigPictureFormFactor::Desktop;
+    qreal tv_scale = 1.0;
 };
 
 } // namespace Spotlight

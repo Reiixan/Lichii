@@ -78,7 +78,9 @@ ModSelectDialog::ModSelectDialog(const QStringList& mods_, QWidget* parent)
     SetSubtitle(tr("Lichii found more than one mod in this file or folder."));
 
     auto* panel = new Panel;
-    panel->setFixedWidth(ContentWidth);
+    if (!IsPhoneDialog()) {
+        panel->setFixedWidth(ContentWidth);
+    }
     auto* panel_layout = new QVBoxLayout(panel);
     panel_layout->setContentsMargins(16, 0, 16, 0);
     panel_layout->setSpacing(0);
@@ -144,6 +146,9 @@ ModSelectDialog::ModSelectDialog(const QStringList& mods_, QWidget* parent)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(26);
     layout->addWidget(panel);
+    if (IsPhoneDialog()) {
+        layout->addStretch();
+    }
     layout->addLayout(buttons);
 
     connect(this, &QDialog::accepted, this, [this] {

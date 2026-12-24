@@ -74,8 +74,6 @@ public:
     void SetEvent(Event::Type type, bool signalled);
 
 private:
-    /// Unused
-    bool needs_update{};
     /// Events to be set and signalled
     Event events{};
     /// Callbacks for each manager

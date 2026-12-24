@@ -60,28 +60,28 @@ ResourceManager::ResourceManager(Core::System& system_,
     npad_update_event = Core::Timing::CreateEvent("HID::UpdatePadCallback",
                                                   [this](s64 time, std::chrono::nanoseconds ns_late)
                                                       -> std::optional<std::chrono::nanoseconds> {
-                                                      UpdateNpad(ns_late);
+                                                      UpdateNpad();
                                                       return std::nullopt;
                                                   });
     default_update_event = Core::Timing::CreateEvent(
         "HID::UpdateDefaultCallback",
         [this](s64 time,
                std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
-            UpdateControllers(ns_late);
+            UpdateControllers();
             return std::nullopt;
         });
     mouse_keyboard_update_event = Core::Timing::CreateEvent(
         "HID::UpdateMouseKeyboardCallback",
         [this](s64 time,
                std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
-            UpdateMouseKeyboard(ns_late);
+            UpdateMouseKeyboard();
             return std::nullopt;
         });
     motion_update_event = Core::Timing::CreateEvent(
         "HID::UpdateMotionCallback",
         [this](s64 time,
                std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
-            UpdateMotion(ns_late);
+            UpdateMotion();
             return std::nullopt;
         });
 }
@@ -492,7 +492,7 @@ Result ResourceManager::GetTouchScreenFirmwareVersion(Core::HID::FirmwareVersion
     return ResultSuccess;
 }
 
-void ResourceManager::UpdateControllers(std::chrono::nanoseconds ns_late) {
+void ResourceManager::UpdateControllers() {
     auto& core_timing = system.CoreTiming();
     debug_pad->OnUpdate(core_timing);
     digitizer->OnUpdate(core_timing);
@@ -503,23 +503,22 @@ void ResourceManager::UpdateControllers(std::chrono::nanoseconds ns_late) {
     capture_button->OnUpdate(core_timing);
 }
 
-void ResourceManager::UpdateNpad(std::chrono::nanoseconds ns_late) {
-    auto& core_timing = system.CoreTiming();
-    npad->OnUpdate(system.Kernel(), core_timing);
+void ResourceManager::UpdateNpad() {
+    npad->OnUpdate(system.Kernel());
 }
 
 void ResourceManager::PublishNpad() {
-    npad->OnUpdate(system.Kernel(), system.CoreTiming(), false);
+    npad->OnUpdate(system.Kernel(), false);
 }
 
-void ResourceManager::UpdateMouseKeyboard(std::chrono::nanoseconds ns_late) {
+void ResourceManager::UpdateMouseKeyboard() {
     auto& core_timing = system.CoreTiming();
     mouse->OnUpdate(core_timing);
     debug_mouse->OnUpdate(core_timing);
     keyboard->OnUpdate(core_timing);
 }
 
-void ResourceManager::UpdateMotion(std::chrono::nanoseconds ns_late) {
+void ResourceManager::UpdateMotion() {
     auto& core_timing = system.CoreTiming();
     six_axis->OnUpdate(core_timing);
     seven_six_axis->OnUpdate(core_timing);

@@ -18,7 +18,6 @@ enum class InstalledEntryType {
 };
 
 enum class GameListRemoveTarget {
-    GlShaderCache,
     VkShaderCache,
     AllShaderCache,
     CustomConfiguration,

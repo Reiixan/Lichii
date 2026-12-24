@@ -23,6 +23,7 @@
 #include "frontend_common/content_manager.h"
 #include "frontend_common/firmware_manager.h"
 #include "lichii/spotlight/settings_get_started.h"
+#include "lichii/spotlight/settings_metrics.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
@@ -36,6 +37,11 @@ namespace {
 constexpr int StepCount = 5;
 constexpr int SidebarWidth = 264;
 constexpr qreal TileSize = 50;
+
+SettingsMetrics WizardMetrics(const QWidget* widget) {
+    const auto* parent = widget->window()->parentWidget();
+    return SettingsMetrics(parent ? parent->size() : widget->window()->size());
+}
 
 QLabel* Label(const QString& text, const QFont& font, const QColor& color, int line_height = 0) {
     auto* label = new QLabel(text);
@@ -95,6 +101,14 @@ public:
         setFocusPolicy(Qt::TabFocus);
         setCursor(Qt::PointingHandCursor);
         setFixedHeight(56);
+        if (IsBigPictureActive()) {
+            const auto m = WizardMetrics(this);
+            setFont(Font(m.Px(21, 14, 12), 600));
+            setFixedHeight(m.Px(63, 42, 24));
+            if (m.Phone()) {
+                setFixedWidth(fontMetrics().horizontalAdvance(ChipText()) + 20);
+            }
+        }
     }
 
     void SetState(bool selected_, bool done_, QString detail_) {
@@ -121,6 +135,40 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        if (IsBigPictureActive()) {
+            const auto m = WizardMetrics(this);
+            const bool phone = m.Phone();
+            painter.setPen(hasFocus() && keyboard_focus ? QPen(Color::Text(), 2) : QPen(Qt::NoPen));
+            painter.setBrush(selected                ? (phone ? Color::Accent() : Color::Control())
+                             : underMouse() || phone ? Color::Fill()
+                                                     : QColor(Qt::transparent));
+            const int radius = m.Px(18, 12, 12);
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), radius, radius);
+            if (phone) {
+                painter.setPen(selected ? Color::OnAccent() : Color::Text());
+                painter.drawText(rect(), Qt::AlignCenter, ChipText());
+                return;
+            }
+            const int size = m.Px(39, 26, 24);
+            const int pad = (height() - size) / 2;
+            const QRect badge(pad, pad, size, size);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(selected ? Color::Accent() : Color::Fill());
+            painter.drawEllipse(badge);
+            painter.setPen(selected ? Color::OnAccent() : Color::Text());
+            painter.drawText(badge, Qt::AlignCenter, QString::number(number));
+            painter.setPen(Color::Text());
+            const int end =
+                detail.isEmpty() ? pad : fontMetrics().horizontalAdvance(detail) + pad * 2;
+            const auto label = rect().adjusted(height(), 0, -end, 0);
+            painter.drawText(label, Qt::AlignVCenter | Qt::AlignLeft,
+                             fontMetrics().elidedText(text(), Qt::ElideRight, label.width()));
+            painter.setFont(Font(m.Px(17, 12, 12), 500));
+            painter.setPen(done ? Color::Success() : Color::TextSoft());
+            painter.drawText(rect().adjusted(0, 0, -pad, 0), Qt::AlignVCenter | Qt::AlignRight,
+                             detail);
+            return;
+        }
         painter.setPen(hasFocus() && keyboard_focus ? QPen(Color::Accent()) : QPen(Qt::NoPen));
         QColor clear = Color::FillFaint();
         clear.setAlpha(0);
@@ -157,6 +205,10 @@ protected:
     }
 
 private:
+    QString ChipText() const {
+        return QStringLiteral("%1 %2").arg(number).arg(text());
+    }
+
     int number;
     bool selected = false;
     bool done = false;
@@ -213,6 +265,23 @@ public:
         for (auto* label : findChildren<QLabel*>()) {
             label->setAttribute(Qt::WA_TransparentForMouseEvents);
         }
+        if (IsBigPictureActive()) {
+            const auto m = WizardMetrics(this);
+            setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            margin = m.Px(18, 12, 12);
+            const int pad = m.Px(12, 8, 8);
+            row->setContentsMargins(margin, pad, margin, pad);
+            row->itemAt(0)->spacerItem()->changeSize(m.Px(40, 26, 28), 0);
+            row->itemAt(2)->spacerItem()->changeSize(m.Px(30, 20, 20), 0);
+            for (auto* label : findChildren<QLabel*>()) {
+                label->setWordWrap(true);
+                label->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+                label->setMinimumHeight(0);
+                label->setFont(label == detail ? Font(m.Px(19, 13, 13), 400)
+                                               : Font(m.Px(22, 14, 15), 500));
+            }
+            setMinimumHeight(m.Px(81, 54, 56));
+        }
     }
 
 protected:
@@ -240,6 +309,21 @@ protected:
         const qreal inset = border.widthF() / 2;
         painter.setPen(border);
         painter.setBrush(Mix(Color::FillFaint(), Color::Fill(), hover.Value()));
+        if (IsBigPictureActive()) {
+            const auto m = WizardMetrics(this);
+            const int radius = m.Px(15, 10, 10);
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), radius, radius);
+            const int size = m.Px(24, 16, 16);
+            painter.drawPixmap(margin, (height() - size) / 2,
+                               IconPixmap(icon, size, icon_color, devicePixelRatioF()));
+            if (done || focusPolicy() != Qt::NoFocus) {
+                painter.drawPixmap(width() - size - margin, (height() - size) / 2,
+                                   IconPixmap(done ? u"check" : u"caret-right", size,
+                                              done ? Color::Accent() : Color::TextSoft(),
+                                              devicePixelRatioF()));
+            }
+            return;
+        }
         painter.drawRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset), 22 - inset,
                                 22 - inset);
 
@@ -284,6 +368,11 @@ public:
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::TabFocus);
         setFixedHeight(42);
+        if (IsBigPictureActive()) {
+            const auto m = WizardMetrics(this);
+            setFixedHeight(m.Px(60, 40, 44));
+            setFont(Font(m.Px(21, 15, 15), 600));
+        }
     }
 
     void SetIcon(QString icon_) {
@@ -293,6 +382,10 @@ public:
 
     QSize sizeHint() const override {
         const int label = fontMetrics().horizontalAdvance(text());
+        if (IsBigPictureActive()) {
+            const auto m = WizardMetrics(this);
+            return {label + m.Px(54, 36, 26) + (icon.isEmpty() ? 0 : m.Px(32, 22, 20)), height()};
+        }
         switch (kind) {
         case Kind::Back:
             return {18 + 15 + 8 + label + 18, 42};
@@ -339,6 +432,28 @@ protected:
         if (!isEnabled()) {
             fill.setAlphaF(fill.alphaF() * 0.4f);
             ink.setAlphaF(0.45f);
+        }
+        if (IsBigPictureActive()) {
+            if (kind == Kind::Back) {
+                fill = Mix(QColor(Qt::transparent), Color::Fill(), lit);
+            } else if (kind == Kind::Skip) {
+                fill = Mix(Color::Control(), Color::ControlHover(), lit);
+            }
+            painter.setPen(hasFocus() && keyboard_focus ? QPen(Color::Text(), 2) : QPen(Qt::NoPen));
+            painter.setBrush(fill);
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), height() / 2, height() / 2);
+            painter.setPen(ink);
+            const int size = height() / 3;
+            const int extra = icon.isEmpty() ? 0 : size + 6;
+            const int start = (width() - extra - fontMetrics().horizontalAdvance(text())) / 2;
+            const bool back = kind == Kind::Back;
+            painter.drawText(rect().adjusted(back ? extra : 0, 0, back ? 0 : -extra, 0),
+                             Qt::AlignCenter, text());
+            if (!icon.isEmpty()) {
+                painter.drawPixmap(back ? start : width() - start - size, (height() - size) / 2,
+                                   IconPixmap(icon, size, ink, devicePixelRatioF()));
+            }
+            return;
         }
         painter.setPen(hasFocus() && keyboard_focus ? QPen(Color::Text()) : QPen(Qt::NoPen));
         painter.setBrush(fill);
@@ -406,8 +521,19 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
     setWindowTitle(tr("Get Started"));
     setStyleSheet(
         QStringLiteral("QWidget[spotlightTransparent=true] { background: transparent; }"));
-    UseClientFrame(this);
-    setGeometry(parent->geometry());
+    const bool bp = IsBigPictureActive();
+    const SettingsMetrics m(parent->size());
+    if (bp) {
+        setWindowFlag(Qt::FramelessWindowHint);
+        const QSize size =
+            QSize(m.Px(1500, 1060, parent->width()), m.Px(900, 720, parent->height()))
+                .boundedTo(parent->size());
+        const auto origin = parent->mapToGlobal(parent->rect().center()) - QRect({}, size).center();
+        setGeometry(QRect(origin, size));
+    } else {
+        UseClientFrame(this);
+        setGeometry(parent->geometry());
+    }
     FadeInOnShow(this);
 
     auto* shell = new QHBoxLayout(this);
@@ -416,7 +542,7 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
 
     auto* sidebar = new QWidget(this);
     sidebar->setProperty("spotlightTransparent", true);
-    sidebar->setFixedWidth(SidebarWidth);
+    sidebar->setFixedWidth(bp ? m.Px(375, 250, 0) : SidebarWidth);
     auto* side = new QVBoxLayout(sidebar);
     side->setContentsMargins(14, 24, 14, 24);
     side->setSpacing(0);
@@ -428,7 +554,16 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
         QIcon(QStringLiteral(":/img/lichii.ico")).pixmap({30, 30}, devicePixelRatioF()));
     logo->setFixedSize(30, 30);
     header->addWidget(logo);
-    header->addWidget(Label(tr("Get Started"), DisplayFont(20), Color::Text(), 24), 1);
+    auto* caption = Label(tr("Get Started"), DisplayFont(bp ? m.Px(30, 20, 24) : 20), Color::Text(),
+                          bp ? m.Px(39, 26, 32) : 24);
+    header->addWidget(caption, 1);
+    if (bp) {
+        logo->hide();
+        const int pad = m.Px(30, 20, 0);
+        side->setContentsMargins(pad, pad, pad, pad);
+        side->setSpacing(m.Px(9, 6, 6));
+        header->setContentsMargins(0, 0, 0, m.Px(18, 12, 12));
+    }
     side->addLayout(header);
     const std::array names{tr("Keys"), tr("Firmware"), tr("Game folders"), tr("Controller"),
                            tr("Preset")};
@@ -451,18 +586,41 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
     main->setContentsMargins(56, 62, 20, 28);
     main->setSpacing(0);
     shell->addLayout(main, 1);
+    if (bp) {
+        const int pad = m.Px(48, 32, 20);
+        main->setContentsMargins(pad, pad, pad, pad);
+        if (m.Phone()) {
+            sidebar->hide();
+            main->addWidget(caption);
+            main->addSpacing(14);
+            main->addWidget(
+                SettingsPage::ActionBar(QList<QWidget*>(steps.cbegin(), steps.cend()), 6));
+            main->addSpacing(14);
+        }
+    }
     progress = new Progress(this);
-    main->addWidget(progress);
-    main->addSpacing(20);
     counter = Label({}, Font(13, 600), Color::TextSecondary(), 17);
-    main->addWidget(counter);
-    main->addSpacing(6);
-    title = Label({}, DisplayFont(32), Color::Text(), 38);
+    if (bp) {
+        counter->setFont(Font(m.Px(19, 13, 13), 500));
+        counter->setFixedHeight(m.Px(25, 17, 17));
+        progress->setFixedHeight(m.Px(12, 8, 8));
+        main->addWidget(counter);
+        main->addSpacing(m.Px(21, 14, 14));
+        main->addWidget(progress);
+        main->addSpacing(m.Px(21, 14, 14));
+    } else {
+        main->addWidget(progress);
+        main->addSpacing(20);
+        main->addWidget(counter);
+        main->addSpacing(6);
+    }
+    title = Label({}, DisplayFont(bp ? m.Px(39, 26, 22) : 32), Color::Text(),
+                  bp ? m.Px(51, 34, 29) : 38);
     main->addWidget(title);
     main->addSpacing(6);
-    description = Label({}, Font(15, 400), Color::TextSecondary());
+    description = Label({}, Font(bp ? m.Px(21, 14, 14) : 15, 400), Color::TextSecondary());
     description->setWordWrap(true);
-    description->setMaximumWidth(620);
+    description->setMaximumWidth(bp ? QWIDGETSIZE_MAX : 620);
     main->addWidget(description);
     main->addSpacing(24);
 
@@ -495,7 +653,17 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
                             .replace(QLatin1Char('+'), QStringLiteral(" + ")));
         }
     }
-    if (!keys.isEmpty()) {
+    if (bp) {
+        auto* hint = Label({}, Font(m.Px(17, 12, 12), 400), Color::TextSoft());
+        const auto refresh = [hint] {
+            hint->setText(tr("While playing, open the in-game menu with %1")
+                              .arg(ControllerGlyphLabel(ControllerGlyph::Home)));
+        };
+        connect(&ControllerHints::Instance(), &ControllerHints::Changed, hint, refresh);
+        refresh();
+        hint->setWordWrap(true);
+        side->addWidget(hint);
+    } else if (!keys.isEmpty()) {
         main->addSpacing(14);
         auto* hint = new Panel(this);
         auto* hint_row = new QHBoxLayout(hint);
@@ -555,11 +723,15 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
     bar_column->setContentsMargins(0, 8, 14, 0);
     auto* bar_row = new QHBoxLayout;
     bar_row->addStretch();
-    bar->AddWindowControls(bar_row);
+    if (!bp) {
+        bar->AddWindowControls(bar_row);
+    } else {
+        bar->hide();
+    }
     bar_column->addLayout(bar_row);
     bar_column->addStretch();
     title_bar = bar;
-    if (ClientFrame()) {
+    if (ClientFrame() && !bp) {
         edges = new FrameEdges(this);
     }
 
@@ -718,6 +890,9 @@ void GetStarted::ShowStep() {
         page = new QWidget(page_slot->parentWidget());
         page->setProperty("spotlightTransparent", true);
         auto* row = new QHBoxLayout(page);
+        if (IsBigPictureActive() && width() < 980) {
+            row->setDirection(QBoxLayout::TopToBottom);
+        }
         row->setContentsMargins(0, 0, 0, 0);
         row->setSpacing(10);
         for (auto* preset : setup.presets) {
@@ -782,6 +957,12 @@ bool GetStarted::StepDone(int step) const {
 
 void GetStarted::paintEvent(QPaintEvent*) {
     QPainter painter(this);
+    if (IsBigPictureActive()) {
+        painter.fillRect(rect(), Color::SettingsBottom());
+        const auto m = WizardMetrics(this);
+        painter.fillRect(QRect(0, 0, m.Px(375, 250, 0), height()), Color::SettingsTop());
+        return;
+    }
     const QList<QColor> colors{Color::SettingsTop(), Color::SettingsBottom(),
                                Color::SettingsSidebar(), Color::SettingsSidebarBottom()};
     backdrop.Draw(painter, colors, [&](QPainter& image) {

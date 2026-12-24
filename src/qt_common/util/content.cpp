@@ -313,12 +313,12 @@ void VerifyGameContents(const std::string& game_path) {
     }
 }
 
-void InstallKeys() {
+bool InstallKeys() {
     const QString key_source_location = QtCommon::Frontend::GetOpenFileName(
         tr("Select Dumped Keys Location"), {}, QStringLiteral("Decryption Keys (*.keys)"), {});
 
     if (key_source_location.isEmpty())
-        return;
+        return false;
 
     FirmwareManager::KeyInstallResult result =
         FirmwareManager::InstallKeys(key_source_location.toStdString(), "keys");
@@ -334,6 +334,7 @@ void InstallKeys() {
         QtCommon::Frontend::Critical(tr("Decryption Keys install failed"), resMsg);
         break;
     }
+    return true;
 }
 
 void VerifyInstalledContents() {

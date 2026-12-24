@@ -80,7 +80,6 @@ private:
     std::set<u64> m_open_layer_ids{};
     std::set<u64> m_stray_layer_ids{};
     std::map<u64, Event> m_display_vsync_events{};
-    bool m_vsync_event_fetched{false};
 };
 
 } // namespace Service::VI

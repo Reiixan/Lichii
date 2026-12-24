@@ -14,6 +14,7 @@ add_executable(compatibility_report_tests
     ../../lichii/compatibility_report.h
     ../../lichii/spotlight/dialog.cpp
     ../../lichii/spotlight/notice.cpp
+    ../../lichii/spotlight/big_picture.cpp
     ../../lichii/spotlight/theme.cpp
     ../../lichii/spotlight/widgets.cpp
     ../../../dist/qt_themes/lichii/spotlight.qrc

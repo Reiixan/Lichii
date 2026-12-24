@@ -14,13 +14,15 @@
 #include <utility>
 #include <QAbstractSlider>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
-#include <QFileDialog>
 #include <QFontMetrics>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -45,6 +47,8 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "core/core.h"
+#include "frontend_common/bug_report_upload.h"
+#include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/configure_applets.h"
 #include "lichii/configuration/configure_audio.h"
@@ -69,6 +73,7 @@
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/configuration/vibration_strengths.h"
 #include "lichii/hotkeys.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/quick_settings.h"
@@ -77,6 +82,7 @@
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
 #include "lichii/spotlight/widgets.h"
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/qt_config.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
@@ -136,12 +142,17 @@ namespace Tints = Spotlight::SettingsColor;
 
 class BindingButton final : public QAbstractButton {
 public:
-    BindingButton(QString icon_, int width) : icon{std::move(icon_)} {
+    BindingButton(QString icon_, int width_) : icon{std::move(icon_)}, base_width{width_} {
+        setProperty("bindingButton", true);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::StrongFocus);
         setAttribute(Qt::WA_Hover);
         setFont(Spotlight::Font(11, 600));
-        setFixedSize(width, 28);
+        setFixedSize(sizeHint());
+    }
+
+    QSize sizeHint() const override {
+        return {Scaled(base_width), Scaled(28)};
     }
 
     void SetBinding(QStringList keys_, bool set_) {
@@ -165,22 +176,23 @@ protected:
         painter.setFont(font());
         int x = 0;
         if (!icon.isEmpty()) {
-            painter.drawPixmap(
-                0, (height() - 14) / 2,
-                Spotlight::IconPixmap(icon, 14, Color::TextSecondary(), devicePixelRatioF()));
-            x = 19;
+            painter.drawPixmap(0, (height() - Scaled(14)) / 2,
+                               Spotlight::IconPixmap(icon, Scaled(14), Color::TextSecondary(),
+                                                     devicePixelRatioF()));
+            x = Scaled(19);
         }
         const int start = x;
         const QColor fill = underMouse() ? Color::ControlHover() : Color::Control();
         for (const QString& key : keys) {
-            const int cap = std::min(fontMetrics().horizontalAdvance(key) + 16, width() - x);
-            const QRectF rect(x + 0.5, 2.5, cap - 1, 23);
+            const int cap =
+                std::min(fontMetrics().horizontalAdvance(key) + Scaled(16), width() - x);
+            const QRectF rect(x + 0.5, 2.5, cap - 1, height() - 5);
             painter.setPen(QPen(Color::Stroke(), 1));
             painter.setBrush(fill);
             painter.drawRoundedRect(rect, 7, 7);
             painter.setPen(set ? Color::Text() : Color::TextSecondary());
             painter.drawText(rect, Qt::AlignCenter,
-                             fontMetrics().elidedText(key, Qt::ElideRight, cap - 12));
+                             fontMetrics().elidedText(key, Qt::ElideRight, cap - Scaled(12)));
             x += cap + 4;
         }
         if (hasFocus()) {
@@ -192,7 +204,12 @@ protected:
     }
 
 private:
+    int Scaled(int px) const {
+        return qRound(px * font().pixelSize() / 11.0);
+    }
+
     QString icon;
+    int base_width;
     QStringList keys;
     bool set = false;
 };
@@ -381,7 +398,7 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
           },
           nullptr, *builder, this)},
       hotkeys_tab{[this] {
-          auto tab = std::make_unique<ConfigureHotkeys>(system.HIDCore(), this);
+          auto tab = std::make_unique<ConfigureHotkeys>(system.HIDCore(), input_subsystem, this);
           tab->Populate(registry);
           tab->hide();
           return tab;
@@ -428,7 +445,7 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
         sync();
     }
     BuildSettings();
-    ConfigurationShared::FitToScreen(this, QSize(1280, 800));
+    ConfigurationShared::FitSettingsToScreen(this);
 }
 
 ConfigureDialog::~ConfigureDialog() = default;
@@ -438,6 +455,12 @@ void ConfigureDialog::ApplyConfiguration() {
     ui_tab->ApplyConfiguration();
     if (background_tone != nullptr) {
         UISettings::values.background_tone = Spotlight::BackgroundTone();
+    }
+    if (start_big_picture != nullptr) {
+        UISettings::values.big_picture_mode = start_big_picture->isChecked();
+    }
+    if (big_picture_boot_animation != nullptr) {
+        UISettings::values.big_picture_boot_animation = big_picture_boot_animation->isChecked();
     }
     if (auto* tab = system_tab.Built()) {
         tab->ApplyConfiguration();
@@ -757,9 +780,7 @@ void ConfigureDialog::SetupGraphics(int graphics) {
 #ifndef _WIN32
     removed_settings.append(QStringLiteral("frame_gen_flyhigh_gpu_priority"));
 #endif
-    settings_page->SetAdvancedSections(
-        graphics,
-        {
+    QList<AdvancedSection> sections{
             AdvancedSection{{},
                             {},
                             {QStringLiteral("graphics_preset"), QStringLiteral("resolution_setup"),
@@ -769,8 +790,7 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                              QStringLiteral("aspect_ratio|%1").arg(tr("Aspect ratio")),
                              QStringLiteral("fullscreen_mode|%1").arg(tr("Fullscreen mode")),
                              QStringLiteral("fullscreen_on_start"),
-                             QStringLiteral("backend|%1|%2")
-                                 .arg(tr("Graphics API"), tr("OpenGL is for Switch 1 only.")),
+                             QStringLiteral("backend|%1").arg(tr("Graphics API")),
                              QStringLiteral("vulkan_device|%1").arg(tr("GPU"))},
                             main},
             AdvancedSection{
@@ -902,8 +922,14 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                  QStringLiteral("mesh_shaders|%1").arg(tr("Mesh shaders")),
                  QStringLiteral("sample_shading_fraction|%1").arg(tr("Sample shading"))},
                 extras},
-        },
-        removed_settings);
+    };
+    if (Spotlight::IsBigPictureActive()) {
+        const QStringList order{main, frame_rate, textures, effects, advanced, extras};
+        std::stable_sort(sections.begin(), sections.end(), [&order](const auto& a, const auto& b) {
+            return order.indexOf(a.chip) < order.indexOf(b.chip);
+        });
+    }
+    settings_page->SetAdvancedSections(graphics, std::move(sections), removed_settings);
     settings_page->SetBuilder(graphics, [this, graphics] { BuildGraphics(graphics); });
     settings_page->AddPage(graphics, graphics_tab.get(), main);
     settings_page->AddPage(graphics, [this] { return graphics_advanced_tab.get(); }, advanced);
@@ -1470,8 +1496,10 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
         QStringLiteral("gui_hide_backend_warning"),
         QStringLiteral("theme_combobox"),
         QStringLiteral("folder_icon_size_combobox"),
-        QStringLiteral("toggle_discordrpc"),
     };
+#ifndef USE_DISCORD_PRESENCE
+    removed.append(QStringLiteral("toggle_discordrpc"));
+#endif
 #ifndef ENABLE_UPDATE_CHECKER
     removed.append(QStringLiteral("check_for_updates"));
     removed.append(QStringLiteral("update_channel"));
@@ -1547,6 +1575,8 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
             AdvancedSection{tr("General"),
                             {},
                             {QStringLiteral("theme_look"), QStringLiteral("background_tone"),
+                             QStringLiteral("big_picture_mode"),
+                             QStringLiteral("big_picture_boot_animation"),
                              QStringLiteral("language_combobox")},
                             ui_tab_name},
             AdvancedSection{tr("Screenshots"),
@@ -1568,6 +1598,9 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("show_library_banner|%1|%2")
                      .arg(tr("Show game banner"),
                           tr("Banner and background artwork above the library")),
+                 QStringLiteral("show_console_badges|%1|%2")
+                     .arg(tr("Show console badges"),
+                          tr("Marks Switch 1 and Switch 2 games in the All library")),
                  QStringLiteral("steamgriddb_auto_art|%1|%2")
                      .arg(tr("Download artwork automatically"),
                           tr("Banners and missing icons from SteamGridDB")),
@@ -1582,6 +1615,15 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                 {QStringLiteral("edit_username|%1|%2").arg(tr("Username"), tr("4–20 characters")),
                  QStringLiteral("edit_token")},
                 web_tab_name},
+#ifdef USE_DISCORD_PRESENCE
+            AdvancedSection{
+                tr("Discord Presence"),
+                {},
+                {QStringLiteral("toggle_discordrpc|%1|%2")
+                     .arg(tr("Show Current Game in your Discord Status"),
+                          tr("Requires a running Discord desktop client"))},
+                web_tab_name},
+#endif
             AdvancedSection{
                 tr("Mod Store"), {}, {QStringLiteral("edit_mod_store_api_url")}, web_tab_name},
 
@@ -1737,6 +1779,7 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
     background_tone->setPageStep(25);
     background_tone->setValue(UISettings::values.background_tone.GetValue() * tone_sign);
     auto* tone_value = SettingsPage::Text({}, 13, 600);
+    tone_value->setProperty("sliderValue", true);
     tone_value->setMinimumWidth(52);
     tone_value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     const auto show_tone = [tone_value](int value) {
@@ -1767,6 +1810,18 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
     settings_page->AddAdvancedRow(
         general, QStringLiteral("background_tone"), tr("Background brightness"),
         tr("Lift the dark look towards grey, or soften the light look's white"), tone_control);
+    start_big_picture = new Spotlight::ToggleSwitch;
+    start_big_picture->setChecked(UISettings::values.big_picture_mode.GetValue());
+    settings_page->AddAdvancedRow(
+        general, QStringLiteral("big_picture_mode"), tr("Start in Big Picture mode"),
+        tr("Open the fullscreen couch and controller library view on launch (or toggle from View → Big Picture Mode or Hotkeys)"),
+        start_big_picture);
+    big_picture_boot_animation = new Spotlight::ToggleSwitch;
+    big_picture_boot_animation->setChecked(UISettings::values.big_picture_boot_animation.GetValue());
+    settings_page->AddAdvancedRow(
+        general, QStringLiteral("big_picture_boot_animation"), tr("Big Picture boot animation"),
+        tr("Play the Lichii intro animation when entering Big Picture mode"),
+        big_picture_boot_animation);
     auto* language = view->findChild<QComboBox*>(QStringLiteral("language_combobox"));
     auto* language_combo =
         SettingsPage::BindCombo(language, {}, [](const QComboBox& combo, int index) {
@@ -1858,6 +1913,15 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
 #ifndef _WIN32
     removed.append(QStringLiteral("toggle_console"));
 #endif
+    auto reports = BugReports::SentReports(BugReports::DefaultQueueDirectory());
+    reports.resize(std::min<size_t>(reports.size(), 10));
+    AdvancedSection sent_reports{tr("Sent bug reports"),
+                                 tr("Mention an ID if you ask about a report"),
+                                 {QString::fromLatin1(BugReportPrivacyDialog::SettingsKey)},
+                                 tr("Logging")};
+    for (const auto& report : reports) {
+        sent_reports.items.append(QString::fromStdString(report.id));
+    }
     settings_page->SetAdvancedSections(
         diagnostics,
         {
@@ -1876,6 +1940,7 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
                  QStringLiteral("censor_username|%1").arg(tr("Hide your user name in logs")),
                  QStringLiteral("fs_access_log|%1|%2").arg(tr("FS access log"), tr("For modders"))},
                 tr("Logging")},
+            sent_reports,
             AdvancedSection{tr("Debugger"),
                             {},
                             {QStringLiteral("toggle_gdbstub|%1|%2")
@@ -1924,6 +1989,22 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
         settings_page->AddAdvancedRow(diagnostics, QStringLiteral("open_log_button"),
                                       tr("Log folder"), {},
                                       SettingsPage::BindButton(open, tr("Open")));
+    }
+    BugReportPrivacyDialog::AddSettingsRow(*settings_page, diagnostics);
+    for (const auto& report : reports) {
+        const QString id = QString::fromStdString(report.id);
+        const auto seconds = std::chrono::system_clock::to_time_t(report.sent);
+        QStringList detail{QLocale().toString(QDateTime::fromSecsSinceEpoch(seconds),
+                                              QLocale::ShortFormat)};
+        if (!report.game.empty()) {
+            detail.prepend(QString::fromStdString(report.game));
+        }
+        auto* copy = new Spotlight::PillButton(tr("Copy ID"), {},
+                                               Spotlight::PillButton::Kind::Control, 32);
+        connect(copy, &QAbstractButton::clicked, copy,
+                [id] { QGuiApplication::clipboard()->setText(id); });
+        settings_page->AddAdvancedRow(diagnostics, id, id, detail.join(QStringLiteral(" · ")),
+                                      copy);
     }
     const auto graphics_editor =
         [this](const Settings::BasicSetting& setting) -> ConfigurationShared::Widget* {
@@ -2083,7 +2164,9 @@ void ConfigureDialog::BuildControls(int category) {
     const auto pages = input_tab->GetSubTabs();
     auto* input_tabs = input_tab->PlayerTabs();
     const int mapping = settings_page->AddSubPage(
-        category, tr("Map buttons"), tr("Click a binding, then press the button on your controller"));
+        category, tr("Map buttons"),
+        Spotlight::IsBigPictureActive() ? tr("Select a binding, then press a controller button")
+                                        : tr("Click a binding, then press the button on your controller"));
     mapping_page = mapping;
     const auto& players = Settings::values.players.GetValue();
     vibration_strength.clear();
@@ -2122,12 +2205,22 @@ void ConfigureDialog::BuildControls(int category) {
         auto* profile = pages[i]->findChild<QComboBox*>(QStringLiteral("comboProfiles"));
         auto* device = pages[i]->findChild<QComboBox*>(QStringLiteral("comboDevices"));
 
+        auto* connected = input_tab->PlayerConnected(i);
         settings_page->AddAdvancedRow(category, key("connected"), tr("Connected"), {},
-                                      SettingsPage::BindToggle(input_tab->PlayerConnected(i)));
-        settings_page->AddAdvancedRow(category, key("type"), tr("Controller type"),
-                                      tr("What the game sees"), SettingsPage::BindCombo(type));
-        settings_page->AddAdvancedRow(
-            category, key("device"), tr("Input device"), {},
+                                      SettingsPage::BindToggle(connected));
+        const auto player_row = [&](const char* name, const QString& title, const QString& detail,
+                                    QWidget* control) {
+            auto* label = settings_page->AddAdvancedRow(category, key(name), title, detail, control);
+            if (label && Spotlight::IsBigPictureActive()) {
+                auto* row = SettingsPage::RowOf(label);
+                row->setEnabled(connected->isChecked());
+                connect(connected, &QCheckBox::toggled, row, &QWidget::setEnabled);
+            }
+        };
+        player_row("type", tr("Controller type"), tr("What the game sees"),
+                   SettingsPage::BindCombo(type));
+        player_row(
+            "device", tr("Input device"), {},
             SettingsPage::BindCombo(device, {}, {}, [player = input_tab->Player(i)] {
                 emit player->RefreshInputDevices();
             }));
@@ -2138,6 +2231,7 @@ void ConfigureDialog::BuildControls(int category) {
             }
         }
         auto* profiles = new QWidget;
+        profiles->setProperty("stackBelowLabel", true);
         auto* profile_layout = new QHBoxLayout(profiles);
         profile_layout->setContentsMargins(0, 0, 0, 0);
         profile_layout->setSpacing(8);
@@ -2148,14 +2242,13 @@ void ConfigureDialog::BuildControls(int category) {
                 SettingsPage::BindButton(pages[i]->findChild<QPushButton*>(button), label));
         }
         profile_layout->addWidget(SettingsPage::BindCombo(profile, tr("None")));
-        settings_page->AddAdvancedRow(category, key("profile"), tr("Player %1 profile").arg(i + 1),
-                                      {}, profiles);
+        player_row("profile", tr("Player %1 profile").arg(i + 1), {}, profiles);
         auto* map_buttons = SettingsPage::Manage(tr("Configure"));
         connect(map_buttons, &QAbstractButton::clicked, this, [this, i, mapping, input_tabs] {
             input_tabs->setCurrentIndex(i);
             settings_page->SetCategory(mapping);
         });
-        settings_page->AddAdvancedRow(category, key("map"), tr("Map buttons"), {}, map_buttons);
+        player_row("map", tr("Map buttons"), {}, map_buttons);
 
         settings_page->AddAdvancedRow(category, key("vibration"), tr("Vibration"),
                                       tr("All players"), SettingsPage::BindToggle(vibration_group));
@@ -2179,6 +2272,7 @@ void ConfigureDialog::BuildControls(int category) {
         slider->setValue(vibration_strength[i]);
         vibration_sliders.append(slider);
         auto* strength = SettingsPage::Text(vibration_text(slider->value()), 13, 600);
+        strength->setProperty("sliderValue", true);
         strength->setMinimumWidth(44);
         strength->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         connect(slider, &QSlider::valueChanged, strength,
@@ -2189,8 +2283,8 @@ void ConfigureDialog::BuildControls(int category) {
                 });
         vibration_layout->addWidget(SettingsPage::BindSlider(slider));
         vibration_layout->addWidget(strength);
-        settings_page->AddAdvancedRow(category, key("vibration_strength"), tr("Strength"),
-                                      tr("Rumble strength for this player"), vibration);
+        player_row("vibration_strength", tr("Strength"), tr("Rumble strength for this player"),
+                   vibration);
         settings_page->AddAdvancedRow(category, key("vibration_options"), tr("Vibration options"),
                                       tr("Per-controller strength and tests"),
                                       configure(vibration_group, vibration_button));
@@ -2294,6 +2388,7 @@ void ConfigureDialog::BuildMicrophone(int category, ConfigureMicrophone* microph
     volume_layout->setSpacing(10);
     volume_layout->addWidget(SettingsPage::BindSlider(volume));
     auto* volume_value = SettingsPage::Text(tr("%1%").arg(volume->value()), 13, 600);
+    volume_value->setProperty("sliderValue", true);
     volume_value->setMinimumWidth(44);
     volume_value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     connect(volume, &QSlider::valueChanged, volume_value,
@@ -2413,7 +2508,7 @@ QString ConfigureDialog::GameFolderSummary() const {
 }
 
 void ConfigureDialog::AddGameFolder() {
-    const QString path = QFileDialog::getExistingDirectory(this, tr("Select game folder"));
+    const QString path = QtCommon::FilePicker::GetExistingDirectory(this, tr("Select game folder"));
     const UISettings::GameDir dir{path.toStdString(), false, true};
     if (!path.isEmpty() && !game_dirs.contains(dir)) {
         game_dirs.append(dir);
@@ -2451,6 +2546,9 @@ bool ConfigureDialog::OpenGetStarted(int controls, const QList<PresetCard*>& pre
                                          input_tab->PlayerConnected(0)->isChecked(),
                                      .presets = presets,
                                  });
+    if (isFullScreen()) {
+        ConfigurationShared::FitSettingsToScreen(&wizard);
+    }
     wizard.exec();
     if (wizard.MapButtonsRequested()) {
         settings_page->SetCategory(controls);

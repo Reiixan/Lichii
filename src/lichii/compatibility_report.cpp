@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "compatibility_report.h"
+#include "lichii/game_dialog_layout.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
@@ -70,7 +71,8 @@ QLabel* FieldLabel(const QString& text, QWidget* parent, int size = 12) {
 
 QLabel* Secondary(const QString& text, QWidget* parent) {
     auto* label = new QLabel(text, parent);
-    label->setFont(Spotlight::Font(13, 400));
+    const Spotlight::GameDialogLayout metrics(parent);
+    label->setFont(Spotlight::Font(metrics.active ? metrics.Text() : 13, 400));
     label->setWordWrap(true);
     Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
     return label;
@@ -160,34 +162,55 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     SetSubtitle(tr("Share your experience with the latest completed session. Review the report "
                    "before submitting."));
     SetIcon(u"clipboard-text", Spotlight::Color::Accent());
-    resize(982, 640);
+    const Spotlight::GameDialogLayout metrics(this);
+    if (metrics.active) {
+        SetBigPictureCardWidth(metrics.width);
+        SetSubtitle({});
+    } else {
+        resize(982, 640);
+    }
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(12);
+    layout->setSpacing(metrics.active ? metrics.Gap() : 12);
     auto* body = new QHBoxLayout;
-    body->setSpacing(16);
-    layout->addLayout(body, 1);
+    if (metrics.active) {
+        auto* content = new QWidget(this);
+        body->setDirection(QBoxLayout::TopToBottom);
+        body->setContentsMargins(0, 0, 0, 0);
+        body->setSpacing(metrics.Gap());
+        content->setLayout(body);
+        layout->addWidget(new Spotlight::GameDialogScroll(content, metrics), 1);
+    } else {
+        body->setSpacing(16);
+        layout->addLayout(body, 1);
+    }
 
     auto* catalog = new QWidget(this);
     catalog->setObjectName(QStringLiteral("catalogCard"));
     catalog->setAttribute(Qt::WA_StyledBackground);
-    catalog->setStyleSheet(Card(catalog->objectName()));
-    catalog->setFixedWidth(320);
+    if (!metrics.active) {
+        catalog->setStyleSheet(Card(catalog->objectName()));
+        catalog->setFixedWidth(320);
+    }
     auto* catalog_layout = new QVBoxLayout(catalog);
-    catalog_layout->setContentsMargins(14, 14, 14, 14);
+    const int inset = metrics.active ? 0 : 14;
+    catalog_layout->setContentsMargins(inset, inset, inset, inset);
     catalog_layout->setSpacing(9);
-    auto* catalog_title = new QLabel(tr("Catalog game"), catalog);
-    catalog_title->setFont(Spotlight::Font(15, 600));
     auto* query_group = new QVBoxLayout;
     query_group->setSpacing(8);
-    query_group->addWidget(catalog_title);
-    query_group->addWidget(FieldLabel(tr("Game title to search"), catalog, 13));
+    if (!metrics.active) {
+        auto* catalog_title = new QLabel(tr("Catalog game"), catalog);
+        catalog_title->setFont(Spotlight::Font(15, 600));
+        query_group->addWidget(catalog_title);
+        query_group->addWidget(FieldLabel(tr("Game title to search"), catalog, 13));
+    }
     query = new QLineEdit(session.title, catalog);
     query->setObjectName(QStringLiteral("catalogQuery"));
     query->setMaxLength(150);
     query->setPlaceholderText(tr("Game title to search"));
-    query->setFixedHeight(36);
-    query->setFont(Spotlight::Font(14, 500));
+    query->setFixedHeight(metrics.active ? metrics.FieldHeight() : 36);
+    query->setFont(Spotlight::Font(metrics.Text(), 500));
+    metrics.StyleField(query);
     query->addAction(Spotlight::Icon(QStringLiteral("magnifying-glass"),
                                      Spotlight::Color::TextSecondary(), 16),
                      QLineEdit::LeadingPosition);
@@ -200,22 +223,33 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
                           QIcon::Disabled);
     search = new QPushButton(search_icon, tr("Search catalog"), catalog);
     search->setObjectName(QStringLiteral("search"));
-    search->setProperty("kind", QStringLiteral("primary"));
+    if (metrics.active) {
+        search->setIcon(Spotlight::Icon(u"magnifying-glass", Spotlight::Color::Text(), 16));
+        search->setProperty("kind", QStringLiteral("outlined"));
+    } else {
+        search->setProperty("kind", QStringLiteral("primary"));
+    }
     auto* search_row = new QHBoxLayout;
     search_row->addWidget(search);
-    search_row->addStretch(1);
-    catalog_layout->addLayout(search_row);
+    if (!metrics.active) {
+        search_row->addStretch(1);
+        catalog_layout->addLayout(search_row);
+    }
     catalog_layout->addWidget(Secondary(
         tr("Search sends only this text to lichii.zortos.me, not your local title ID or files."),
         catalog));
-    auto* divider_row = new QHBoxLayout;
-    divider_row->setContentsMargins(18, 0, 18, 0);
-    divider_row->addWidget(Divider(catalog));
-    catalog_layout->addLayout(divider_row);
+    if (metrics.active) {
+        catalog_layout->addLayout(search_row);
+    } else {
+        auto* divider_row = new QHBoxLayout;
+        divider_row->setContentsMargins(18, 0, 18, 0);
+        divider_row->addWidget(Divider(catalog));
+        catalog_layout->addLayout(divider_row);
+    }
     games = new QComboBox(catalog);
     games->setObjectName(QStringLiteral("catalogResults"));
     games->setPlaceholderText(tr("Catalog results"));
-    games->setFont(Spotlight::Font(13, 600));
+    games->setFont(Spotlight::Font(metrics.active ? metrics.Text() : 13, 600));
     catalog_layout->addWidget(games);
     previous = new QPushButton(
         Spotlight::Icon(QStringLiteral("caret-left"), Spotlight::Color::Text(), 14), tr("Previous"),
@@ -239,7 +273,16 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     Spotlight::SetTextColor(page_label, Spotlight::Color::TextSecondary());
     auto* confirm_row = new QHBoxLayout;
     confirm_row->setSpacing(12);
-    confirm_row->addWidget(confirm);
+    if (metrics.active) {
+        search_row->addWidget(confirm);
+        if (!metrics.phone) {
+            search_row->addStretch();
+        }
+        games->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        metrics.StyleField(games);
+    } else {
+        confirm_row->addWidget(confirm);
+    }
     confirm_row->addWidget(page_label);
     confirm_row->addStretch(1);
     catalog_layout->addLayout(confirm_row);
@@ -255,33 +298,39 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     for (auto* button : {search, previous, next, confirm}) {
         button->setMinimumHeight(34);
         button->setFont(Spotlight::Font(12, 600));
+        metrics.StyleButton(button, false);
     }
     body->addWidget(catalog, 0, Qt::AlignTop);
 
     auto* report = new QVBoxLayout;
-    report->setSpacing(10);
-    auto* page_track = new QWidget(this);
-    page_track->setObjectName(QStringLiteral("pageTrack"));
-    page_track->setAttribute(Qt::WA_StyledBackground);
-    page_track->setStyleSheet(QStringLiteral(
-        "#pageTrack { background-color: rgba(255, 255, 255, 15); border-radius: 19px; }"));
-    auto* track_layout = new QHBoxLayout(page_track);
-    track_layout->setContentsMargins(3, 3, 3, 3);
-    pages = new QTabBar(page_track);
-    pages->setExpanding(false);
-    pages->setDrawBase(false);
-    pages->setDocumentMode(true);
-    pages->setFont(Spotlight::Font(13, 500));
-    pages->setStyleSheet(QStringLiteral(
-        "QTabBar { background: transparent; }"
-        "QTabBar::tab { background: transparent; color: #ffffff; border: 0; border-radius: 16px; "
-        "height: 32px; padding: 0 14px; margin: 0 1px 0 1px; }"
-        "QTabBar::tab:hover { background-color: rgba(255, 255, 255, 20); }"
-        "QTabBar::tab:selected { background-color: #ffffff; color: #14151b; font-weight: 600; }"));
-    track_layout->addWidget(pages);
+    report->setSpacing(metrics.active ? metrics.Gap() : 10);
     auto* page_row = new QHBoxLayout;
-    page_row->addWidget(page_track);
-    page_row->addStretch(1);
+    QTabBar* page_bar = nullptr;
+    if (!metrics.active) {
+        auto* page_track = new QWidget(this);
+        page_track->setObjectName(QStringLiteral("pageTrack"));
+        page_track->setAttribute(Qt::WA_StyledBackground);
+        page_track->setStyleSheet(QStringLiteral(
+            "#pageTrack { background-color: rgba(255, 255, 255, 15); border-radius: 19px; }"));
+        auto* track_layout = new QHBoxLayout(page_track);
+        track_layout->setContentsMargins(3, 3, 3, 3);
+        page_bar = new QTabBar(page_track);
+        pages = page_bar;
+        page_bar->setExpanding(false);
+        page_bar->setDrawBase(false);
+        page_bar->setDocumentMode(true);
+        page_bar->setFont(Spotlight::Font(13, 500));
+        page_bar->setStyleSheet(
+            QStringLiteral("QTabBar { background: transparent; }"
+                           "QTabBar::tab { background: transparent; color: #ffffff; border: 0; "
+                           "border-radius: 16px; "
+                           "height: 32px; padding: 0 14px; margin: 0 1px 0 1px; }"
+                           "QTabBar::tab:hover { background-color: rgba(255, 255, 255, 20); }"
+                           "QTabBar::tab:selected { background-color: #ffffff; color: #14151b; "
+                           "font-weight: 600; }"));
+        track_layout->addWidget(page_bar);
+        page_row->addWidget(page_track);
+    }
     report->addLayout(page_row);
     tabs = new QTabWidget(this);
     tabs->tabBar()->hide();
@@ -290,28 +339,44 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     report->addWidget(tabs, 1);
     body->addLayout(report, 1);
 
-    const auto add_page = [this](const QString& title) {
+    const auto add_page = [this, &metrics](const QString& title) {
         auto* content = new QWidget;
         auto* grid = new QGridLayout(content);
         grid->setContentsMargins(0, 0, 4, 0);
-        grid->setHorizontalSpacing(12);
-        grid->setVerticalSpacing(10);
+        grid->setHorizontalSpacing(metrics.active ? metrics.Gap() : 12);
+        grid->setVerticalSpacing(metrics.active ? metrics.Gap() : 10);
         grid->setColumnStretch(0, 1);
         grid->setColumnStretch(1, 1);
+        if (metrics.active) {
+            tabs->addTab(content, title);
+            return grid;
+        }
         auto* scroll = new QScrollArea(this);
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         scroll->setWidget(content);
         tabs->addTab(scroll, title);
-        pages->addTab(title);
         return grid;
     };
-    const auto place = [](QGridLayout* grid, QWidget* field, const QString& label, int row,
-                          int column, int span) {
+    const auto place = [&metrics](QGridLayout* grid, QWidget* field, const QString& label, int row,
+                                  int column, int span) {
         auto* cell = new QVBoxLayout;
         cell->setSpacing(4);
         auto* caption = FieldLabel(label, field->parentWidget());
+        if (metrics.active) {
+            caption->setWordWrap(true);
+            caption->setFont(Spotlight::Font(metrics.Px(20, metrics.phone ? 14 : 13), 600));
+            Spotlight::SetTextColor(caption, Spotlight::Color::Text());
+            field->setMinimumWidth(1);
+            field->setFont(Spotlight::Font(metrics.Text(), 500));
+            if (auto* edit = qobject_cast<QPlainTextEdit*>(field)) {
+                edit->setFixedHeight(metrics.Px(100, 76));
+                edit->setTabChangesFocus(true);
+            } else {
+                metrics.StyleField(field);
+            }
+        }
         caption->setBuddy(field);
         cell->addWidget(caption);
         cell->addWidget(field);
@@ -371,14 +436,12 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
          Known(session.game_version));
     line(setup, QStringLiteral("cpu"), tr("CPU"), 2, 0, 1, Known(session.cpu));
     line(setup, QStringLiteral("gpu"), tr("GPU"), 2, 1, 1, Known(session.gpu));
-    line(setup, QStringLiteral("driver"), tr("GPU driver / OpenGL version"), 3, 0, 1,
-         Known(session.driver));
+    line(setup, QStringLiteral("driver"), tr("GPU driver"), 3, 0, 1, Known(session.driver));
     line(setup, QStringLiteral("os"), tr("Operating system"), 3, 1, 1, Known(session.os));
     line(setup, QStringLiteral("ram"), tr("RAM (optional)"), 4, 0, 1, session.ram);
     graphics_api = new QComboBox(this);
     graphics_api->setObjectName(QStringLiteral("graphicsApi"));
-    graphics_api->addItems(
-        {QStringLiteral("Unknown"), QStringLiteral("Vulkan"), QStringLiteral("OpenGL")});
+    graphics_api->addItems({QStringLiteral("Unknown"), QStringLiteral("Vulkan")});
     graphics_api->setCurrentText(Known(session.graphics_api));
     choice(graphics_api);
     place(setup, graphics_api, tr("Graphics API"), 4, 1, 1);
@@ -392,23 +455,26 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     preview->setObjectName(QStringLiteral("preview"));
     preview->setReadOnly(true);
     QFont preview_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    preview_font.setPixelSize(11);
+    preview_font.setPixelSize(metrics.active ? metrics.Text() : 11);
     preview->setFont(preview_font);
     preview->setStyleSheet(QStringLiteral(
         "QPlainTextEdit#preview { background-color: rgba(255, 255, 255, 13); "
         "border: 1px solid rgba(255, 255, 255, 20); border-radius: 16px; padding: 8px 6px; "
         "color: rgba(255, 255, 255, 184); }"));
-    tabs->addTab(preview, tr("Public preview"));
-    pages->addTab(tr("Public preview"));
-    connect(pages, &QTabBar::currentChanged, tabs, &QTabWidget::setCurrentIndex);
-    connect(tabs, &QTabWidget::currentChanged, pages, &QTabBar::setCurrentIndex);
-
     auto* consents = new QVBoxLayout;
     consents->setSpacing(8);
-    consents->addWidget(
-        Secondary(tr("All preview fields will be public. Logs, files, local title IDs and play "
-                     "history are not sent. The server uses your IP address for rate limiting."),
-                  this));
+    const QString privacy =
+        tr("All preview fields will be public. Logs, files, local title IDs and play "
+           "history are not sent. The server uses your IP address for rate limiting.");
+    if (metrics.active) {
+        auto* warning = new Spotlight::Notice(this);
+        warning->SetTone(Spotlight::Notice::Tone::Warning);
+        warning->setText(privacy);
+        warning->setFont(Spotlight::Font(metrics.Text(), 400));
+        consents->addWidget(warning);
+    } else {
+        consents->addWidget(Secondary(privacy, this));
+    }
     public_consent = new QCheckBox(tr("I understand my name, optional X handle, report text, "
                                       "hardware and settings will be public."),
                                    this);
@@ -418,16 +484,56 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     public_consent->setObjectName(QStringLiteral("publicConsent"));
     safe_files_consent->setObjectName(QStringLiteral("safeFilesConsent"));
     for (auto* consent : {public_consent, safe_files_consent}) {
-        consent->setFont(Spotlight::Font(14, 500));
+        consent->setFont(Spotlight::Font(metrics.Text(), 500));
+        if (metrics.active) {
+            metrics.WrapCheck(consent);
+        }
         consents->addWidget(consent);
     }
-    layout->addLayout(consents);
+    if (metrics.active) {
+        auto* preview_page = new QWidget;
+        auto* preview_layout = new QVBoxLayout(preview_page);
+        preview_layout->setContentsMargins(0, 0, 0, 0);
+        preview_layout->setSpacing(metrics.Gap());
+        preview->setMinimumHeight(metrics.Px(220, 160));
+        preview_layout->addLayout(consents);
+        preview_layout->addWidget(preview);
+        tabs->addTab(preview_page, tr("Public preview"));
+        auto* segments = new Spotlight::SegmentedControl(
+            {tr("Experience"), metrics.phone ? tr("System") : tr("System and settings"),
+             metrics.phone ? tr("Preview") : tr("Public preview")},
+            Spotlight::SegmentedControl::Kind::Light, metrics.Px(54, 34), this);
+        pages = segments;
+        page_row->addWidget(segments);
+        connect(segments, &Spotlight::SegmentedControl::CurrentChanged, tabs,
+                &QTabWidget::setCurrentIndex);
+        const auto switch_page = [this, segments](int index) {
+            segments->SetCurrentIndex(index);
+            setWindowTitle(tr("Submit compatibility report · %1").arg(tabs->tabText(index)));
+            for (int i = 0; i < tabs->count(); ++i) {
+                tabs->widget(i)->setSizePolicy(QSizePolicy::Preferred, i == index
+                                                                           ? QSizePolicy::Minimum
+                                                                           : QSizePolicy::Ignored);
+            }
+            tabs->updateGeometry();
+        };
+        connect(tabs, &QTabWidget::currentChanged, this, switch_page);
+        switch_page(0);
+    } else {
+        tabs->addTab(preview, tr("Public preview"));
+        for (int i = 0; i < tabs->count(); ++i) {
+            page_bar->addTab(tabs->tabText(i));
+        }
+        connect(page_bar, &QTabBar::currentChanged, tabs, &QTabWidget::setCurrentIndex);
+        connect(tabs, &QTabWidget::currentChanged, page_bar, &QTabBar::setCurrentIndex);
+        layout->addLayout(consents);
+    }
+    page_row->addStretch(1);
     status = new Spotlight::Notice(this);
     status->setObjectName(QStringLiteral("status"));
     status->hide();
     layout->addWidget(status);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
-    submit = buttons->addButton(tr("Submit report"), QDialogButtonBox::AcceptRole);
+    submit = new QPushButton(tr("Submit report"), this);
     submit->setProperty("kind", QStringLiteral("primary"));
     clear = new QPushButton(tr("Clear draft"), this);
     clear->setProperty("kind", QStringLiteral("ghost"));
@@ -435,14 +541,41 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     clear->setObjectName(QStringLiteral("clear"));
     auto* button_row = new QHBoxLayout;
     button_row->setContentsMargins(0, 6, 0, 0);
-    button_row->addWidget(clear);
-    button_row->addWidget(buttons, 1);
-    layout->addLayout(button_row);
+    button_row->addWidget(clear, metrics.phone ? 1 : 0);
+    if (metrics.active) {
+        clear->setProperty("kind", QStringLiteral("outlined"));
+        auto* cancel = new QPushButton(tr("Cancel"), this);
+        if (!metrics.phone) {
+            button_row->addStretch();
+        }
+        button_row->addWidget(cancel, metrics.phone ? 1 : 0);
+        layout->addLayout(button_row);
+        if (metrics.phone) {
+            layout->addWidget(submit);
+        } else {
+            button_row->addWidget(submit);
+        }
+        metrics.StyleButton(clear, true);
+        metrics.StyleButton(submit, true);
+        metrics.StyleButton(cancel, true);
+        connect(cancel, &QPushButton::clicked, this, &Dialog::reject);
+    } else {
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
+        buttons->addButton(submit, QDialogButtonBox::AcceptRole);
+        connect(buttons, &QDialogButtonBox::rejected, this, &Dialog::reject);
+        button_row->addWidget(buttons, 1);
+        layout->addLayout(button_row);
+    }
+    if (metrics.active) {
+        for (auto* notice : {status, catalog_status, match}) {
+            notice->setFont(Spotlight::Font(metrics.Text(), 400));
+        }
+        query->setFocus(Qt::TabFocusReason);
+    }
     for (auto* button : findChildren<QPushButton*>()) {
         button->setAutoDefault(false);
         button->setDefault(false);
     }
-    connect(buttons, &QDialogButtonBox::rejected, this, &Dialog::reject);
     connect(search, &QPushButton::clicked, this, [this] {
         page = 1;
         Search();
@@ -618,6 +751,13 @@ void Dialog::Refresh() {
     query->setEnabled(editing || searching);
     search->setEnabled(editing && !cooling_down);
     games->setEnabled(editing && games->count() > 0);
+    if (Spotlight::IsBigPictureActive()) {
+        games->setVisible(games->count() > 0);
+        previous->setVisible(page_count > 1);
+        next->setVisible(page_count > 1);
+        page_label->setVisible(page_count > 1);
+        match->setVisible(confirmed_game != 0);
+    }
     confirm->setEnabled(editing && games->currentIndex() >= 0);
     previous->setEnabled(editing && page > 1 && !cooling_down);
     next->setEnabled(editing && page < page_count && !cooling_down);

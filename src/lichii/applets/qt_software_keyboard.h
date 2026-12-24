@@ -29,6 +29,7 @@ class QtSoftwareKeyboardDialog;
 }
 
 class MainWindow;
+enum class ControllerNavAction;
 
 class QtSoftwareKeyboardDialog final : public QDialog {
     Q_OBJECT
@@ -51,6 +52,7 @@ public:
     void InlineTextChanged(Core::Frontend::InlineTextParameters text_parameters);
 
     void ExitKeyboard();
+    void HandleControllerAction(ControllerNavAction action);
 
 signals:
     void SubmitNormalText(Service::AM::Frontend::SwkbdResult result, std::u16string submitted_text,
@@ -174,6 +176,7 @@ private:
      * @param direction The direction to move.
      */
     void MoveButtonDirection(Direction direction);
+    void HighlightCurrentButton();
 
     /**
      * Moves the text cursor in a certain direction.
@@ -213,6 +216,7 @@ private:
 
     // Contains a set of all buttons used in keyboard_buttons and numberpad_buttons.
     std::array<QPushButton*, 112> all_buttons;
+    QPushButton* highlighted_button{};
 
     std::size_t row{0};
     std::size_t column{0};

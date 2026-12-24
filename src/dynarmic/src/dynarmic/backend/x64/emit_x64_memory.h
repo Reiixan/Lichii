@@ -18,6 +18,7 @@
 #include "dynarmic/common/spin_lock_x64.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/ir/acc_type.h"
+#include "dynarmic/ir/basic_block.h"
 
 namespace Dynarmic::Backend::X64 {
 
@@ -269,8 +270,25 @@ inline Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak
     return EmitFastmemVAddr(code, ctx, &abort, vaddr, require_abort_handling, tmp);
 }
 
+/// A scalar FP load (LDR/LDP S or D): the zero-extension to the vector register that follows it is
+/// its only use, so it can load straight into an XMM register, which zeroes the rest.
+template<std::size_t bitsize, typename EmitContext>
+bool LoadsScalarFP(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    if constexpr (bitsize == 32 || bitsize == 64) {
+        if (!code.fp_memory_in_xmm || inst->UseCount() != 1 || inst->GetArg(2).GetAccType() != IR::AccType::VEC) {
+            return false;
+        }
+        const auto next = std::next(IR::Block::iterator{*inst});
+        return next != ctx.block.instructions.end() &&
+               next->GetOpcode() == (bitsize == 32 ? IR::Opcode::ZeroExtendWordToLong : IR::Opcode::ZeroExtendLongToQuad) &&
+               !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
+    } else {
+        return false;
+    }
+}
+
 template<std::size_t bitsize>
-const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered) {
+const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered, bool to_xmm = bitsize == 128) {
     // An x86 load is already ordered before later loads and stores (acquire), and ordered stores
     // are xchg, which drains the store buffer: an ordered or exclusive load of up to 64 bits is a
     // plain mov (from Lichii #161). A locked xadd took the cache line exclusively on every core
@@ -303,10 +321,18 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
         code.movzx(Xbyak::Reg64(value_idx).cvt32(), word[addr]);
         break;
     case 32:
-        code.mov(Xbyak::Reg64(value_idx).cvt32(), dword[addr]);
+        if (to_xmm) {
+            code.movss(Xbyak::Xmm(value_idx), dword[addr]);
+        } else {
+            code.mov(Xbyak::Reg64(value_idx).cvt32(), dword[addr]);
+        }
         break;
     case 64:
-        code.mov(Xbyak::Reg64(value_idx), qword[addr]);
+        if (to_xmm) {
+            code.movsd(Xbyak::Xmm(value_idx), qword[addr]);
+        } else {
+            code.mov(Xbyak::Reg64(value_idx), qword[addr]);
+        }
         break;
     case 128:
         code.movups(Xbyak::Xmm(value_idx), xword[addr]);
@@ -318,7 +344,7 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
 }
 
 template<std::size_t bitsize>
-const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int value_idx, bool ordered) {
+const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int value_idx, bool ordered, bool from_xmm = bitsize == 128) {
     if (ordered) {
         if constexpr (bitsize == 128) {
             code.xor_(eax, eax);
@@ -370,10 +396,18 @@ const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int
             code.mov(word[addr], Xbyak::Reg64(value_idx).cvt16());
             break;
         case 32:
-            code.mov(dword[addr], Xbyak::Reg64(value_idx).cvt32());
+            if (from_xmm) {
+                code.movss(dword[addr], Xbyak::Xmm(value_idx));
+            } else {
+                code.mov(dword[addr], Xbyak::Reg64(value_idx).cvt32());
+            }
             break;
         case 64:
-            code.mov(qword[addr], Xbyak::Reg64(value_idx));
+            if (from_xmm) {
+                code.movsd(qword[addr], Xbyak::Xmm(value_idx));
+            } else {
+                code.mov(qword[addr], Xbyak::Reg64(value_idx));
+            }
             break;
         case 128:
             code.movups(xword[addr], Xbyak::Xmm(value_idx));

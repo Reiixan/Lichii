@@ -63,14 +63,15 @@ These options control executables and build flavors.
 - `ENABLE_UPDATE_CHECKER` (OFF) Enable update checking functionality
   - `LICHII_BUILD_TAG` (empty) Published `build-N` tag. Builds without it never check for updates.
   - `LICHII_BUILD_PLATFORM` (empty) Release asset platform and variant, such as `linux-x86_64-pgo`. CI sets this from its build matrix.
+- `LICHII_BUG_REPORT_URL` (empty) Server that **Report a Bug** sends to, such as `https://bugs.example.org`. Empty builds only save the ZIP on the PC. Only `https` addresses count, and `http://127.0.0.1` for tests. See [bug-bundle.md](nx2/bug-bundle.md#sending)
 - `LICHII_DISABLE_LLVM` (OFF) Do not attempt to link to the LLVM demangler
   - Really only useful for CI or distribution builds
 
 **Desktop only**:
 
 - `LICHII_CMD` (ON) Compile the SDL-based frontend (eden-cli)
-- `LICHII_ROOM` (OFF) Compile dedicated room functionality into the main executable
-- `LICHII_ROOM_STANDALONE` (OFF) Compile a separate executable for room functionality
+- `LICHII_ROOM` (ON) Compile dedicated room functionality into the main executable
+- `LICHII_ROOM_STANDALONE` (ON) Compile a separate executable for room functionality
 - `LICHII_STATIC_ROOM` (OFF) Compile the room executable *only* as a static, portable executable
   - This is only usable on Alpine Linux.
 
@@ -79,9 +80,6 @@ These options control executables and build flavors.
 The following options are desktop only.
 
 - `ENABLE_LIBUSB` (ON) Enable the use of the libusb input backend (HIGHLY RECOMMENDED)
-- `ENABLE_OPENGL` (ON) Enable the OpenGL graphics backend
-  - Unavailable on Windows/ARM64 and on Android
-  - You probably shouldn't turn this off.
 
 ### Qt
 
@@ -91,19 +89,8 @@ Also desktop-only, but apply strictly to Qt
 - `ENABLE_QT_TRANSLATION` (OFF) Enable translations for the Qt frontend. Release builds turn it on; it needs Qt Linguist Tools (`lrelease`)
 - `LICHII_USE_BUNDLED_QT` (ON for MSVC) Download bundled Qt binaries
   - Not recommended on Linux. For Windows and macOS, the provided build is statically linked.
-- `LICHII_QT_MIRROR` (string) What mirror to use for downloading the bundled Qt libraries
 - `LICHII_USE_QT_MULTIMEDIA` (OFF) Use QtMultimedia for camera support
 - `LICHII_USE_QT_WEB_ENGINE` (OFF) Use QtWebEngine for web applet implementation (requires the huge QtWebEngine dependency; not recommended)
 - `USE_DISCORD_PRESENCE` (OFF) Enables Discord Rich Presence (Qt frontend only)
 
-### Retired Options
-
-The following options were a part of Eden at one point, but have since been retired.
-
-- `ENABLE_OPENSSL` - MbedTLS was fully replaced with OpenSSL in [#3606](https://git.eden-emu.dev/eden-emu/eden/pulls/3606), because OpenSSL straight-up performs better.
-- `ENABLE_SDL2` - While technically possible to *not* use SDL2 on desktop, this is **NOT** a supported configuration under any means, and adding this matrix to our build system was not worth the effort.
-- `LICHII_USE_CPM` - This option once had a purpose, but that purpose has long since passed us by. *All* builds use CPMUtil to manage dependencies now.
-  - If you want to *force* the usage of system dependencies, use `-DCPMUTIL_FORCE_SYSTEM=ON`.
-- `LICHII_USE_EXTERNAL_SDL` - This is now handled automatically. It was included even after CPM for purposes that have not applied for a very long time.
-
-See `src/dynarmic/CMakeLists.txt` for additional options--usually, these don't need changed
+All builds use CPMUtil for dependency management; pass `-DCPMUTIL_FORCE_SYSTEM=ON` to force system packages. See `src/dynarmic/CMakeLists.txt` for additional options--usually, these don't need changed.

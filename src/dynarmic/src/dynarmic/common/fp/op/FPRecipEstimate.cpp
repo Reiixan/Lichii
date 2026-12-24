@@ -25,6 +25,19 @@ namespace Dynarmic::FP {
 
 template<typename FPT>
 FPT FPRecipEstimate(FPT op, FPCR fpcr, FPSR& fpsr) {
+    // For a normal input with a normal estimate, only the top eight fraction bits
+    // select the lookup table entry. No FPCR mode affects the result or raises a flag.
+    using Info = FPInfo<FPT>;
+    constexpr auto width = Info::explicit_mantissa_width;
+    constexpr auto bias = Info::exponent_bias;
+    const int exponent = static_cast<int>((op & Info::exponent_mask) >> width);
+    if (exponent > 0 && exponent < 2 * bias - 1) {
+        const u64 index = 256 | ((op & Info::mantissa_mask) >> (width - 8));
+        const FPT fraction = FPT(Common::RecipEstimate(index)) << (width - 8);
+        const FPT result_exp = FPT(2 * bias - 1 - exponent) << width;
+        return FPT((op & Info::sign_mask) | result_exp | fraction);
+    }
+
     FPType type;
     bool sign;
     FPUnpacked value;

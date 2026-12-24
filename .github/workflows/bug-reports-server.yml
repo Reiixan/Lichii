@@ -1,0 +1,56 @@
+name: bug-reports-server
+
+on:
+  pull_request:
+    paths: ['tools/bug-reports-server/**', '.github/workflows/bug-reports-server.yml']
+  push:
+    branches: [nx2]
+    paths: ['tools/bug-reports-server/**', '.github/workflows/bug-reports-server.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bug-reports-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Bug report server tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tools/bug-reports-server
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/bug-reports-server/go.mod
+          cache: false
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./...
+      - run: docker build .
+
+  browser:
+    name: Bug report dashboard tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tools/bug-reports-server/webtest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/bug-reports-server/go.mod
+          cache: false
+      # The runner image has Node and Chrome.
+      - run: npm ci
+      - run: npm test

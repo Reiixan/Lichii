@@ -195,7 +195,10 @@ void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel) {
         bytes.Put(compute.regs);
         bytes.Put(compute.launch_description);
         bytes.Put(compute.native_registers);
-        bytes.Put(static_cast<u32>(compute.native_compute_uploaded ? 1 : 0));
+        // Bit 2 marks split flags: bit 0 = compute code uploaded, bit 1 = compute positions bound.
+        const u32 uploaded_flags = 4U | (compute.native_compute_uploaded ? 1U : 0U) |
+                                   (compute.native_compute_positions_bound ? 2U : 0U);
+        bytes.Put(uploaded_flags);
         bytes.Put(compute.native_bind_pointer);
         Emit(writer, StateKind::KeplerCompute, id, bytes);
     }
@@ -292,6 +295,8 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         } else if (!cursor.Get(pusher.dma_registers) ||
                    !cursor.Get(pusher.inline_to_memory_registers)) {
             return false;
+        } else {
+            Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(pusher.dma_registers);
         }
         if (!cursor.Get(pusher.puller.regs) || !cursor.Get(pusher.puller.bound_engines) ||
             !cursor.Done()) {
@@ -329,11 +334,18 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
             !cursor.Get(compute.native_bind_pointer) || !cursor.Done()) {
             return false;
         }
-        compute.native_compute_uploaded = uploaded != 0;
+        if ((uploaded & 4U) != 0) {
+            compute.native_compute_uploaded = (uploaded & 1U) != 0;
+            compute.native_compute_positions_bound = (uploaded & 2U) != 0;
+        } else {
+            // Legacy trace format encoded both states in a single boolean flag.
+            compute.native_compute_uploaded = uploaded != 0;
+            compute.native_compute_positions_bound = uploaded != 0;
+        }
         if (auto* context = compute.native_context) {
             compute.native_macro =
                 compute.native_compute_uploaded ? &context->compute_engine : &context->engine;
-            compute.native_macro_positions = compute.native_compute_uploaded
+            compute.native_macro_positions = compute.native_compute_positions_bound
                                                  ? std::span<u32>{context->compute_positions}
                                                  : std::span<u32>{context->positions};
         }
@@ -367,7 +379,12 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
     case StateKind::Fermi2D:
         return GetRegs(cursor, channel->payload->fermi_2d.regs);
     case StateKind::MaxwellDMA:
-        return GetRegs(cursor, channel->payload->maxwell_dma.regs);
+        if (!GetRegs(cursor, channel->payload->maxwell_dma.regs)) {
+            return false;
+        }
+        Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(
+            channel->payload->maxwell_dma.regs.reg_array);
+        return true;
     case StateKind::KeplerMemory:
         return GetRegs(cursor, channel->payload->kepler_memory.regs);
     case StateKind::MacroContext: {

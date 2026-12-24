@@ -89,6 +89,9 @@ jobs:
       - name: Test macOS DMG creation retries against a fake hdiutil
         run: python3 -B tools/ci/test_create_dmg.py
 
+      - name: Test crash address lookup and the symbols archive
+        run: python3 -B tools/nx2/test_symbolize.py
+
       - name: Restore apt packages
         id: apt-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
@@ -230,7 +233,7 @@ jobs:
             -DVulkanHeaders_FORCE_BUNDLED=ON \
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=ON \
-            -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_DISCORD_PRESENCE=ON \
             -DUSE_FASTER_LINKER=ON \
             -DUSE_CCACHE=ON
 
@@ -364,7 +367,6 @@ jobs:
             -DBUILD_TESTING=ON \
             -DLICHII_TESTS=ON \
             -DENABLE_QT=OFF \
-            -DENABLE_OPENGL=OFF \
             -DLICHII_CMD=OFF \
             -DLICHII_ROOM=OFF \
             -DLICHII_ROOM_STANDALONE=OFF \
@@ -616,7 +618,7 @@ jobs:
             -DLICHII_USE_BUNDLED_QT=OFF \
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
-            -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_DISCORD_PRESENCE=ON \
             -DUSE_CCACHE=ON
 
       - name: Export CMake feature probes

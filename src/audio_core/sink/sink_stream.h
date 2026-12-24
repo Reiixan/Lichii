@@ -16,6 +16,7 @@
 #include "audio_core/common/common.h"
 #include "common/bounded_threadsafe_queue.h"
 #include "common/common_types.h"
+#include "common/nx2_activity.h"
 #include "common/polyfill_thread.h"
 #include "common/ring_buffer.h"
 #include "common/thread.h"
@@ -275,6 +276,16 @@ protected:
     std::string name{};
 
 private:
+    enum ActivityCounter : size_t { Callbacks, Frames, MissingFrames, Queued };
+    /// What a bug report says about this stream
+    Common::Nx2Activity::Meter activity{
+        "audio stream",
+        type == StreamType::Render ? "render"
+        : type == StreamType::Out  ? "out"
+        : type == StreamType::In   ? "in"
+                                   : "sysmix",
+        {"callbacks", "frames asked for", "frames missing", "buffers queued"}};
+
     u32 PlaybackQueueLimit(u32 minimum_blocks, u32 extra_blocks) const;
 
     /// Ring buffer of the samples waiting to be played or consumed

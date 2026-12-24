@@ -3,7 +3,6 @@
 package io.github.zortos293.lichii.utils
 
 import android.net.Uri
-import androidx.documentfile.provider.DocumentFile
 import java.io.File
 import java.util.*
 import io.github.zortos293.lichii.model.MinimalDocumentFile
@@ -105,22 +104,6 @@ class DocumentsTree {
             uri = document.uri
             isDirectory = document.isDirectory
             loaded = !isDirectory
-        }
-
-        private constructor(document: DocumentFile, isCreateDir: Boolean) {
-            name = document.name
-            uri = document.uri
-            isDirectory = isCreateDir
-            loaded = true
-        }
-
-        private fun rename(name: String) {
-            if (parent == null) {
-                return
-            }
-            parent!!.children.remove(this.name)
-            this.name = name
-            parent!!.children[name] = this
         }
     }
 

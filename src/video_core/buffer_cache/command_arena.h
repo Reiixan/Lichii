@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -121,6 +122,9 @@ private:
 class ArenaClock {
 public:
     static constexpr u64 Window = 4096;
+    /// Ticks whose first stamp is kept. A tick can take more than Window stamps (thousands of
+    /// draws in one submission), and then every older stamp looked unfinished.
+    static constexpr u64 EdgeWindow = 4096;
 
     /// The stamp of the commands recorded now, played at the next Map.
     [[nodiscard]] u64 Now() const noexcept {
@@ -138,7 +142,22 @@ public:
 
     /// The batch `stamp` goes in tick. Batches are mapped in order, and ticks never decrease.
     void Map(u64 stamp, u64 tick) noexcept {
+        // A tick below one mapped before would let a stamp answer earlier than it went in: map
+        // it at the highest tick seen instead, which is never earlier.
+        if (tick < max_tick) [[unlikely]] {
+            tick = max_tick;
+        }
+        max_tick = tick;
         ticks[stamp % Window].store(tick, std::memory_order_relaxed);
+        // stamp != 0: stamps start at 1, and edge_max_stamp + 1 wraps to 0 past the last one.
+        if (stamp == edge_max_stamp + 1 && stamp != 0) [[likely]] {
+            edge_max_stamp = stamp;
+            if (tick != last_edge_tick) {
+                AddEdge(stamp, tick);
+            }
+        } else {
+            MapOffOrder(stamp, tick);
+        }
         mapped.store(stamp, std::memory_order_release);
     }
 
@@ -157,6 +176,11 @@ public:
         return tick && tick_done(*tick);
     }
 
+    /// Maps of a stamp at or below the highest one mapped before: repeats or late (must be 0).
+    [[nodiscard]] u64 OutOfOrderMaps() const noexcept {
+        return out_of_order_maps.load(std::memory_order_relaxed);
+    }
+
     [[nodiscard]] u64 Mapped() const noexcept {
         return mapped.load(std::memory_order_acquire);
     }
@@ -164,7 +188,7 @@ public:
     /// Reads the tick for a stamp known to be <= `last_mapped` (from a prior Mapped() snapshot).
     [[nodiscard]] u64 TickAt(u64 stamp, u64 last_mapped) const noexcept {
         if (last_mapped - stamp > Window - 2) {
-            stamp = last_mapped - (Window - 2);
+            return OldTick(stamp, last_mapped);
         }
         return ticks[stamp % Window].load(std::memory_order_relaxed);
     }
@@ -176,18 +200,114 @@ public:
             return std::nullopt;
         }
         if (last - stamp > Window - 2) {
-            // Older than the window: its tick is at most the oldest one kept.
-            stamp = last - (Window - 2);
+            return OldTick(stamp, last);
         }
         return ticks[stamp % Window].load(std::memory_order_relaxed);
     }
 
 private:
+    static constexpr u64 NoEdgeTick = ~u64{0};
+
+    void AddEdge(u64 stamp, u64 tick) noexcept {
+        // Release: a reader that sees an overwritten edge also sees `edges` past it.
+        const u64 edge = edges.load(std::memory_order_relaxed);
+        edge_stamps[edge % EdgeWindow].store(stamp, std::memory_order_release);
+        edge_ticks[edge % EdgeWindow].store(tick, std::memory_order_release);
+        edges.store(edge + 1, std::memory_order_release);
+        last_edge_tick = tick;
+    }
+
+    /// Map's rare cases, out of line to keep the in-order path small.
+    LICHII_NO_INLINE void MapOffOrder(u64 stamp, u64 tick) noexcept {
+        if (stamp <= edge_max_stamp) {
+            // Out of order: a repeat, or a stamp skipped by an earlier map (must not happen:
+            // batches are played in the order they were closed). Counted, and kept late for
+            // readers that see this map: the slot a stamp past the window answers from depends
+            // on the reader's `mapped` snapshot, so every slot below this tick is raised, and
+            // every edge kept so far (sorted by stamp, they would name an earlier tick) is
+            // dropped.
+            out_of_order_maps.store(out_of_order_maps.load(std::memory_order_relaxed) + 1,
+                                    std::memory_order_relaxed);
+            RaiseSlots(0, Window, tick);
+            edge_floor.store(edges.load(std::memory_order_relaxed), std::memory_order_release);
+            last_edge_tick = NoEdgeTick;
+            return;
+        }
+        // Stamps skipped here read as mapped from now on, and their slots can answer for older
+        // stamps: give them this tick, which is never earlier than theirs. The edge starts at the
+        // first of them, so they keep it past the window too.
+        const u64 first = edge_max_stamp + 1;
+        const u64 skipped = (std::min)(stamp - first, Window - 1);
+        RaiseSlots(stamp - skipped, skipped, tick);
+        edge_max_stamp = stamp;
+        if (tick != last_edge_tick) {
+            AddEdge(first, tick);
+        }
+    }
+
+    /// Raises the slots of `count` stamps from `first` to at least `tick`; never lowers one.
+    void RaiseSlots(u64 first, u64 count, u64 tick) noexcept {
+        for (u64 stamp = first; stamp < first + count; ++stamp) {
+            auto& slot = ticks[stamp % Window];
+            if (slot.load(std::memory_order_relaxed) < tick) {
+                slot.store(tick, std::memory_order_relaxed);
+            }
+        }
+    }
+    /// Edges the mapping thread may add during one search before the search answers `bound`.
+    static constexpr u64 EdgeSlack = 64;
+
+    /// The tick of a stamp older than the window, or a later one: the tick of the last edge at
+    /// or before it, at most the oldest tick the window keeps. Out of line: only stamps past the
+    /// window come here, and IsFreeFast inlines TickAt.
+    [[nodiscard]] LICHII_NO_INLINE u64 OldTick(u64 stamp, u64 last) const noexcept {
+        const u64 bound = ticks[(last - (Window - 2)) % Window].load(std::memory_order_relaxed);
+        const u64 count = edges.load(std::memory_order_acquire);
+        const u64 kept_from = edge_floor.load(std::memory_order_acquire);
+        // All but the oldest EdgeSlack edges: the mapping thread overwrites the oldest ones
+        // first, and the check below sees it if it reached any edge that was searched.
+        const u64 depth = EdgeWindow - EdgeSlack;
+        const u64 first = (std::max)(count > depth ? count - depth : 0, kept_from);
+        u64 lo = first;
+        u64 hi = count;
+        if (lo >= hi || edge_stamps[lo % EdgeWindow].load(std::memory_order_acquire) > stamp) {
+            return bound;
+        }
+        while (hi - lo > 1) {
+            const u64 mid = lo + (hi - lo) / 2;
+            if (edge_stamps[mid % EdgeWindow].load(std::memory_order_acquire) <= stamp) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const u64 tick = edge_ticks[lo % EdgeWindow].load(std::memory_order_acquire);
+        // The mapping thread reached the searched edges, or dropped them, meanwhile: what was
+        // read may be mixed.
+        if (edges.load(std::memory_order_acquire) >= first + EdgeWindow ||
+            edge_floor.load(std::memory_order_acquire) != kept_from) {
+            return bound;
+        }
+        return (std::min)(bound, tick);
+    }
+
     // Separate GPUBack's stamp counter from GPURender's mapped cursor and tick ring to prevent
     // cross-core cache-line bouncing on every draw.
     alignas(64) std::atomic<u64> next{1};
     alignas(64) std::atomic<u64> mapped{};
+    // Only the mapping thread touches these (out_of_order_maps is read at shutdown): on a line
+    // of their own, so a reader polling `mapped` does not take it from the mapper on every Map.
+    alignas(64) u64 last_edge_tick{NoEdgeTick};
+    u64 edge_max_stamp{};
+    u64 max_tick{};
+    std::atomic<u64> out_of_order_maps{};
     alignas(64) std::array<std::atomic<u64>, Window> ticks{};
+    // The first stamp of each tick, in map order; only the mapping thread writes them. Edges
+    // below edge_floor were dropped by an out-of-order map.
+    alignas(64) std::atomic<u64> edges{};
+    std::atomic<u64> edge_floor{};
+    std::array<std::atomic<u64>, EdgeWindow> edge_stamps{};
+    std::array<std::atomic<u64>, EdgeWindow> edge_ticks{};
 };
 
 } // namespace VideoCommon

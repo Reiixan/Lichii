@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2018 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QGridLayout>
 #include <QKeySequenceEdit>
 #include <QLineEdit>
@@ -22,6 +25,81 @@ public:
     }
 };
 
+void AddKeyPicker(QVBoxLayout* layout, QKeySequenceEdit* edit) {
+    auto* keys = new QComboBox(edit);
+    keys->hide();
+    const auto add = [keys](int key) {
+        keys->addItem(QKeySequence(key).toString(QKeySequence::NativeText), key);
+    };
+    for (int key = Qt::Key_F1; key <= Qt::Key_F24; ++key) {
+        add(key);
+    }
+    for (int key = Qt::Key_A; key <= Qt::Key_Z; ++key) {
+        add(key);
+    }
+    for (int key = Qt::Key_Space; key <= Qt::Key_AsciiTilde; ++key) {
+        if (!(key >= Qt::Key_A && key <= Qt::Key_Z) && !(key >= 'a' && key <= 'z')) {
+            add(key);
+        }
+    }
+    for (auto key : {Qt::Key_Escape, Qt::Key_Tab, Qt::Key_Backspace, Qt::Key_Return,
+                     Qt::Key_Enter, Qt::Key_Insert, Qt::Key_Delete, Qt::Key_Home, Qt::Key_End,
+                     Qt::Key_Left, Qt::Key_Right, Qt::Key_Up, Qt::Key_Down, Qt::Key_PageUp,
+                     Qt::Key_PageDown, Qt::Key_Pause, Qt::Key_Print, Qt::Key_Menu}) {
+        add(key);
+    }
+    keys->setCurrentIndex(-1);
+    auto* picker = Spotlight::SettingsPage::BindCombo(keys, SequenceDialog::tr("Choose key"));
+    picker->setAccessibleName(SequenceDialog::tr("Choose key"));
+    layout->addWidget(picker, 0, Qt::AlignCenter);
+    auto* modifiers = new QHBoxLayout;
+    layout->addLayout(modifiers);
+    static constexpr std::array flags{Qt::ControlModifier, Qt::AltModifier, Qt::ShiftModifier,
+                                      Qt::MetaModifier};
+    std::array<QCheckBox*, flags.size()> boxes;
+    for (size_t i = 0; i < flags.size(); ++i) {
+        const auto flag = flags[i];
+        const auto name = QKeySequence(QKeyCombination(flag, Qt::Key_A))
+                              .toString(QKeySequence::NativeText)
+                              .chopped(1)
+                              .remove(u'+');
+        auto* box = new QCheckBox(name);
+        boxes[i] = box;
+        box->setStyleSheet(QStringLiteral("QCheckBox { border: 2px solid transparent; "
+                                          "border-radius: 6px; padding: 2px; } "
+                                          "QCheckBox:focus { border-color: %1; }")
+                               .arg(Spotlight::CssColor(Spotlight::Color::Accent())));
+        box->setFocusPolicy(Qt::StrongFocus);
+        modifiers->addWidget(box);
+        QObject::connect(edit, &QKeySequenceEdit::keySequenceChanged, box,
+                         [box, flag](const QKeySequence& seq) {
+                             box->setChecked(!seq.isEmpty() && seq[0].keyboardModifiers().testFlag(flag));
+                         });
+    }
+    const auto update = [edit, keys, boxes] {
+        if (keys->currentIndex() < 0) {
+            return;
+        }
+        Qt::KeyboardModifiers mods;
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            mods.setFlag(flags[i], boxes[i]->isChecked());
+        }
+        const auto key = static_cast<Qt::Key>(keys->currentData().toInt());
+        edit->setKeySequence(QKeyCombination(mods, key));
+    };
+    QObject::connect(keys, &QComboBox::activated, edit, update);
+    for (auto* box : boxes) {
+        QObject::connect(box, &QCheckBox::clicked, edit, update);
+    }
+    QObject::connect(edit, &QKeySequenceEdit::keySequenceChanged, keys,
+                     [keys](const QKeySequence& seq) {
+                         const int index = seq.isEmpty() ? -1 : keys->findData(int(seq[0].key()));
+                         keys->setCurrentIndex(index);
+                     });
+    edit->setFocusPolicy(Qt::ClickFocus);
+    picker->setFocus(Qt::TabFocusReason);
+}
+
 } // namespace
 
 SequenceDialog::SequenceDialog(QWidget* parent, const QString& action)
@@ -29,7 +107,8 @@ SequenceDialog::SequenceDialog(QWidget* parent, const QString& action)
     using namespace SettingsCard;
     auto* layout = Layout(*this, 440);
     Header(*this, *layout, tr("Enter a hotkey"), QStringLiteral("keyboard"),
-           tr("%1 · Press the new key combination").arg(action), true,
+           IsBigPictureActive() ? tr("%1 · Choose a key and modifiers").arg(action)
+                                : tr("%1 · Press the new key combination").arg(action), true,
            Spotlight::SettingsColor::Gold());
 
     auto* well = new KeyWell;
@@ -53,6 +132,11 @@ SequenceDialog::SequenceDialog(QWidget* parent, const QString& action)
     stack->addWidget(preview, 0, 0, Qt::AlignCenter);
     layout->addWidget(well);
 
+    if (IsBigPictureActive()) {
+        AddKeyPicker(layout, key_sequence);
+    } else {
+        key_sequence->setFocus();
+    }
     auto* footer = new QHBoxLayout;
     footer->setSpacing(10);
     footer->setContentsMargins(0, 6, 0, 0);
@@ -70,8 +154,9 @@ SequenceDialog::SequenceDialog(QWidget* parent, const QString& action)
         }
         const QString formatted = sequence.toString(QKeySequence::NativeText);
         if (formatted.isEmpty()) {
-            caps->addWidget(
-                Text(tr("Press the new key combination"), 14, 400, Color::TextSecondary()));
+            caps->addWidget(Text(IsBigPictureActive() ? tr("Choose a key")
+                                                      : tr("Press the new key combination"),
+                                 14, 400, Color::TextSecondary()));
         } else {
             auto remaining = QStringView(formatted);
             for (qsizetype separator = remaining.indexOf(u'+');
@@ -88,7 +173,6 @@ SequenceDialog::SequenceDialog(QWidget* parent, const QString& action)
     connect(key_sequence, &QKeySequenceEdit::keySequenceChanged, this, render_keys);
     connect(cancel, &QAbstractButton::clicked, this, &QDialog::reject);
     connect(okay, &QAbstractButton::clicked, this, &QDialog::accept);
-    key_sequence->setFocus();
     adjustSize();
 }
 

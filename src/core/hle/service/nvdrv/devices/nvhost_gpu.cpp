@@ -523,8 +523,14 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             return NvResult::BadParameter;
         }
 
-        if (!syncpoint_manager.IsFenceSignalled(params.fence)) {
-            gpu.PushGPUEntries(bind_id, Tegra::CommandList{BuildWaitCommandList(params.fence)});
+        if (syncpoint_manager.IsSyncpointAllocated(params.fence.id)) {
+            if (!syncpoint_manager.IsFenceSignalled(params.fence)) {
+                gpu.PushGPUEntries(bind_id, Tegra::CommandList{BuildWaitCommandList(params.fence)});
+            }
+        } else if (params.fence.value != 0) {
+            LOG_WARNING(Service_NVDRV,
+                        "SubmitGPFIFO waiting on unallocated syncpoint id={} value={}",
+                        params.fence.id, params.fence.value);
         }
     }
 

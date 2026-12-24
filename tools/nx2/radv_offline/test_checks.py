@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The SPIR-V checks in compile.py, on small hand-written modules. Needs no Mesa build."""
+import contextlib
 import importlib.util
+import io
 import os
 import unittest
 
@@ -180,6 +182,29 @@ OpStore %local %x
         preserved = checks(body, modes="OpExecutionMode %main OriginUpperLeft\n"
                                        "OpExecutionMode %main SignedZeroInfNanPreserve 32")
         self.assertNotIn(("nan-test-without-preserve", "warn"), preserved)
+
+    def test_foz_cli_omits_unused_pipeline_state_options(self):
+        parser = radv.build_parser()
+        args = parser.parse_args(["foz", "capture.foz", "--chip", "gfx1201",
+                                  "--variant", "wave32:RADV_PERFTEST=pswave32",
+                                  "--timeout", "120", "-o", "out"])
+        self.assertEqual(args.database, "capture.foz")
+        self.assertEqual(args.chips, ["gfx1201"])
+        self.assertEqual(args.timeout, 120)
+        for flag in (("--color", "R8G8B8A8_UNORM"), ("--depth", "D32_SFLOAT"),
+                     ("--subgroup", "32"), ("--robust", "none")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(["foz", "capture.foz", "-o", "out", *flag])
+        for cmd in (["spirv", "fs.spv", "-o", "out"],
+                    ["record", "0001.record", "--shader-sweep", "sw", "-o", "out"],
+                    ["cache", "vulkan.bin", "--shader-sweep", "sw", "-o", "out"]):
+            parsed = parser.parse_args([*cmd, "--color", "R8G8B8A8_UNORM",
+                                        "--depth", "D32_SFLOAT",
+                                        "--subgroup", "32", "--robust", "none"])
+            self.assertEqual(parsed.color, ["R8G8B8A8_UNORM"])
+            self.assertEqual(parsed.depth, "D32_SFLOAT")
+            self.assertEqual(parsed.subgroup, "32")
+            self.assertEqual(parsed.robust, "none")
 
 
 if __name__ == "__main__":

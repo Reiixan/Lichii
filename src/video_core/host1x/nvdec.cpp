@@ -63,6 +63,7 @@ void Nvdec::CreateDecoder(NvdecCommon::VideoCodec codec) {
             break;
         }
         LOG_INFO(HW_GPU, "Created decoder {} for id {}", codec, id);
+        activity.Rename(fmt::format("nvdec {} {}", id, codec));
     }
 }
 
@@ -73,6 +74,9 @@ void Nvdec::Execute() {
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
         return;
     }
+    activity.Add(0);
+    activity.Touch();
+    const Common::Nx2Activity::WorkScope decoding{Common::Nx2Activity::Work::VideoDecode};
     if (auto* h264 = std::get_if<Decoders::H264>(&decoder)) {
         h264->Decode();
     } else if (auto* vp8 = std::get_if<Decoders::VP8>(&decoder)) {

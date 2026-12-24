@@ -7,7 +7,6 @@
 # Or just run directly with: ./dtrace-tool.sh <command>
 use strict;
 use warnings;
-use POSIX qw(strftime);
 
 my $input;
 my $sampling_hz = '997';
@@ -15,7 +14,6 @@ my $sampling_time = '60';
 my $sampling_pid = `pgrep eden`;
 chomp($sampling_pid);
 
-my $sampling_program = 'eden';
 my $sampling_type = 0;
 
 sub dtrace_ask_params {

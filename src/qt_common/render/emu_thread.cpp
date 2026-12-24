@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <qdebug.h>
+#include "common/nx2_activity.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
 #include "emu_thread.h"
@@ -9,6 +10,27 @@
 #include "video_core/gpu.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
+
+namespace {
+
+void NoteLoadStage(VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
+    const char* const name = [stage] {
+        switch (stage) {
+        case VideoCore::LoadCallbackStage::Prepare:
+            return "preparing the shader cache";
+        case VideoCore::LoadCallbackStage::Build:
+            return "building cached shaders";
+        case VideoCore::LoadCallbackStage::Complete:
+            return "shader cache loaded";
+        case VideoCore::LoadCallbackStage::Warm:
+            return "precaching shaders";
+        }
+        return "";
+    }();
+    Common::Nx2Activity::NoteLoadStage(name, value, total);
+}
+
+} // Anonymous namespace
 
 EmuThread::EmuThread() {}
 
@@ -26,14 +48,17 @@ void EmuThread::run() {
     // execution.
     gpu.ObtainContext();
 
+    NoteLoadStage(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     emit LoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     if (Settings::values.use_disk_shader_cache.GetValue()) {
         QtCommon::system->Renderer().ReadRasterizer()->LoadDiskResources(
             QtCommon::system->GetApplicationProcessProgramID(), stop_token,
             [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
+                NoteLoadStage(stage, value, total);
                 emit LoadProgress(stage, value, total);
             });
     }
+    NoteLoadStage(VideoCore::LoadCallbackStage::Complete, 0, 0);
     emit LoadProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
 
     gpu.ReleaseContext();
@@ -53,6 +78,7 @@ void EmuThread::run() {
     while (!stop_token.stop_requested()) {
         std::unique_lock lk{m_should_run_mutex};
         if (m_should_run) {
+            Common::Nx2Activity::AddEvent("The game runs");
             QtCommon::system->Run();
             m_stopped.Reset();
 
@@ -70,6 +96,7 @@ void EmuThread::run() {
             }
         } else {
             QtCommon::system->Pause();
+            Common::Nx2Activity::AddEvent("The game is paused");
             m_stopped.Set();
 
             EmulationPaused(lk);
@@ -78,6 +105,7 @@ void EmuThread::run() {
         }
     }
 
+    Common::Nx2Activity::AddEvent("The game stops");
     // Shutdown the main emulated process
     QtCommon::system->DetachDebugger();
     QtCommon::system->ShutdownMainProcess();
@@ -100,11 +128,14 @@ void EmuThread::ReloadDiskShaderCache(u64 program_id) {
     gpu.ObtainContext();
 
     emit ShaderCacheReloadStarted();
+    NoteLoadStage(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     emit LoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     system.Renderer().ReadRasterizer()->LoadDiskResources(program_id, m_stop_source.get_token(),
         [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
+            NoteLoadStage(stage, value, total);
             emit LoadProgress(stage, value, total);
         });
+    NoteLoadStage(VideoCore::LoadCallbackStage::Complete, 0, 0);
     emit LoadProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
     emit ShaderCacheReloadFinished();
 

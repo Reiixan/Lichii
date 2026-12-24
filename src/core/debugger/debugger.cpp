@@ -173,7 +173,7 @@ private:
         state.emplace(std::move(peer), io_context, system.Kernel());
 
         // Set up the client signals for new data.
-        AsyncReceiveInto(state->signal_pipe, state->pipe_data, [&](auto d) { PipeData(d); });
+        AsyncReceiveInto(state->signal_pipe, state->pipe_data, [&](auto) { PipeData(); });
         AsyncReceiveInto(state->client_socket, state->client_data, [&](auto d) { ClientData(d); });
 
         // Set the active thread.
@@ -189,7 +189,7 @@ private:
         connection_thread.join();
     }
 
-    void PipeData(std::span<const u8> data) {
+    void PipeData() {
         std::scoped_lock lk{connection_lock};
 
         switch (state->info.type) {

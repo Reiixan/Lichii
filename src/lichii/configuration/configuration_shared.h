@@ -28,6 +28,7 @@ void UseToggles(QWidget* root);
 
 /// Resizes a dialog to its preferred size, shrunk to fit the screen it opens on.
 void FitToScreen(QWidget* dialog, const QSize& preferred);
+void FitSettingsToScreen(QWidget* dialog);
 
 class Tab : public QWidget {
     Q_OBJECT

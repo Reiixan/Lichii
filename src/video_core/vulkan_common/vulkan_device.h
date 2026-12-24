@@ -227,6 +227,10 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE_NAME(bit16_storage, uniformAndStorageBuffer16BitAccess)                                \
     FEATURE_NAME(bit8_storage, uniformAndStorageBuffer8BitAccess)
 
+namespace VideoCommon {
+struct FramebufferTestAccess;
+}
+
 namespace Vulkan {
 
 class NsightAftermathTracker;
@@ -278,6 +282,8 @@ enum class NvidiaArchitecture {
 
 /// Handles data specific to a physical device.
 class Device {
+    friend struct VideoCommon::FramebufferTestAccess;
+
 public:
     explicit Device(VkInstance instance, vk::PhysicalDevice physical, VkSurfaceKHR surface,
                     const vk::InstanceDispatch& dld);
@@ -490,6 +496,15 @@ public:
     std::array<u32, 3> GetMaxComputeWorkGroupCount() const {
         const auto& count = properties.properties.limits.maxComputeWorkGroupCount;
         return {count[0], count[1], count[2]};
+    }
+
+    u32 GetMaxComputeWorkGroupInvocations() const {
+        return properties.properties.limits.maxComputeWorkGroupInvocations;
+    }
+
+    std::array<u32, 3> GetMaxComputeWorkGroupSize() const {
+        const auto& size = properties.properties.limits.maxComputeWorkGroupSize;
+        return {size[0], size[1], size[2]};
     }
 
     /// Returns the maximum size for push constants.

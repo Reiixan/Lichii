@@ -40,7 +40,7 @@ void InstallFirmware();
 void InstallFirmwareZip();
 
 // Keys //
-void InstallKeys();
+bool InstallKeys();
 
 // Content //
 void VerifyGameContents(const std::string& game_path);

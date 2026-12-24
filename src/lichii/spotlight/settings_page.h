@@ -38,6 +38,9 @@ class Widget;
 
 namespace Spotlight {
 
+class BigPictureCueBar;
+struct ControllerCue;
+
 namespace SettingsColor {
 QColor Green();
 QColor Gold();
@@ -159,7 +162,15 @@ public:
                            const QString& search_text);
     void AddAdvancedNote(int category, const QString& key, const QString& text,
                          const QAbstractButton* toggle = nullptr);
+    QSize minimumSizeHint() const override;
     void SetCategory(int category);
+    QWidget* CurrentPanel() const;
+    /// Holds the rows of the open category, or of every category a search matches.
+    QWidget* Rows() const;
+    /// The category rail or the column beside it, whichever holds this control.
+    QWidget* PaneOf(const QWidget* control) const;
+    void SetCues(const QList<ControllerCue>& cues);
+    bool NavigateBack();
     void SetTab(int category, const QString& tab);
     void SetSearchAliases(const QString& key, const QStringList& aliases);
     void SetProfileWidget(QWidget* widget);
@@ -248,6 +259,7 @@ private:
         QString icon;
         QColor color;
         QAbstractButton* button = nullptr;
+        QAbstractButton* phone_button = nullptr;
         QWidget* panel = nullptr;
         int parent = -1;
         bool wide = false;
@@ -266,6 +278,7 @@ private:
         QList<QWidget*> section_widgets;
         QList<QVBoxLayout*> section_rows;
         QWidget* chips = nullptr;
+        QScrollArea* tab_scroll = nullptr;
         QWidget* sections_area = nullptr;
         int more_section = -1;
         int advanced_rows = 0;
@@ -284,10 +297,22 @@ private:
     void UpdateSearch();
     void SyncFrameEdges();
     void UpdateInsets();
+    void UpdateBigPictureLayout();
+    void PaintProfile();
 
     const bool per_game;
     QWidget* navigation;
     QScrollArea* rail_scroll;
+    QWidget* phone_strip = nullptr;
+    QScrollArea* phone_pill_scroll = nullptr;
+    QHBoxLayout* phone_pills = nullptr;
+    QAbstractButton* phone_back = nullptr;
+    QHBoxLayout* phone_top = nullptr;
+    QVBoxLayout* sidebar_header = nullptr;
+    QLabel* settings_title = nullptr;
+    QLabel* magnifier = nullptr;
+    QAbstractButton* profile_button = nullptr;
+    BigPictureCueBar* cue_bar = nullptr;
     QWidget* edges = nullptr;
     QWidget* watched_window = nullptr;
     QVBoxLayout* sidebar;

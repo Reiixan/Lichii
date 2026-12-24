@@ -45,6 +45,7 @@
 #include "common/scm_rev.h"
 #include "common/string_util.h"
 #include "lichii/game/artwork_image.h"
+#include "lichii/game_dialog_layout.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -684,9 +685,14 @@ namespace {
 // A choice in Choose an Icon: the icon on a dark plate above its number.
 class IconChoiceDelegate final : public QStyledItemDelegate {
 public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    IconChoiceDelegate(QListWidget* list, const Spotlight::GameDialogLayout& metrics)
+        : QStyledItemDelegate(list), edge{list->iconSize().width()},
+          gap{metrics.active ? metrics.Px(13, 9) : 10}, artwork_only{metrics.active} {}
 
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
+        if (artwork_only) {
+            return QSize(edge + 8 + gap, edge + 8 + gap);
+        }
         return {154, 176};
     }
 
@@ -694,7 +700,10 @@ public:
                const QModelIndex& index) const override {
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
-        const QRectF tile = QRectF(option.rect).adjusted(0.5, 0.5, -10.5, -10.5);
+        const QRectF tile =
+            artwork_only
+                ? QRectF(option.rect).adjusted(gap / 2.0, gap / 2.0, -gap / 2.0, -gap / 2.0)
+                : QRectF(option.rect).adjusted(0.5, 0.5, -10.5, -10.5);
         const bool selected = option.state & QStyle::State_Selected;
         const bool hovered = option.state & QStyle::State_MouseOver;
         painter->setPen(QPen(selected  ? Spotlight::Color::Accent()
@@ -702,14 +711,20 @@ public:
                                        : Spotlight::Color::StrokeSubtle(),
                              1));
         painter->setBrush(selected ? Spotlight::Color::AccentSoft() : Spotlight::Color::FillFaint());
+        if (artwork_only && selected) {
+            painter->setPen(QPen(Spotlight::Color::Accent(), 3));
+            painter->setBrush(Spotlight::Color::Text());
+        }
         painter->drawRoundedRect(tile, 15, 15);
-        const QRectF plate(tile.left() + 7, tile.top() + 7, 128, 128);
+        const int inset = artwork_only ? 4 : 7;
+        const QRectF plate(tile.left() + inset, tile.top() + inset, edge, edge);
         painter->setPen(Qt::NoPen);
         painter->setBrush(Spotlight::Color::Window());
         painter->drawRoundedRect(plate, 10, 10);
-        const QPixmap pixmap = index.data(Qt::DecorationRole)
-                                   .value<QIcon>()
-                                   .pixmap(QSize(128, 128), painter->device()->devicePixelRatioF());
+        const QPixmap pixmap =
+            index.data(Qt::DecorationRole)
+                .value<QIcon>()
+                .pixmap(QSize(edge, edge), painter->device()->devicePixelRatioF());
         if (!pixmap.isNull()) {
             QSizeF size = pixmap.deviceIndependentSize();
             size.scale(plate.size(), Qt::KeepAspectRatio);
@@ -721,10 +736,12 @@ public:
                 QRectF(QPointF{}, pixmap.size()));
             painter->setClipping(false);
         }
-        painter->setFont(Spotlight::Font(12, 600));
-        painter->setPen(Spotlight::Color::Text());
-        painter->drawText(QRectF(tile.left(), plate.bottom() + 4, tile.width(), 20),
-                          Qt::AlignCenter, index.data(Qt::DisplayRole).toString());
+        if (!artwork_only) {
+            painter->setFont(Spotlight::Font(12, 600));
+            painter->setPen(Spotlight::Color::Text());
+            painter->drawText(QRectF(tile.left(), plate.bottom() + 4, tile.width(), 20),
+                              Qt::AlignCenter, index.data(Qt::DisplayRole).toString());
+        }
         if (option.state & QStyle::State_HasFocus && Spotlight::HasKeyboardFocus(option.widget)) {
             painter->setPen(QPen(Spotlight::Color::Text(), 1));
             painter->setBrush(Qt::NoBrush);
@@ -732,11 +749,17 @@ public:
         }
         painter->restore();
     }
+
+private:
+    int edge;
+    int gap;
+    bool artwork_only;
 };
 
 QLabel* SecondaryLabel(const QString& text, QWidget* parent, int weight = 400) {
     auto* label = new QLabel(text, parent);
-    label->setFont(Spotlight::Font(13, weight));
+    const Spotlight::GameDialogLayout metrics(parent);
+    label->setFont(Spotlight::Font(metrics.active ? metrics.Text() : 13, weight));
     label->setWordWrap(true);
     Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
     return label;
@@ -749,22 +772,24 @@ int IconSearch::ChooseIcon(const std::vector<std::vector<u8>>& choices) {
         return 0;
     }
     Spotlight::Dialog dialog(parent_widget);
+    const Spotlight::GameDialogLayout metrics(&dialog);
     dialog.setWindowTitle(tr("Choose an Icon"));
     dialog.SetSubtitle(tr("SteamGridDB has several icons for this game. Pick one:"));
     dialog.SetIcon(u"image", Spotlight::Color::Accent());
     auto* layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(metrics.Gap());
     auto* list = new QListWidget(&dialog);
     list->setViewMode(QListView::IconMode);
-    list->setIconSize(QSize(128, 128));
+    const int edge = metrics.active ? metrics.Px(120, metrics.phone ? 70 : 76) : 128;
+    list->setIconSize(QSize(edge, edge));
     list->setResizeMode(QListView::Adjust);
     list->setMovement(QListView::Static);
     list->setUniformItemSizes(true);
     list->setMouseTracking(true);
     list->setFrameShape(QFrame::NoFrame);
     list->setStyleSheet(QStringLiteral("QListWidget { background: transparent; border: 0; }"));
-    list->setItemDelegate(new IconChoiceDelegate(list));
+    list->setItemDelegate(new IconChoiceDelegate(list, metrics));
     list->setSelectionMode(QAbstractItemView::SingleSelection);
     for (std::size_t i = 0; i < choices.size(); ++i) {
         QPixmap map;
@@ -783,10 +808,24 @@ int IconSearch::ChooseIcon(const std::vector<std::vector<u8>>& choices) {
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(list, &QListWidget::itemDoubleClicked, &dialog, &QDialog::accept);
     layout->addWidget(list, 1);
-    layout->addWidget(SecondaryLabel(tr("Double-click an icon to accept it."), &dialog));
+    layout->addWidget(SecondaryLabel(metrics.active ? tr("Select an icon, then choose OK.")
+                                                    : tr("Double-click an icon to accept it."),
+                                     &dialog));
     layout->addSpacing(6);
     layout->addWidget(buttons);
-    dialog.resize(492, 316);
+    if (metrics.active) {
+        dialog.SetBigPictureCardWidth(metrics.width);
+        const int cell = list->sizeHintForRow(0);
+        const int columns = qMax(1, metrics.content_width / cell);
+        const int rows = (list->count() + columns - 1) / columns;
+        list->setMinimumHeight(qMin(metrics.body_height, cell * qMin(rows, 3)));
+        list->setFocus(Qt::TabFocusReason);
+        for (auto* button : buttons->buttons()) {
+            metrics.StyleButton(button, true);
+        }
+    } else {
+        dialog.resize(492, 316);
+    }
     if (dialog.exec() != QDialog::Accepted || list->currentItem() == nullptr) {
         return -1;
     }
@@ -795,11 +834,12 @@ int IconSearch::ChooseIcon(const std::vector<std::vector<u8>>& choices) {
 
 bool IconSearch::AskForApiKey() {
     Spotlight::Dialog dialog(parent_widget);
+    const Spotlight::GameDialogLayout metrics(&dialog);
     dialog.setWindowTitle(tr("SteamGridDB API Key"));
     dialog.SetIcon(u"key", Spotlight::Color::Accent());
     auto* layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(metrics.Gap());
     layout->addWidget(SecondaryLabel(
         tr("SteamGridDB rejected the saved API key. Clear it to search without a key."), &dialog));
     auto* field = new QVBoxLayout;
@@ -809,10 +849,11 @@ bool IconSearch::AskForApiKey() {
         QString::fromStdString(UISettings::values.steamgriddb_api_key.GetValue()), &dialog);
     key_edit->setEchoMode(QLineEdit::Password);
     key_edit->setPlaceholderText(tr("Empty: search without a key"));
-    key_edit->setFixedHeight(40);
+    key_edit->setFixedHeight(metrics.FieldHeight());
     QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    mono.setPixelSize(14);
+    mono.setPixelSize(metrics.Text());
     key_edit->setFont(mono);
+    metrics.StyleField(key_edit);
     label->setBuddy(key_edit);
     field->addWidget(label);
     field->addWidget(key_edit);
@@ -822,7 +863,15 @@ bool IconSearch::AskForApiKey() {
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addSpacing(6);
     layout->addWidget(buttons);
-    dialog.setFixedWidth(518);
+    if (metrics.active) {
+        dialog.SetBigPictureCardWidth(metrics.width);
+        key_edit->setFocus(Qt::TabFocusReason);
+        for (auto* button : buttons->buttons()) {
+            metrics.StyleButton(button, true);
+        }
+    } else {
+        dialog.setFixedWidth(518);
+    }
     if (dialog.exec() != QDialog::Accepted) {
         return false;
     }

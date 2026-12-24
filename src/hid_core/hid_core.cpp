@@ -168,6 +168,12 @@ NpadIdType HIDCore::GetLastActiveController() const {
     return last_active_controller;
 }
 
+void HIDCore::SetControllerInputMode(ControllerInputMode mode) {
+    for (std::size_t index = 0; index < available_controllers; ++index) {
+        GetEmulatedControllerByIndex(index)->SetControllerInputMode(mode);
+    }
+}
+
 void HIDCore::EnableAllControllerConfiguration() {
     player_1->EnableConfiguration();
     player_2->EnableConfiguration();

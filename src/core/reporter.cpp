@@ -117,7 +117,7 @@ json GetProcessorStateData(const std::string& architecture, u64 entry_point, u64
     return out;
 }
 
-json GetFullDataAuto(const std::string& timestamp, u64 title_id, Core::System& system) {
+json GetFullDataAuto(const std::string& timestamp, u64 title_id) {
     json out;
 
     out["lichii_version"] = GetLichiiVersionData();
@@ -213,7 +213,7 @@ void Reporter::SaveSvcBreakReport(u32 type, bool signal_debugger, u64 info1, u64
 
     const auto timestamp = GetTimestamp();
     const auto title_id = system.GetApplicationProcessProgramID();
-    auto out = GetFullDataAuto(timestamp, title_id, system);
+    auto out = GetFullDataAuto(timestamp, title_id);
 
     auto break_out = json{
         {"type", fmt::format("{:08X}", type)},
@@ -240,7 +240,7 @@ void Reporter::SaveUnimplementedFunctionReport(Service::HLERequestContext& ctx, 
 
     const auto timestamp = GetTimestamp();
     const auto title_id = system.GetApplicationProcessProgramID();
-    auto out = GetFullDataAuto(timestamp, title_id, system);
+    auto out = GetFullDataAuto(timestamp, title_id);
 
     auto function_out = GetHLERequestContextData(ctx, ctx.GetMemory());
     function_out["command_id"] = command_id;
@@ -262,7 +262,7 @@ void Reporter::SaveUnimplementedAppletReport(
 
     const auto timestamp = GetTimestamp();
     const auto title_id = system.GetApplicationProcessProgramID();
-    auto out = GetFullDataAuto(timestamp, title_id, system);
+    auto out = GetFullDataAuto(timestamp, title_id);
 
     out["applet_common_args"] = {
         {"applet_id", fmt::format("{:02X}", applet_id)},
@@ -359,7 +359,7 @@ void Reporter::SaveUserReport() const {
     const auto timestamp = GetTimestamp();
     const auto title_id = system.GetApplicationProcessProgramID();
 
-    SaveToFile(GetFullDataAuto(timestamp, title_id, system),
+    SaveToFile(GetFullDataAuto(timestamp, title_id),
                GetPath("user_report", title_id, timestamp));
 }
 

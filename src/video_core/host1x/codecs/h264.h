@@ -88,7 +88,6 @@ public:
 
 private:
     H264DecoderContext current_context{};
-    std::array<u8, 64> scan_scratch;
     Common::ScratchBuffer<u8> frame_scratch;
     bool is_first_frame{true};
 };

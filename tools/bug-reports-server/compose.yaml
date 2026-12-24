@@ -1,0 +1,36 @@
+services:
+  bug-reports:
+    build: .
+    image: lichii-bug-reports:local
+    ports:
+      - "127.0.0.1:8770:8770"
+      - "127.0.0.1:8780:8780"
+    env_file:
+      - path: ${BUGREPORTS_ENV_FILE:-./.env.server}
+        format: raw
+    volumes:
+      - type: bind
+        source: ${BUGREPORTS_HOST_DATA_DIR:-./data}
+        target: /data
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 768m
+    memswap_limit: 768m
+    pids_limit: 128
+    stop_grace_period: 20s
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, /bugreports, health]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      options:
+        max-size: "1m"
+        max-file: "3"

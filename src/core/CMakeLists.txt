@@ -55,6 +55,13 @@ add_library(core STATIC
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
     debugger/nx2_debug_tools.h
+    debugger/nx2_report_parts.cpp
+    debugger/nx2_report_parts.h
+    debugger/nx2_report_text.cpp
+    debugger/nx2_report_text.h
+    debugger/nx2_session_use.cpp
+    debugger/nx2_session_use.h
+    debugger/nx2_timed_part.h
     debugger/nx2_zip.cpp
     debugger/nx2_zip.h
     device_memory.cpp
@@ -1253,11 +1260,6 @@ endif()
 
 if (WIN32)
     target_compile_definitions(core PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-
-    if(TARGET iw)
-        target_link_libraries(core PRIVATE iw)
-        message(STATUS "Linking 'core' with iw on Linux.")
-    endif()
 endif()
 
 if (APPLE)

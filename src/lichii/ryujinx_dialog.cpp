@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
+#include "lichii/game_dialog_layout.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -127,11 +128,12 @@ RyujinxDialog::RyujinxDialog(std::filesystem::path lichii_path, std::filesystem:
     SetSubtitle(
         tr("Both apps will use one save. The one you don\u2019t pick is kept as a backup."));
     SetIcon(u"link", Spotlight::Color::Info());
-    SetCardWidth(600);
+    const Spotlight::GameDialogLayout metrics(this);
+    metrics.Apply(this, 600);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(metrics.Gap());
 
     auto* game = new QHBoxLayout;
     game->setSpacing(12);
@@ -156,11 +158,13 @@ RyujinxDialog::RyujinxDialog(std::filesystem::path lichii_path, std::filesystem:
     auto* names = new QVBoxLayout;
     names->setSpacing(2);
     auto* name = new QLabel(title);
-    name->setFont(Spotlight::Font(15, 600));
+    name->setFont(Spotlight::Font(metrics.active ? metrics.ButtonText() : 15, 600));
+    name->setWordWrap(metrics.active);
     Spotlight::SetTextColor(name, Spotlight::Color::Text());
     name->setHidden(title.isEmpty());
     auto* save = new QLabel(tr("Ryujinx save %1").arg(ryujinx_save_id));
-    save->setFont(Spotlight::Font(12, 400));
+    save->setFont(Spotlight::Font(metrics.active ? metrics.Text() : 12, 400));
+    save->setWordWrap(metrics.active);
     Spotlight::SetTextColor(save, Spotlight::Color::TextSecondary());
     names->addWidget(name);
     names->addWidget(save);
@@ -169,12 +173,17 @@ RyujinxDialog::RyujinxDialog(std::filesystem::path lichii_path, std::filesystem:
 
     std::error_code ec;
     auto* cards = new QHBoxLayout;
-    cards->setSpacing(12);
-    m_keep_lichii = new SaveCard(tr("Keep Lichii\u2019s save"), SaveSummary(m_lichii),
-                                 Spotlight::Color::Accent());
+    cards->setSpacing(metrics.active ? metrics.Gap() : 12);
+    const auto make_card = [&](const QString& label, const std::filesystem::path& path,
+                               const QColor& tint) -> QAbstractButton* {
+        if (metrics.active) {
+            return new Spotlight::GameDialogChoice(metrics, label, SaveSummary(path), this);
+        }
+        return new SaveCard(label, SaveSummary(path), tint);
+    };
+    m_keep_lichii = make_card(tr("Keep Lichii\u2019s save"), m_lichii, Spotlight::Color::Accent());
     m_keep_lichii->setEnabled(std::filesystem::is_directory(m_lichii, ec));
-    auto* keep_ryujinx =
-        new SaveCard(tr("Keep Ryujinx\u2019s save"), SaveSummary(m_ryu), Spotlight::Color::Info());
+    auto* keep_ryujinx = make_card(tr("Keep Ryujinx\u2019s save"), m_ryu, Spotlight::Color::Info());
     auto* group = new QButtonGroup(this);
     group->addButton(m_keep_lichii);
     group->addButton(keep_ryujinx);
@@ -184,6 +193,12 @@ RyujinxDialog::RyujinxDialog(std::filesystem::path lichii_path, std::filesystem:
     layout->addLayout(cards);
 
     auto* notice = new Spotlight::Notice;
+    if (metrics.active) {
+        cards->setDirection(QBoxLayout::TopToBottom);
+        group->checkedButton()->setFocus(Qt::TabFocusReason);
+        notice->SetTone(Spotlight::Notice::Tone::Warning);
+        notice->setFont(Spotlight::Font(metrics.Text(), 400));
+    }
     notice->setText(tr("Close the game in both apps first."));
     layout->addWidget(notice);
 
@@ -194,6 +209,9 @@ RyujinxDialog::RyujinxDialog(std::filesystem::path lichii_path, std::filesystem:
     link->setIcon(Spotlight::Icon(u"link", Spotlight::Color::OnAccent(), 15));
     link->setIconSize({15, 15});
     link->setDefault(true);
+    for (auto* button : buttons->buttons()) {
+        metrics.StyleButton(button, true);
+    }
     connect(buttons, &QDialogButtonBox::rejected, this, &RyujinxDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
         if (m_keep_lichii->isChecked()) {

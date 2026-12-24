@@ -89,7 +89,6 @@ private:
         u32 num_vertices{3};
         bool clear{};
         bool writes_backbuffer{};
-        u32 backbuffer_slot{};
     };
 
     struct Effect {
@@ -105,8 +104,6 @@ private:
         vk::DescriptorSetLayout uniform_layout{};
         vk::DescriptorPool descriptor_pool{};
         vk::DescriptorSets uniform_sets{};
-        size_t backbuffer_pass_count{};
-        u32 backbuffer_slots{1};
     };
 
     struct FrameImages {
@@ -116,7 +113,7 @@ private:
 
     bool BuildEffects(const Device& device, MemoryAllocator& allocator, Scheduler& scheduler);
     void CreatePingPongImages(const Device& device, MemoryAllocator& allocator);
-    void PrepareImages(const Device& device, Scheduler& scheduler);
+    void PrepareImages(Scheduler& scheduler);
     void UpdateUniforms(Effect& effect, size_t image_index, f32 delta_seconds);
     void UpdateDescriptors(const Device& device, Effect& effect, Pass& pass, size_t image_index,
                            VkImageView backbuffer_view);

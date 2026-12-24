@@ -87,9 +87,9 @@ option(ENABLE_UPDATE_CHECKER "Enable update checker (for Qt and Android)" OFF)
 set(LICHII_BUILD_TAG "" CACHE STRING "Published build-N release tag, or nightly for the nightly channel; empty for local builds")
 set(LICHII_BUILD_LABEL "" CACHE STRING "Player-facing release title, independent of the update tag")
 set(LICHII_BUILD_PLATFORM "" CACHE STRING "Release asset platform and variant, such as linux-x86_64-pgo")
+set(LICHII_BUG_REPORT_URL "" CACHE STRING "Server that Report a Bug sends to, such as https://bugs.example.org; empty to only save reports on the PC")
 cmake_dependent_option(LICHII_USE_QT_MULTIMEDIA "Use QtMultimedia for Camera"  OFF "NOT LICHII_USE_BUNDLED_QT" OFF)
 cmake_dependent_option(LICHII_USE_QT_WEB_ENGINE "Use QtWebEngine for web applet implementation" OFF "NOT LICHII_USE_BUNDLED_QT" OFF)
-set(LICHII_QT_MIRROR "" CACHE STRING "What mirror to use for downloading the bundled Qt libraries")
 cmake_dependent_option(LICHII_USE_BUNDLED_QT "Download bundled Qt binaries" "${MSVC}" "ENABLE_QT" OFF)
 
 option(ENABLE_DEBUG_TOOLS "Enable debugging tools (maxwell disassembler, SPIRV translator, etc)" OFF)
@@ -301,13 +301,10 @@ endif()
 cmake_dependent_option(ENABLE_RENHDRUM "Build RenHDrum controller output from source" ON
                        "RENHDRUM_SUPPORTED AND NOT LICHII_STATIC_ROOM" OFF)
 
-cmake_dependent_option(ENABLE_OPENGL "Enable OpenGL" ON "NOT (WIN32 AND ARCHITECTURE_arm64) AND NOT APPLE AND NOT ANDROID" OFF)
-mark_as_advanced(FORCE ENABLE_OPENGL)
-
 option(ENABLE_WEB_SERVICE "Enable web services (telemetry, etc.)" ON)
 option(ENABLE_WIFI_SCAN "Enable WiFi scanning" OFF)
 
-cmake_dependent_option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence" OFF "ENABLE_QT" OFF)
+cmake_dependent_option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence" ON "ENABLE_QT" OFF)
 
 option(LICHII_TESTS "Compile tests" "${BUILD_TESTING}")
 
@@ -644,10 +641,6 @@ if (NOT LICHII_STATIC_ROOM)
         find_package(SDL3)
     endif()
 
-    if (USE_DISCORD_PRESENCE)
-        find_package(DiscordRPC)
-    endif()
-
     if (ENABLE_CUBEB)
         find_package(cubeb)
     endif()
@@ -713,7 +706,6 @@ if (ENABLE_QT)
     endif()
 
     find_package(Qt6 REQUIRED COMPONENTS ${LICHII_QT_COMPONENTS} OPTIONAL_COMPONENTS ${LICHII_QT_OPTIONAL})
-    set(QT_MAJOR_VERSION 6)
     # Qt6 sets cxx_std_17 and we need to undo that
     set_target_properties(Qt6::Platform PROPERTIES INTERFACE_COMPILE_FEATURES "")
 

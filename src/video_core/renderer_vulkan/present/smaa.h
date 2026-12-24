@@ -51,7 +51,7 @@ private:
     void CreateShaders(const Device& device);
     void CreateDescriptorPool(const Device& device);
     void CreateDescriptorSetLayouts(const Device& device);
-    void CreateDescriptorSets(const Device& device);
+    void CreateDescriptorSets();
     void CreatePipelineLayouts(const Device& device);
     void CreatePipelines(const Device& device);
     void UpdateDescriptorSets(const Device& device, VkImageView image_view, size_t image_index);

@@ -86,7 +86,7 @@ void DelayInfo::InitializeResultState(EffectResultState& result_state) {}
 void DelayInfo::UpdateResultState(EffectResultState& cpu_state, EffectResultState& dsp_state) {}
 
 CpuAddr DelayInfo::GetWorkbuffer(s32 index) {
-    return GetSingleBuffer(index);
+    return GetSingleBuffer();
 }
 
 } // namespace AudioCore::Renderer

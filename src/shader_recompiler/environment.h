@@ -66,6 +66,7 @@ struct ConstBufferAddr {
     u32 secondary_offset;
     u32 secondary_shift_left;
     IR::U32 dynamic_offset;
+    u32 size_shift{}; ///< Byte stride exponent inferred before retaining a guarded Phi.
     u32 count;
     bool has_secondary;
     u32 handle_program{~0U}; ///< index in Info::handle_programs for a handle computed per draw

@@ -915,11 +915,12 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
 
 [[nodiscard]] vk::ImageView MakeStorageView(const vk::Device& device, u32 level, VkImage image,
                                             VkFormat format, u32 base_layer = 0,
-                                            u32 layer_count = VK_REMAINING_ARRAY_LAYERS) {
-    static constexpr VkImageViewUsageCreateInfo storage_image_view_usage_create_info{
+                                            u32 layer_count = VK_REMAINING_ARRAY_LAYERS,
+                                            VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT) {
+    const VkImageViewUsageCreateInfo storage_image_view_usage_create_info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
         .pNext = nullptr,
-        .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+        .usage = usage,
     };
     return device.CreateImageView(VkImageViewCreateInfo{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1481,7 +1482,7 @@ void TryTransformSwizzleIfNeeded(PixelFormat format, std::array<SwizzleSource, 4
 
 void BlitScale(Scheduler& scheduler, VkImage src_image, VkImage dst_image, const ImageInfo& info,
                VkImageAspectFlags aspect_mask, const Settings::ResolutionScalingInfo& resolution,
-               bool up_scaling = true) {
+               bool up_scaling = true, bool odd_motion = false) {
     const bool is_2d = info.type == ImageType::e2D;
     auto resources = info.resources;
     resources.levels = static_cast<s32>(HostMipCount(info));
@@ -1491,12 +1492,12 @@ void BlitScale(Scheduler& scheduler, VkImage src_image, VkImage dst_image, const
     };
     // Depth and integer formats must use NEAREST filter for blits.
     const bool is_color{aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT};
-    const bool is_bilinear{is_color && !IsPixelFormatInteger(info.format)};
+    const bool is_bilinear{is_color && !odd_motion && !IsPixelFormatInteger(info.format)};
     const VkFilter vk_filter = is_bilinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([dst_image, src_image, extent, resources, aspect_mask, resolution, is_2d,
-                      vk_filter, up_scaling](vk::CommandBuffer cmdbuf) {
+                      vk_filter, up_scaling, odd_motion](vk::CommandBuffer cmdbuf) {
         const u32 scaled_width = resolution.ScaleUp(extent.width);
         const u32 scaled_height = is_2d ? resolution.ScaleUp(extent.height) : extent.height;
         const VkOffset2D src_size{
@@ -1517,10 +1518,12 @@ void BlitScale(Scheduler& scheduler, VkImage src_image, VkImage dst_image, const
                     .baseArrayLayer = 0,
                     .layerCount = static_cast<u32>(resources.layers),
                 },
+                // At exactly 2:1 a nearest blit samples on texel boundaries. Starting
+                // at (1,1) moves each centre inside the guest's (2*x+1,2*y+1) texel.
                 .srcOffsets{
                     {
-                        .x = 0,
-                        .y = 0,
+                        .x = odd_motion ? 1 : 0,
+                        .y = odd_motion ? 1 : 0,
                         .z = 0,
                     },
                     {
@@ -1725,6 +1728,16 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
         }
     }
 
+    const auto max_wg_size = device.GetMaxComputeWorkGroupSize();
+    if (device.IsStorageBuffer8BitAccessSupported() &&
+        device.IsStorageBuffer16BitAccessSupported() &&
+        device.GetMaxComputeWorkGroupInvocations() >= 128 && max_wg_size[0] >= 16 &&
+        max_wg_size[1] >= 8) {
+        bl2d_unswizzle_pass.emplace(device, scheduler, descriptor_pool,
+                                    compute_pass_descriptor_queue);
+        bl2d_swizzle_pass.emplace(device, scheduler, descriptor_pool,
+                                  compute_pass_descriptor_queue);
+    }
     if (Settings::values.gpu_unswizzle_enabled.GetValue()) {
         bl3d_unswizzle_pass.emplace(device, scheduler, descriptor_pool,
                                    staging_buffer_pool, compute_pass_descriptor_queue);
@@ -2609,6 +2622,14 @@ bool TextureCacheRuntime::WantsTemporalUpscaleDepth() const {
     return !fsr3_unsupported;
 }
 
+namespace {
+VideoCommon::DlssContract::HogwartsUpscaler HogwartsPreference() {
+    static const char* const mode = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+    return VideoCommon::DlssContract::HogwartsPreference(Settings::values.nvidia_dlss.GetValue(),
+                                                         mode ? mode : "");
+}
+} // Anonymous namespace
+
 bool TextureCacheRuntime::UsesNvidiaDlss() const {
 #ifdef EGLANTINE_STREAMLINE
     static const bool force_fsr = [] {
@@ -2632,12 +2653,66 @@ std::optional<VideoCore::GameDlssProbe> TextureCacheRuntime::ProbeGameDlssOutput
                                      input_region.value_or(std::array<u32, 2>{}));
 }
 
+bool TextureCacheRuntime::ReduceMotion(ImageView& motion, std::array<u32, 2> size) {
+    constexpr VkFormat format = VK_FORMAT_R16G16_SFLOAT;
+    if (!device.IsFormatSupported(format, VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                          VK_FORMAT_FEATURE_BLIT_DST_BIT, FormatType::Optimal)) {
+        return false;
+    }
+    if (reduced_motion.size != size) {
+        ReducedMotion next{};
+        try {
+            next.image = memory_allocator.CreateImage(VkImageCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = format,
+                .extent = {size[0], size[1], 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            });
+            if (!next.image || next.image.IsUnbacked()) {
+                return false;
+            }
+            next.view = device.GetLogical().CreateImageView(VkImageViewCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = *next.image,
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = format,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            });
+        } catch (const vk::Exception& exception) {
+            LOG_WARNING(Render_Vulkan, "Motion reduction unavailable: {}", exception.what());
+            return false;
+        }
+        next.size = size;
+        if (reduced_motion.image) {
+            scheduler.Finish();
+        }
+        std::swap(next, reduced_motion);
+        LOG_INFO(Render_Vulkan, "Reducing display motion to {}x{} for reversed-depth upscale",
+                 size[0], size[1]);
+    }
+    ImageInfo info{};
+    info.type = ImageType::e2D;
+    info.format = PixelFormat::R16G16_FLOAT;
+    info.size = {size[0], size[1], 1};
+    info.resources = {1, 1};
+    BlitScale(scheduler, motion.ImageHandle(), *reduced_motion.image, info,
+              VK_IMAGE_ASPECT_COLOR_BIT, Settings::ResolutionScalingInfo{.up_scale = 2}, false, true);
+    return true;
+}
+
 bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageView& input_color,
                                           ImageView& motion_vectors, ImageView& depth,
                                           std::array<u32, 2> render_size,
                                           std::array<f32, 2> jitter,
-                                          std::array<f32, 2> motion_scale, bool preserve_native) {
-    if (!WantsTemporalUpscaleDepth()) {
+                                          std::array<f32, 2> motion_scale, bool preserve_native, bool output_motion) {
+    if (!WantsTemporalUpscaleDepth() || (output_motion && !ReduceMotion(motion_vectors, render_size))) {
         return false;
     }
     const VkExtent2D extent = dst_framebuffer->RenderArea();
@@ -2650,8 +2725,12 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
     const bool reset = !fsr3_last_evaluation || frame_time_ms > 250.0f;
     fsr3_last_evaluation = now;
 #ifdef EGLANTINE_STREAMLINE
-    if (UpscaleWithDlss(dst_framebuffer, input_color, motion_vectors, depth, render_size, jitter,
-                        motion_scale, reset, preserve_native)) {
+    namespace DC = VideoCommon::DlssContract;
+    const bool allow_dlss = !output_motion || Settings::GetCurrentProgramID() != DC::HogwartsProgramId ||
+                            HogwartsPreference() == DC::HogwartsUpscaler::Dlss;
+    if (allow_dlss &&
+        UpscaleWithDlss(dst_framebuffer, input_color, motion_vectors, depth, render_size, jitter,
+                        motion_scale, reset, preserve_native, output_motion)) {
         return true;
     }
 #endif
@@ -2659,7 +2738,7 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
         return false;
     }
     // Reversed D32 depth (Fire Emblem, The Duskbloods) or standard D24 depth (Fast Fusion).
-    const auto fsr3_profile = depth.format == PixelFormat::D32_FLOAT
+    const auto fsr3_profile = (output_motion || depth.format == PixelFormat::D32_FLOAT)
                                   ? Fsr3Upscaler::Profile::HdrReversedDepth
                                   : Fsr3Upscaler::Profile::HdrStandardDepth;
     if (fsr3_upscaler && fsr3_upscaler->GetProfile() != fsr3_profile) {
@@ -2700,7 +2779,8 @@ bool TextureCacheRuntime::UpscaleWithFsr3(Framebuffer* dst_framebuffer, ImageVie
         fsr3_upscaler->Upscale({
             .color = input_color.Handle(Shader::TextureType::Color2D),
             .depth = depth.DepthView(),
-            .motion_vectors = motion_vectors.Handle(Shader::TextureType::Color2D),
+            .motion_vectors = output_motion ? *reduced_motion.view
+                                            : motion_vectors.Handle(Shader::TextureType::Color2D),
             .render_size = {render_size[0], render_size[1]},
             .upscale_size = extent,
             .jitter = jitter,
@@ -2771,7 +2851,7 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
                                           std::array<u32, 2> render_size,
                                           std::array<f32, 2> jitter,
                                           std::array<f32, 2> motion_scale, bool reset,
-                                          bool preserve_native) {
+                                          bool preserve_native, bool output_motion) {
     // EDEN_NX2_DLSS_REPLACEMENT=fsr keeps FSR 3.1 for A/B runs.
     static const bool force_fsr = [] {
         const char* const value = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
@@ -2817,15 +2897,20 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
         Settings::GetNvidiaDlssRuntimeSettings().quality == Settings::NvidiaDlssQuality::Native;
     const VkExtent2D extent = native_resolution ? VkExtent2D{render_size[0], render_size[1]}
                                                 : dst_framebuffer->RenderArea();
+    auto motion = image(motion_vectors, motion_vectors.Handle(Shader::TextureType::Color2D),
+                        VK_IMAGE_ASPECT_COLOR_BIT);
+    if (output_motion) {
+        motion.image = *reduced_motion.image;
+        motion.view = *reduced_motion.view;
+        motion.format = VK_FORMAT_R16G16_SFLOAT;
+    }
     bool upscaled{};
     try {
         upscaled = dlss_upscaler->Upscale({
             .color = image(input_color, input_color.Handle(Shader::TextureType::Color2D),
                            VK_IMAGE_ASPECT_COLOR_BIT),
             .depth = image(depth, depth.DepthView(), VK_IMAGE_ASPECT_DEPTH_BIT),
-            .motion_vectors = image(motion_vectors,
-                                    motion_vectors.Handle(Shader::TextureType::Color2D),
-                                    VK_IMAGE_ASPECT_COLOR_BIT),
+            .motion_vectors = motion,
             .render_size = {render_size[0], render_size[1]},
             .upscale_size = extent,
             .jitter = jitter,
@@ -2834,7 +2919,7 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
             .reset = reset,
             // Reversed D32 depth (Fire Emblem, The Duskbloods) or standard D24 (Fast Fusion), as
             // in UpscaleWithFsr3.
-            .depth_inverted = depth.format == PixelFormat::D32_FLOAT,
+            .depth_inverted = (output_motion || depth.format == PixelFormat::D32_FLOAT),
         });
     } catch (const vk::Exception& exception) {
         LOG_WARNING(Render_Vulkan, "NVIDIA DLSS evaluation unavailable ({}); {}", exception.what(),
@@ -2846,7 +2931,7 @@ bool TextureCacheRuntime::UpscaleWithDlss(Framebuffer* dst_framebuffer, ImageVie
                            native_resolution ? dlss_upscaler->LinearSampler()
                                              : dlss_upscaler->PointSampler());
     };
-    if (!upscaled || !VideoCommon::CommitDlssOutput(preserve_native, [&] { scheduler.WaitWorker(); },
+    if (!upscaled || !VideoCommon::CommitDlssOutput(preserve_native || output_motion, [&] { scheduler.WaitWorker(); },
                                                    [&] { return dlss_upscaler->Failed(); }, draw)) {
         dlss_unsupported = true;
         return false;
@@ -2914,9 +2999,15 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
         return !whole_input ||
                (input_color.size.width == view.size.width && input_color.size.height == view.size.height);
     };
+    // Preserve full-resolution motion for the temporal fallback. The other backends
+    // read one vector per render pixel and need a separate, reduced view.
+    const bool output_motion =
+        whole_input && dst.format == PixelFormat::R16G16B16A16_FLOAT &&
+        motion_vectors.size.width == dst.size.width && motion_vectors.size.height == dst.size.height &&
+        dst.size.width == input_color.size.width * 2 && dst.size.height == input_color.size.height * 2;
     if (use_history && (!plain(motion_vectors) || !fits(motion_vectors, render_size) ||
                         motion_vectors.format != PixelFormat::R16G16_FLOAT ||
-                        !same_size(motion_vectors))) {
+                        (!same_size(motion_vectors) && !output_motion))) {
         return false;
     }
     if (use_history && depth &&
@@ -2924,12 +3015,21 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
          !fits(*depth, render_size) || !same_size(*depth))) {
         return false;
     }
-    const bool preserve_native =
-        Settings::GetCurrentProgramID() == VideoCommon::ScarletUpscale::ProgramId;
-    if (use_history && depth &&
+    namespace DC = VideoCommon::DlssContract;
+    const auto program = Settings::GetCurrentProgramID();
+    const bool hogwarts = output_motion && program == DC::HogwartsProgramId;
+    const auto preference = hogwarts ? HogwartsPreference() : DC::HogwartsUpscaler::Dlss;
+    const bool preserve_native = program == VideoCommon::ScarletUpscale::ProgramId ||
+                                 (hogwarts && preference != DC::HogwartsUpscaler::Standin);
+    const bool compatible_motion =
+        !output_motion || VideoCommon::DlssContract::CanReduceOutputMotion(
+                              render_size, host_extent(motion_vectors).value_or(std::array<u32, 2>{}),
+                              {output_extent.width, output_extent.height});
+    if (use_history && depth && compatible_motion &&
         UpscaleWithFsr3(dst_framebuffer, input_color, motion_vectors, *depth, render_size,
-                        jitter, motion_scale, preserve_native)) {
-        report(UsesNvidiaDlss() ? "NVIDIA DLSS" : "FSR 3.1", "all inputs present");
+                        jitter, motion_scale, preserve_native, output_motion)) {
+        const bool dlss = preference == DC::HogwartsUpscaler::Dlss && UsesNvidiaDlss();
+        report(dlss ? "NVIDIA DLSS" : "FSR 3.1", "all inputs present");
         return true;
     }
     if (preserve_native) {
@@ -3041,8 +3141,9 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
     // Each frame weighs at most 0.1 against the history (scaled by how close its samples land to
     // the pixel; the neighbourhood clip limits what older samples contribute). Still pixels use a
     // sample kernel a third as wide as for moving ones (the jittered frames fill in the detail) and
-    // a clip of 1.5 deviations instead of 1.
-    // EDEN_NX2_TEMPORAL_WEIGHT / _KERNEL / _CLIP / _CLIP_MOTION / _KERNEL_MOTION
+    // a clip of 1.5 deviations instead of 1. Only Hogwarts' output-motion pass weighs the current
+    // frame of moving pixels more (TemporalMotionWeight).
+    // EDEN_NX2_TEMPORAL_WEIGHT / _WEIGHT_MOTION / _KERNEL / _CLIP / _CLIP_MOTION / _KERNEL_MOTION
     // override them (all 1 = the previous stand-in's filter).
     const auto tuned = [](const char* name, f32 fallback) {
         const char* value = std::getenv(name);
@@ -3053,11 +3154,16 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
     static const f32 clip_width = tuned("EDEN_NX2_TEMPORAL_CLIP", 1.5f);
     static const f32 clip_motion = tuned("EDEN_NX2_TEMPORAL_CLIP_MOTION", 1.0f);
     static const f32 kernel_motion = tuned("EDEN_NX2_TEMPORAL_KERNEL_MOTION", 1.0f);
+    static const std::optional<f32> motion_weight_override =
+        std::getenv("EDEN_NX2_TEMPORAL_WEIGHT_MOTION")
+            ? std::optional{tuned("EDEN_NX2_TEMPORAL_WEIGHT_MOTION", 0.0f)}
+            : std::nullopt;
+    const f32 motion_weight = DC::TemporalMotionWeight(hogwarts, motion_weight_override);
     blit_image_helper.TemporalUpscale(dst_framebuffer, input_color, motion_vectors,
                                       *temporal_history.views[read_index],
                                       *temporal_history.views[write_index], dst_region, jitter,
                                       motion_scale, !use_history ? -1.0f : reset ? 1.0f : current_weight, kernel_scale,
-                                      clip_width, clip_motion, kernel_motion, render_size);
+                                      clip_width, clip_motion, kernel_motion, motion_weight, render_size);
     // RCAS on the output, set by the FSR sharpness slider (stops as FSR takes them, 0% = stored 200
     // turns it off). It reads the unsharpened result just stored, which stays the history.
     // EDEN_NX2_TEMPORAL_SHARPEN=<stops>|off overrides the slider.
@@ -4368,6 +4474,7 @@ void Image::RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool)
     }
     const auto has_view = [](const vk::ImageView& view) { return static_cast<bool>(view); };
     if (std::ranges::any_of(storage_image_views, has_view) ||
+        std::ranges::any_of(raw_storage_image_views, has_view) ||
         std::ranges::any_of(storage_layer_views, has_view)) {
         return;
     }
@@ -4399,6 +4506,7 @@ void Image::RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Imag
     scale_view.reset();
     normal_view.reset();
     storage_image_views.clear();
+    raw_storage_image_views.clear();
     storage_layer_views.clear();
 
     if (can_original) {
@@ -4986,6 +5094,23 @@ VkImageView Image::StorageImageView(s32 level) noexcept {
         }
         view = MakeStorageView(runtime->device.GetLogical(), level, *(this->*current_image),
                                format_info.format);
+    }
+    return *view;
+}
+
+VkImageView Image::RawStorageImageView(s32 level, VkFormat format) noexcept {
+    if (!original_image || level < 0 ||
+        static_cast<size_t>(level) >= storage_image_views.size()) {
+        return VK_NULL_HANDLE;
+    }
+    if (raw_storage_image_views.size() < storage_image_views.size()) {
+        raw_storage_image_views.resize(storage_image_views.size());
+    }
+    auto& view = raw_storage_image_views[level];
+    if (!view) {
+        view = MakeStorageView(runtime->device.GetLogical(), static_cast<u32>(level),
+                               *original_image, format, 0, VK_REMAINING_ARRAY_LAYERS,
+                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     }
     return *view;
 }
@@ -6842,6 +6967,296 @@ void TextureCacheRuntime::AccelerateImageUploadLayers(
     Image& image, const StagingBufferRef& map,
     std::span<const VideoCommon::SwizzleParameters> swizzles, std::span<const u32> layers) {
     astc_decoder_pass->AssembleLayers(image, map, swizzles, layers);
+}
+
+namespace {
+
+[[nodiscard]] VkFormat ComputeRawStorageFormat(const Device& device,
+                                               std::span<const VkFormat> allowed_formats,
+                                               u32 bpp) noexcept {
+    VkFormat raw_storage_format = VK_FORMAT_UNDEFINED;
+    switch (bpp) {
+    case 1:
+        raw_storage_format = VK_FORMAT_R8_UINT;
+        break;
+    case 2:
+        raw_storage_format = VK_FORMAT_R16_UINT;
+        break;
+    case 4:
+        raw_storage_format = VK_FORMAT_R32_UINT;
+        break;
+    case 8:
+        raw_storage_format = VK_FORMAT_R32G32_UINT;
+        break;
+    case 16:
+        raw_storage_format = VK_FORMAT_R32G32B32A32_UINT;
+        break;
+    default:
+        return VK_FORMAT_UNDEFINED;
+    }
+    if (!device.IsFormatSupported(
+            raw_storage_format,
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT,
+            FormatType::Optimal)) {
+        return VK_FORMAT_UNDEFINED;
+    }
+    if (!device.IsKhrImageFormatListSupported() || allowed_formats.size() <= 1 ||
+        std::ranges::find(allowed_formats, raw_storage_format) == allowed_formats.end()) {
+        return VK_FORMAT_UNDEFINED;
+    }
+    return raw_storage_format;
+}
+
+} // namespace
+
+bool TextureCacheRuntime::CopyImageToBufferForCompute(Image& image, VkBuffer dst_buffer,
+                                                      VkDeviceSize dst_offset,
+                                                      VkDeviceSize dst_size) {
+    if (dst_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
+        !image.IsInitialized() || image.host_level_offset != 0 || image.info.num_samples > 1 ||
+        VideoCore::Surface::GetFormatType(image.info.format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture) {
+        return false;
+    }
+    const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image.info.format);
+    const u32 block_height = VideoCore::Surface::DefaultBlockHeight(image.info.format);
+    const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
+    if (block_width != 1 || block_height != 1 || bpp == 0) {
+        return false;
+    }
+    if (image.info.type == ImageType::Linear) {
+        if (image.info.pitch % bpp != 0) {
+            return false;
+        }
+        const VkBufferImageCopy region{
+            .bufferOffset = dst_offset,
+            .bufferRowLength = image.info.pitch / bpp,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = image.AspectMask(),
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .imageOffset{0, 0, 0},
+            .imageExtent{image.info.size.width, image.info.size.height, 1},
+        };
+        const VkImage src_image = image.Handle();
+        const VkImageAspectFlags aspect_mask = image.AspectMask();
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([dst_buffer, dst_offset, dst_size, src_image, aspect_mask,
+                          region](vk::CommandBuffer cmdbuf) {
+            const VkBufferMemoryBarrier pre_buf_barrier{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = dst_buffer,
+                .offset = dst_offset,
+                .size = dst_size,
+            };
+            const VkImageMemoryBarrier pre_img_barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_image,
+                .subresourceRange{
+                    .aspectMask = aspect_mask,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+            cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, nullptr, pre_buf_barrier,
+                                   pre_img_barrier);
+            cmdbuf.CopyImageToBuffer(src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buffer,
+                                     region);
+            const VkBufferMemoryBarrier post_buf_barrier{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = dst_buffer,
+                .offset = dst_offset,
+                .size = dst_size,
+            };
+            const VkImageMemoryBarrier post_img_barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_image,
+                .subresourceRange{
+                    .aspectMask = aspect_mask,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, nullptr,
+                                   post_buf_barrier, post_img_barrier);
+        });
+        return true;
+    }
+    if (image.info.type != ImageType::e2D || image.info.size.depth != 1 || !bl2d_unswizzle_pass ||
+        !bl2d_swizzle_pass) {
+        return false;
+    }
+    const VkFormat raw_storage_format = ComputeRawStorageFormat(
+        device, view_formats[static_cast<size_t>(image.info.format)], bpp);
+    if (raw_storage_format == VK_FORMAT_UNDEFINED) {
+        return false;
+    }
+    bl2d_swizzle_pass->SwizzleToBuffer(image, dst_buffer, dst_offset, dst_size, raw_storage_format);
+    return true;
+}
+
+bool TextureCacheRuntime::CopyBufferToImageFromCompute(Image& image, VkBuffer src_buffer,
+                                                       VkDeviceSize src_offset,
+                                                       VkDeviceSize src_size) {
+    if (src_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
+        image.host_level_offset != 0 || image.info.num_samples > 1 ||
+        VideoCore::Surface::GetFormatType(image.info.format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture) {
+        return false;
+    }
+    const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image.info.format);
+    const u32 block_height = VideoCore::Surface::DefaultBlockHeight(image.info.format);
+    const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
+    if (block_width != 1 || block_height != 1 || bpp == 0) {
+        return false;
+    }
+    if (image.info.type == ImageType::Linear) {
+        if (image.info.pitch % bpp != 0) {
+            return false;
+        }
+        const VkBufferImageCopy region{
+            .bufferOffset = src_offset,
+            .bufferRowLength = image.info.pitch / bpp,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = image.AspectMask(),
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .imageOffset{0, 0, 0},
+            .imageExtent{image.info.size.width, image.info.size.height, 1},
+        };
+        const VkImage dst_image = image.Handle();
+        const VkImageAspectFlags aspect_mask = image.AspectMask();
+        const bool is_initialized = image.ExchangeInitialization();
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([src_buffer, src_offset, src_size, dst_image, aspect_mask, is_initialized,
+                          region](vk::CommandBuffer cmdbuf) {
+            const VkBufferMemoryBarrier buffer_barrier{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = src_buffer,
+                .offset = src_offset,
+                .size = src_size,
+            };
+            const VkImageMemoryBarrier pre_barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask =
+                    is_initialized
+                        ? static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT |
+                                                     VK_ACCESS_SHADER_WRITE_BIT |
+                                                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                                     VK_ACCESS_TRANSFER_READ_BIT |
+                                                     VK_ACCESS_TRANSFER_WRITE_BIT)
+                        : static_cast<VkAccessFlags>(VK_ACCESS_NONE),
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = is_initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dst_image,
+                .subresourceRange{
+                    .aspectMask = aspect_mask,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+            cmdbuf.PipelineBarrier(
+                is_initialized ? vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER
+                               : static_cast<VkPipelineStageFlags>(
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT),
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, nullptr, buffer_barrier, pre_barrier);
+            cmdbuf.CopyBufferToImage(src_buffer, dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     region);
+            const VkImageMemoryBarrier post_barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dst_image,
+                .subresourceRange{
+                    .aspectMask = aspect_mask,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, post_barrier);
+        });
+        return true;
+    }
+    if (image.info.type != ImageType::e2D || image.info.size.depth != 1 || !bl2d_unswizzle_pass ||
+        !bl2d_swizzle_pass) {
+        return false;
+    }
+    const VkFormat raw_storage_format = ComputeRawStorageFormat(
+        device, view_formats[static_cast<size_t>(image.info.format)], bpp);
+    if (raw_storage_format == VK_FORMAT_UNDEFINED) {
+        return false;
+    }
+    bl2d_unswizzle_pass->UnswizzleFromBuffer(image, src_buffer, src_offset, src_size,
+                                             raw_storage_format);
+    return true;
 }
 
 u64 TextureCacheRuntime::PendingTranscode::DecodeBytes() const {

@@ -1,18 +1,20 @@
-# Eden Build Documentation
+# Lichii Developer Documentation
 
-Are you just a casual user? Take a look at our [User Handbook](./user) then!
+Looking for user documentation? See the [User Handbook](./user/README.md).
 
-To contribute to this fork, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+To contribute to this repository, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-This contains documentation created by developers, build instructions, guidelines, instructions/layouts for [cool stuff we made](./CPMUtil.md), and more.
+This directory contains developer documentation, build instructions, technical references and debugging guides.
 
 - **[General Build Instructions](./Build.md)**
 - **[CMake Options](./Options.md)**
 - **[Cross Compiling](./CrossCompile.md)**
+- **[CI and Release Guide](./CI.md)**
 - **[Development Guidelines](./Development.md)**
 - **[Dependencies](./Deps.md)**
 - **[Debug Guidelines](./Debug.md)**
   - **[RenderDoc](./Debug.md#renderdoc)**
+- **[Switch 2 Debugging Tools](./nx2/debugging-tools.md)**
 - **[Fuzzing the game-file parsers](./Fuzzing.md)**
 - **[CPM - CMake Package Manager](./CPMUtil.md)**
 - **[Platform-Specific Caveats](./Caveats.md)**
@@ -20,7 +22,6 @@ This contains documentation created by developers, build instructions, guideline
 - **[AMD GPUs and Switch 2 titles](./nx2/amd.md)**
 - **[Driver Bugs](./DriverBugs.md)**
 - **[Testing against a local server](./nx2/host-redirect.md)**
-- **[Building Older Commits](./build/OlderCommits.md)**
 - Subsystems:
   - **[Design Overview](./DesignOverview.md)**
   - **[Dynarmic](./dynarmic/README.md)**

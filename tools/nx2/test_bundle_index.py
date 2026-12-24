@@ -33,6 +33,9 @@ MANIFEST = {
     "frame": {"captured": True, "frame": 51234, "passes": 1, "draws": 2, "dispatches": 1, "pipelines": 2, "programs": 2,
               "truncated": False, "image_scale": 0.5, "error": ""},
     "frame_times": {"seconds": 10, "frames": 299, "fps": 29.9, "p99_ms": 41.2, "stutters": 3},
+    "state": "stuck",
+    "last_game_frame_s_ago": 12.345,
+    "incomplete": [{"what": "guest <threads>", "error": "did not finish within 8 s"}],
     "dropped": [{"what": "frame sampled textures", "files": 412, "bytes": 51200000, "reason": "size limit"}],
 }
 PROGRAM = {"slot": 1, "hash": "1111111111111111", "native_key": "2222222222222222", "address": "0x1000",
@@ -54,7 +57,10 @@ def write_zip(path, files):
 def bundle_files():
     return {
         "bundle.json": json.dumps(MANIFEST),
-        "settings.txt": "[Renderer] backend = vulkan\n",
+        "settings.txt": "[Renderer] backend = vulkan (default: vulkan)\n",
+        "activity.json": json.dumps({"working_now": [
+            {"what": "waiting for a GPU tick", "for_s": 12.5, "thread": 77, "tick": 4242}]}),
+        "crashes/20261112-184210.txt": "Host crash: <b>\n",
         "system.json": "{}",
         "frame_times.json": json.dumps({"fps": 29.9, "longest_ms": [80.5, 41.2]}),
         "screenshot.png": b"\x89PNG fake",
@@ -103,7 +109,9 @@ class BundleIndexTest(unittest.TestCase):
                      "AMD Ryzen 9 5900X", "32768 MiB RAM", "hotkey", "2026-11-13T20:15:00Z", "frame 51234",
                      "29.9 fps", "p99 41.2 ms", "3 stutters", "longest 80.5 41.2 ms", "frame sampled textures",
                      'src="screenshot.png"', 'href="frame/index.html"', 'href="settings.txt"', 'href="system.json"',
-                     'href="logs/eden_log.txt"'):
+                     'href="logs/eden_log.txt"', 'href="activity.json"', 'href="crashes/20261112-184210.txt"',
+                     "stuck · last game frame 12.345 s before the report", "waiting for a GPU tick", "4242",
+                     "guest &lt;threads&gt;", "did not finish within 8 s"):
             self.assertIn(text, page)
         self.assertNotIn('href="mods.json"', page)
         self.assertIn('href="frame/shaders/native/2222222222222222-gfx-1000.bin"', page)

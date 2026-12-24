@@ -326,6 +326,10 @@ struct UserConfig {
     /// load or store is folded into that access's addressing mode instead of computed with LEA.
     bool fold_address_offsets = false;
 
+    /// x64 only. Scalar floating-point loads and stores (S and D) move between memory and an XMM
+    /// register directly instead of through a GPR.
+    bool fp_memory_in_xmm = false;
+
     /// x64 only. A 32-bit value known to be zero-extended in its host register (written by a
     /// 32-bit instruction) is not zero-extended again by SetW / ZeroExtendWordToLong.
     bool elide_redundant_zext = false;

@@ -441,9 +441,6 @@
    </property>
   </action>
   <action name="action_Report_Bug">
-   <property name="enabled">
-    <bool>false</bool>
-   </property>
    <property name="text">
     <string>&amp;Report a Bug...</string>
    </property>
@@ -671,6 +668,14 @@
    </property>
    <property name="text">
     <string>Show Game &amp;Name</string>
+   </property>
+  </action>
+  <action name="action_Show_Console_Badges">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Show Console &amp;Badges</string>
    </property>
   </action>
   <action name="action_Show_Performance_Overlay">

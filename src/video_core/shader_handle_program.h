@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <string>
@@ -22,9 +23,12 @@
 namespace VideoCommon {
 
 /// Bound constant buffer range passed to handle program evaluators.
+/// When `inline_data` is non-null (for Maxwell3D::RootTables on bank 17), words are read from
+/// `inline_data` instead of guest GPU memory.
 struct CbufBinding {
     GPUVAddr address{};
     u32 size{};
+    const u8* inline_data{};
 };
 
 template <typename CbufAddress>
@@ -41,6 +45,27 @@ GPUVAddr ResolveCbufWordAddress(CbufAddress&& cbuf_address, u32 index, u32 offse
     }
 }
 
+template <typename T, typename CbufAddress, typename ReadMem>
+T ReadCbufValue(CbufAddress&& cbuf_address, u32 index, u32 offset, ReadMem&& read_mem) {
+    const auto binding{cbuf_address(index)};
+    if constexpr (std::is_same_v<std::decay_t<decltype(binding)>, CbufBinding>) {
+        if (offset > binding.size || binding.size - offset < sizeof(T)) {
+            return T{};
+        }
+        if (binding.inline_data != nullptr) {
+            T value{};
+            std::memcpy(&value, binding.inline_data + offset, sizeof(T));
+            return value;
+        }
+        if (binding.address == 0) {
+            return T{};
+        }
+        return read_mem(binding.address + offset);
+    } else {
+        return binding != 0 ? read_mem(binding + offset) : T{};
+    }
+}
+
 /// The address of storage buffer `binding` of a shader as its descriptor in a constant buffer gives
 /// it; 0 when it has none. storage_alignment is the host storage buffer offset alignment: storage
 /// offsets in a handle program are relative to the buffer address aligned down to it
@@ -52,13 +77,16 @@ GPUVAddr StorageBufferBase(const Shader::Info& info, u32 binding, Memory& gpu_me
         return 0;
     }
     const auto& descriptor{info.storage_buffers_descriptors[binding]};
-    const GPUVAddr descriptor_addr{ResolveCbufWordAddress(
-        cbuf_address, descriptor.cbuf_index, descriptor.cbuf_offset, sizeof(u64))};
-    if (descriptor_addr == 0) {
+    GPUVAddr base{ReadCbufValue<u64>(
+        cbuf_address, descriptor.cbuf_index, descriptor.cbuf_offset,
+        [&](GPUVAddr addr) { return gpu_memory.template Read<u64>(addr); })};
+    if (descriptor.is_bindless_cbuf) {
+        base = (base & 0x00001fffffffffffULL) << 4;
+    }
+    if (base == 0) {
         return 0;
     }
-    GPUVAddr base{gpu_memory.template Read<u64>(descriptor_addr)};
-    if (base != 0 && descriptor.indirect_offset != ~0U) {
+    if (descriptor.indirect_offset != ~0U) {
         // The table entry is read at its exact address. Only the buffer address it holds is
         // aligned down, as the shader does.
         base = gpu_memory.template Read<u64>(base + descriptor.indirect_offset);
@@ -77,8 +105,9 @@ u32 EvaluateTextureHandle(const Shader::Info& info, u32 program, Memory& gpu_mem
     return Shader::EvaluateHandleProgram(
                info.handle_programs[program],
                [&](u32 index, u32 offset) -> u32 {
-                   const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-                   return addr != 0 ? gpu_memory.template Read<u32>(addr) : 0U;
+                   return ReadCbufValue<u32>(
+                       cbuf_address, index, offset,
+                       [&](GPUVAddr addr) { return gpu_memory.template Read<u32>(addr); });
                },
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{StorageBufferBase(info, binding, gpu_memory, cbuf_address,
@@ -114,8 +143,9 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
                 return words[word].value;
             }
         }
-        const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-        const u32 value{addr != 0 ? gpu_memory.template Read<u32>(addr) : 0U};
+        const u32 value{ReadCbufValue<u32>(
+            cbuf_address, index, offset,
+            [&](GPUVAddr addr) { return gpu_memory.template Read<u32>(addr); })};
         if (num_words < words.size()) {
             words[num_words++] = {index, offset, value};
         }
@@ -147,8 +177,7 @@ u32 EvaluateTextureHandleCached(const Shader::Info& info, u32 program, CbufAddre
     return Shader::EvaluateHandleProgram(
                info.handle_programs[program],
                [&](u32 index, u32 offset) -> u32 {
-                   const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-                   return addr != 0 ? read_u32(addr) : 0U;
+                   return ReadCbufValue<u32>(cbuf_address, index, offset, read_u32);
                },
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{storage_base(binding)};
@@ -178,8 +207,7 @@ void EvaluateTextureHandlesCached(const Shader::Info& info, u32 program, CbufAdd
                 return words[word].value;
             }
         }
-        const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-        const u32 value{addr != 0 ? read_u32(addr) : 0U};
+        const u32 value{ReadCbufValue<u32>(cbuf_address, index, offset, read_u32)};
         if (num_words < words.size()) {
             words[num_words++] = {index, offset, value};
         }

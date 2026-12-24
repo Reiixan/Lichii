@@ -39,6 +39,7 @@ struct StorageBufferAddr {
     u32 offset;
     /// Offset of the buffer pointer in the memory the constant buffer pointer points to
     u32 indirect{~0U};
+    bool is_bindless_cbuf{false};
 };
 
 /// True when the range holds the address. Compares through a predicate: MSVC 14.51's STL sends
@@ -1175,6 +1176,74 @@ StorageBufferSet CollectAtomicPointers(IR::Program& program) {
     return result;
 }
 
+/// Matches the 49-bit GPU VA decoded from an Ampere bindless constant buffer descriptor
+/// (`cx[URn][offset]`): low = lo_word << 4, high = ((hi_word & 0x1fff) << 4) | (lo_word >> 28),
+/// where lo_word and hi_word are adjacent aligned words of a constant buffer.
+std::optional<StorageBufferAddr> TrackBindlessCbufDescriptor(const LowAddrInfo& addr) {
+    if (addr.value.IsImmediate() || addr.high.IsImmediate()) {
+        return std::nullopt;
+    }
+    const IR::Inst* const low_inst{addr.value.InstRecursive()};
+    if (low_inst->GetOpcode() != IR::Opcode::ShiftLeftLogical32 ||
+        !low_inst->Arg(1).IsImmediate() || low_inst->Arg(1).U32() != 4U ||
+        low_inst->Arg(0).IsImmediate()) {
+        return std::nullopt;
+    }
+    const std::optional<StorageBufferAddr> lo_word{CbufWord(low_inst->Arg(0).InstRecursive())};
+    if (!lo_word || !Common::IsAligned(lo_word->offset, 8)) {
+        return std::nullopt;
+    }
+    const IR::Inst* const high_inst{addr.high.InstRecursive()};
+    if (high_inst->GetOpcode() != IR::Opcode::BitwiseOr32) {
+        return std::nullopt;
+    }
+    const auto is_lo_carry = [&](const IR::Value& v) {
+        if (v.IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* const inst{v.InstRecursive()};
+        return inst->GetOpcode() == IR::Opcode::ShiftRightLogical32 &&
+               inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 28U &&
+               !inst->Arg(0).IsImmediate() && CbufWord(inst->Arg(0).InstRecursive()) == lo_word;
+    };
+    const auto is_hi_shifted = [&](const IR::Value& v) {
+        if (v.IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* const shl{v.InstRecursive()};
+        if (shl->GetOpcode() != IR::Opcode::ShiftLeftLogical32 || !shl->Arg(1).IsImmediate() ||
+            shl->Arg(1).U32() != 4U || shl->Arg(0).IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* const masked{shl->Arg(0).InstRecursive()};
+        if (masked->GetOpcode() != IR::Opcode::BitwiseAnd32) {
+            return false;
+        }
+        IR::Value src{masked->Arg(0)};
+        IR::Value mask{masked->Arg(1)};
+        if (src.IsImmediate()) {
+            std::swap(src, mask);
+        }
+        if (src.IsImmediate() || !mask.IsImmediate() || mask.U32() != 0x1fffU) {
+            return false;
+        }
+        const std::optional<StorageBufferAddr> hi_word{CbufWord(src.InstRecursive())};
+        return hi_word && hi_word->index == lo_word->index &&
+               hi_word->offset == lo_word->offset + 4U;
+    };
+    const bool matched = (is_hi_shifted(high_inst->Arg(0)) && is_lo_carry(high_inst->Arg(1))) ||
+                         (is_hi_shifted(high_inst->Arg(1)) && is_lo_carry(high_inst->Arg(0)));
+    if (!matched) {
+        return std::nullopt;
+    }
+    return StorageBufferAddr{
+        .index = lo_word->index,
+        .offset = lo_word->offset,
+        .indirect = ~0U,
+        .is_bindless_cbuf = true,
+    };
+}
+
 /// Finds the 64-bit constant buffer pointer summed into an address: its low word is summed into
 /// the low half and its high word into the high half. Iterator steps and 32-bit scalars such as
 /// strides and sizes are skipped. Competing bases require the legacy nearest-word fallback.
@@ -1729,6 +1798,16 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
     if (!low_addr_info) {
         // Failed to track the low address, use NVN fallbacks
         return false;
+    }
+    if (const std::optional<StorageBufferAddr> bindless_cbuf{
+            TrackBindlessCbufDescriptor(*low_addr_info)}) {
+        info.set.insert(*bindless_cbuf);
+        info.to_replace.push_back(StorageInst{
+            .storage_buffer = *bindless_cbuf,
+            .inst = &inst,
+            .block = &block,
+        });
+        return true;
     }
     // First try to find storage buffers in the NVN address
     const IR::U32 low_addr{low_addr_info->value};
@@ -2369,6 +2448,9 @@ IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer
     // Subtract the least significant 32 bits from the guest offset. The result is the storage
     // buffer offset in bytes.
     IR::U32 low_cbuf{ir.GetCbuf(ir.Imm32(buffer.index), ir.Imm32(buffer.offset))};
+    if (buffer.is_bindless_cbuf) {
+        low_cbuf = ir.ShiftLeftLogical(low_cbuf, ir.Imm32(4));
+    }
 
     // Align the offset base to match the host alignment requirements
     low_cbuf = ir.BitwiseAnd(low_cbuf, ir.Imm32(~(alignment - 1U)));
@@ -2592,6 +2674,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
             .indirect_offset = storage_buffer.indirect,
             .write_extent = is_written && extent != extents.end() ? extent->second
                                                                   : StorageWriteExtent{},
+            .is_bindless_cbuf = storage_buffer.is_bindless_cbuf,
         });
     }
     // Among every bound buffer, the closest base at or below the address can belong to a buffer
@@ -2645,7 +2728,8 @@ std::vector<u32> JoinStorageInfo(Info& base, Info& source, size_t limit) {
         auto it{std::ranges::find_if(descriptors, [&desc](const auto& existing) {
             return desc.cbuf_index == existing.cbuf_index &&
                    desc.cbuf_offset == existing.cbuf_offset && desc.count == existing.count &&
-                   desc.indirect_offset == existing.indirect_offset;
+                   desc.indirect_offset == existing.indirect_offset &&
+                   desc.is_bindless_cbuf == existing.is_bindless_cbuf;
         })};
         if (it != descriptors.end()) {
             if (desc.is_written) {

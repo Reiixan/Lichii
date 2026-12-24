@@ -8,8 +8,7 @@
 
 namespace Service::AM {
 
-LifecycleManager::LifecycleManager(Core::System& system, KernelHelpers::ServiceContext& context,
-                                   bool is_application)
+LifecycleManager::LifecycleManager(KernelHelpers::ServiceContext& context, bool is_application)
     : m_system_event(context), m_operation_mode_changed_system_event(context),
       m_operation_mode_refresh_event(context), m_hdcp_state_changed_event(context),
       m_is_application(is_application) {}

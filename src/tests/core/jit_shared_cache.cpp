@@ -156,6 +156,7 @@ A64::UserConfig Config(Env& env, ExclusiveMonitor& monitor, std::shared_ptr<A64:
     config.spill_to_free_gpr = true;
     config.scratch_copy_to_free_reg = true;
     config.elide_redundant_zext = true;
+    config.fp_memory_in_xmm = true;
     config.fold_address_offsets = true;
     config.omit_block_frame = true;
     config.fast_dispatch_table_bits = 16;

@@ -25,6 +25,12 @@ class EmulatedDevices;
 
 namespace Core::HID {
 
+enum class ControllerInputMode {
+    Normal,
+    BigPictureGameplay,
+    Overlay,
+};
+
 class HIDCore {
 public:
     explicit HIDCore(Kernel::KernelCore& kernel);
@@ -103,6 +109,8 @@ public:
 
     /// Returns the npad id of the last controller that pushed a button
     NpadIdType GetLastActiveController() const;
+
+    void SetControllerInputMode(ControllerInputMode mode);
 
     /// Sets all emulated controllers into configuring mode.
     void EnableAllControllerConfiguration();

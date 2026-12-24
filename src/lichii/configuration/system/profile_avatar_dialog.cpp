@@ -61,8 +61,10 @@ ProfileAvatarDialog::ProfileAvatarDialog(QWidget* parent)
     background_row->setSpacing(10);
     auto* background_label = new QLabel(tr("Background"), this);
     background_label->setFont(Spotlight::Font(13, 600));
-    background_row->addWidget(background_label);
-    background_row->addSpacing(6);
+    if (!IsPhoneDialog()) {
+        background_row->addWidget(background_label);
+        background_row->addSpacing(6);
+    }
     for (const QColor& color : {QColor(Qt::white), Spotlight::Color::Accent(),
                                 Spotlight::Color::Success(), Spotlight::Color::Info(),
                                 Spotlight::Color::Warning()}) {
@@ -92,6 +94,9 @@ ProfileAvatarDialog::ProfileAvatarDialog(QWidget* parent)
     main_layout->setContentsMargins(0, 0, 0, 0);
     main_layout->setSpacing(20);
     main_layout->addWidget(avatar_list);
+    if (IsPhoneDialog()) {
+        main_layout->addWidget(background_label);
+    }
     main_layout->addLayout(background_row);
     main_layout->addWidget(buttons);
 
@@ -168,8 +173,11 @@ void ProfileAvatarDialog::LoadImages(const QVector<QPixmap>& avatar_images) {
     }
     RefreshAvatars();
 
-    const int scroll_bar = avatar_list->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
-    avatar_list->setFixedSize(AvatarCell * 6 + scroll_bar + 4, AvatarCell * 9 / 2);
+    avatar_list->setFixedHeight(AvatarCell * 9 / 2);
+    if (!IsPhoneDialog()) {
+        const int scroll_bar = avatar_list->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+        avatar_list->setFixedWidth(AvatarCell * 6 + scroll_bar + 4);
+    }
 }
 
 bool ProfileAvatarDialog::AreImagesLoaded() const {

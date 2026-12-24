@@ -192,6 +192,9 @@ public:
     // the access adds disp in its addressing mode.
     std::vector<std::pair<const void*, s32>> folded_address_adds;
 
+    /// A64 fp_memory_in_xmm.
+    bool fp_memory_in_xmm = false;
+
     /// A64 elide_redundant_zext.
     bool elide_redundant_zext = false;
 

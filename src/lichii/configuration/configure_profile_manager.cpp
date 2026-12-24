@@ -37,6 +37,7 @@
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "lichii/configuration/configure_profile_manager.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -77,12 +78,12 @@ QPixmap GetIcon(const Common::UUID& uuid) {
 
 class ProfileButton final : public QAbstractButton {
 public:
-    explicit ProfileButton(bool rail_) : rail{rail_} {
+    explicit ProfileButton(bool rail_, int avatar_size_ = 0) : rail{rail_}, avatar_size{avatar_size_} {
         setFocusPolicy(Qt::StrongFocus);
         setCursor(Qt::PointingHandCursor);
-        setFixedHeight(rail ? 62 : 68);
+        setFixedHeight(avatar_size ? qRound(avatar_size * 1.46) : rail ? 62 : 68);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        setFont(Spotlight::Font(16, 600));
+        setFont(Spotlight::Font(avatar_size ? qRound(avatar_size * 0.42) : 16, 600));
     }
 
     void SetProfile(const QStandardItem& item, bool current) {
@@ -104,7 +105,7 @@ protected:
                                         : Qt::transparent);
         painter.setPen(Spotlight::HasKeyboardFocus(this) ? QPen(Color::Accent(), 2) : Qt::NoPen);
         painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 12, 12);
-        const int size = rail ? 42 : 48;
+        const int size = avatar_size ? avatar_size : rail ? 42 : 48;
         const QRect avatar(rail ? 8 : 12, (height() - size) / 2, size, size);
         QPainterPath crop;
         crop.addEllipse(avatar);
@@ -114,9 +115,17 @@ protected:
         const int left = avatar.right() + 13;
         const int space = width() - left - 40;
         painter.setPen(Color::Text());
-        painter.drawText(QRect(left, rail ? 8 : 0, space, rail ? 24 : height()),
+        const bool subtitle = avatar_size && isChecked();
+        const int sub_height = subtitle ? qRound(size * 0.45) : 0;
+        painter.drawText(QRect(left, rail ? 8 : 0, space, rail ? 24 : height() - sub_height),
                          Qt::AlignVCenter | Qt::AlignLeft,
                          fontMetrics().elidedText(text(), Qt::ElideRight, space));
+        if (subtitle) {
+            painter.setPen(Color::TextSoft());
+            painter.setFont(Spotlight::Font(qRound(size * 0.34), 400));
+            painter.drawText(QRect(left, height() / 2 + 2, space, sub_height),
+                             Qt::AlignVCenter | Qt::AlignLeft, tr("Current profile"));
+        }
         if (rail) {
             painter.setPen(Color::TextSoft());
             painter.setFont(Spotlight::Font(13, 400));
@@ -134,6 +143,7 @@ protected:
 
 private:
     const bool rail;
+    const int avatar_size;
 };
 
 } // Anonymous namespace
@@ -264,6 +274,14 @@ QWidget* ConfigureProfileManager::CreateSwitcher(std::function<void()> manage) {
     refresh();
     connect(button, &QAbstractButton::clicked, this, [this, button, manage = std::move(manage)] {
         using namespace Spotlight;
+        const auto screen = button->screen()->geometry();
+        const auto factor = FormFactorForSize(screen.size());
+        const bool bp = factor != BigPictureFormFactor::Desktop;
+        const bool phone = factor == BigPictureFormFactor::Phone;
+        const bool tv = factor == BigPictureFormFactor::TV;
+        const auto px = [tv, scale = BigPictureTvScale(screen.size())](int large, int small) {
+            return tv ? qRound(large * scale) : small;
+        };
         auto* popup = new QWidget(button, Qt::Popup | Qt::FramelessWindowHint);
         popup->setAttribute(Qt::WA_DeleteOnClose);
         popup->setAttribute(Qt::WA_TranslucentBackground);
@@ -275,15 +293,26 @@ QWidget* ConfigureProfileManager::CreateSwitcher(std::function<void()> manage) {
             QStringLiteral("QWidget#profilePopover { background: %1; "
                            "border: 1px solid %2; border-radius: 18px; }")
                 .arg(CssColor(Color::DialogSolid()), CssColor(Color::StrokeSubtle())));
+        if (bp) {
+            panel->setStyleSheet(
+                QStringLiteral("QWidget#profilePopover { background: #15161E; "
+                               "border: 1px solid rgba(255,255,255,46); border-radius: %1px; }")
+                    .arg(px(33, phone ? 24 : 22)));
+        }
         outer->addWidget(panel);
         auto* panel_layout = new QVBoxLayout(panel);
         panel_layout->setContentsMargins(22, 20, 22, 22);
         panel_layout->setSpacing(12);
+        if (bp) {
+            const int pad = px(48, phone ? 20 : 28);
+            panel_layout->setContentsMargins(pad, phone ? 10 : pad, pad, phone ? 34 : pad);
+            panel_layout->setSpacing(px(22, 14));
+        }
         auto* heading = new QHBoxLayout;
-        auto* title = SettingsPage::Text(tr("Switch user"), 24);
-        title->setFont(DisplayFont(24));
+        auto* title = SettingsPage::Text(tr("Switch user"), px(40, 24));
+        title->setFont(DisplayFont(px(40, 24)));
         heading->addWidget(title, 1);
-        auto* close = new CircleButton(QStringLiteral("x"), 32);
+        auto* close = new CircleButton(QStringLiteral("x"), px(48, 32));
         close->setAccessibleName(tr("Close"));
         connect(close, &QAbstractButton::clicked, popup, &QWidget::close);
         heading->addWidget(close);
@@ -299,18 +328,23 @@ QWidget* ConfigureProfileManager::CreateSwitcher(std::function<void()> manage) {
         scroll->setWidget(list);
         scroll->viewport()->setAutoFillBackground(false);
         list->setAutoFillBackground(false);
+        ProfileButton* selected{};
         for (int row = 0; row < item_model->rowCount(); ++row) {
-            auto* entry = new ProfileButton(false);
+            auto* entry = new ProfileButton(false, bp ? px(52, phone ? 40 : 36) : 0);
             entry->SetProfile(*item_model->item(row),
                               row == Settings::values.current_user.GetValue());
+            if (entry->isChecked()) {
+                selected = entry;
+            }
             connect(entry, &QAbstractButton::clicked, this, [this, popup, row] {
                 popup->close();
                 SelectUserAt(row);
             });
             users->addWidget(entry);
         }
-        const QRect screen = button->screen()->availableGeometry();
-        scroll->setFixedHeight(std::min(list->minimumSizeHint().height(), screen.height() - 180));
+        const auto bounds = bp ? screen : button->screen()->availableGeometry();
+        scroll->setFixedHeight(std::min(list->minimumSizeHint().height(),
+                                        bounds.height() - px(340, 180)));
         panel_layout->addWidget(scroll);
         auto* actions = new QHBoxLayout;
         auto* add = new PillButton(tr("Add a profile"), QStringLiteral("plus"));
@@ -320,6 +354,10 @@ QWidget* ConfigureProfileManager::CreateSwitcher(std::function<void()> manage) {
             AddUser();
         });
         auto* profiles = SettingsPage::SectionLink(tr("Manage profiles"));
+        if (bp) {
+            add->SetButtonHeight(px(50, phone ? 38 : 34), px(21, 14));
+            profiles->setFont(Font(px(20, 14), 600));
+        }
         connect(profiles, &QAbstractButton::clicked, this, [popup, manage] {
             popup->close();
             manage();
@@ -328,12 +366,25 @@ QWidget* ConfigureProfileManager::CreateSwitcher(std::function<void()> manage) {
         actions->addStretch();
         actions->addWidget(profiles);
         panel_layout->addLayout(actions);
-        popup->setMinimumWidth(380);
+        if (bp) {
+            popup->setFixedWidth(phone ? screen.width() : px(600, 380));
+        } else {
+            popup->setMinimumWidth(380);
+        }
         popup->adjustSize();
         const QPoint anchor = button->mapToGlobal(QPoint(0, button->height()));
-        popup->move(std::min(anchor.x(), screen.right() - popup->width()),
-                    std::max(screen.top(), anchor.y() - popup->height()));
+        if (bp) {
+            popup->move(phone ? screen.left() : screen.right() + 1 - px(96, 48) - popup->width(),
+                        screen.top() + (phone ? screen.height() - popup->height() : px(130, 84)));
+        } else {
+            popup->move(std::min(anchor.x(), bounds.right() - popup->width()),
+                        std::max(bounds.top(), anchor.y() - popup->height()));
+        }
         popup->show();
+        if (bp && selected) {
+            selected->setFocus(Qt::TabFocusReason);
+            scroll->ensureWidgetVisible(selected);
+        }
     });
     return button;
 }
@@ -440,7 +491,7 @@ void ConfigureProfileManager::AddUser() {
 
     connect(dialog, &QDialog::rejected, dialog, &QObject::deleteLater);
 
-    dialog->show();
+    dialog->ShowWithControllerFocus();
 }
 
 void ConfigureProfileManager::EditUser() {
@@ -488,7 +539,7 @@ void ConfigureProfileManager::EditUser() {
 
     connect(dialog, &QDialog::rejected, dialog, &QObject::deleteLater);
 
-    dialog->show();
+    dialog->ShowWithControllerFocus();
 }
 
 void ConfigureProfileManager::ConfirmDeleteUser() {
@@ -498,7 +549,7 @@ void ConfigureProfileManager::ConfirmDeleteUser() {
     const auto username = GetAccountUsername(profile_manager, *uuid);
 
     confirm_dialog->SetInfo(username, index);
-    confirm_dialog->show();
+    confirm_dialog->ShowWithControllerFocus();
 }
 
 void ConfigureProfileManager::DeleteUser(const int index) {
@@ -540,6 +591,11 @@ ConfigureProfileManagerDeleteDialog::ConfigureProfileManagerDeleteDialog(QWidget
 ConfigureProfileManagerDeleteDialog::~ConfigureProfileManagerDeleteDialog() = default;
 
 void ConfigureProfileManagerDeleteDialog::SetInfo(const QString& username, int index) {
+    if (Spotlight::IsBigPictureActive()) {
+        auto* cancel = findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Cancel);
+        cancel->setDefault(true);
+        cancel->setFocus();
+    }
     setWindowTitle(tr("Delete %1?").arg(username));
     m_index = index;
 }

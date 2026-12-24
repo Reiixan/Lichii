@@ -771,7 +771,7 @@ private:
             which_word |= (static_cast<u32>(new_word) << bound_offsets[which_component]) &
                           component_mask[which_component];
         };
-        const auto to_fp_n = [](f32 base_value, size_t bits, size_t mantissa) {
+        const auto to_fp_n = [](f32 base_value, size_t mantissa) {
             constexpr size_t fp32_mantissa_bits = 23;
             u32 tmp_value = std::bit_cast<u32>((std::max)(base_value, 0.0f));
             size_t shift_towards = fp32_mantissa_bits - mantissa;
@@ -813,8 +813,7 @@ private:
                                  ((tmp_word >> 13) & mantissa_mask);
                 insert_to_word(half);
             } else {
-                insert_to_word(to_fp_n(in_component, component_sizes[which_component],
-                                       component_sizes[which_component] - 5));
+                insert_to_word(to_fp_n(in_component, component_sizes[which_component] - 5));
             }
         } else if constexpr (component_types[which_component] == ComponentType::SRGB) {
             if constexpr (component_swizzle[which_component] != Swizzle::A) {

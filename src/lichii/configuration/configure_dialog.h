@@ -221,6 +221,8 @@ private:
 
     Spotlight::SettingsPage* settings_page = nullptr;
     Spotlight::ToggleSwitch* start_fullscreen = nullptr;
+    Spotlight::ToggleSwitch* start_big_picture = nullptr;
+    Spotlight::ToggleSwitch* big_picture_boot_animation = nullptr;
     QSlider* background_tone = nullptr;
     QVector<UISettings::GameDir> game_dirs;
     Spotlight::ToggleSwitch* scan_game_folders = nullptr;

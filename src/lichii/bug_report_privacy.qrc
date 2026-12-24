@@ -1,0 +1,10 @@
+<!--
+SPDX-FileCopyrightText: Copyright 2026 Lichii Project
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+<RCC>
+    <qresource prefix="/bug-report">
+        <file alias="privacy.md">../../docs/nx2/bug-report-privacy.md</file>
+    </qresource>
+</RCC>

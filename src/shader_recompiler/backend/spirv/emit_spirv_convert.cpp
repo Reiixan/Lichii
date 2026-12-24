@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/frontend/ir/modifiers.h"
+#include "shader_recompiler/frontend/ir/value.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -38,6 +41,35 @@ Id ExtractS8(EmitContext& ctx, Id value) {
     } else {
         return ctx.OpBitFieldSExtract(ctx.U32[1], value, ctx.u32_zero_value, ctx.Const(8u));
     }
+}
+
+Id ConvertToHalf(EmitContext& ctx, Id value, IR::FpRounding rounding) {
+    const Id half{ctx.OpFConvert(ctx.F16[1], value)};
+    if (rounding == IR::FpRounding::DontCare || rounding == IR::FpRounding::RN) {
+        return half;
+    }
+    const Id back{ctx.OpFConvert(ctx.F32[1], half)};
+    ctx.Decorate(half, spv::Decoration::NoContraction);
+    ctx.Decorate(back, spv::Decoration::NoContraction);
+    const Id pair{ctx.OpCompositeConstruct(ctx.F16[2], half, ctx.Constant(ctx.F16[1], 0))};
+    const Id bits{ctx.OpBitcast(ctx.U32[1], pair)};
+    const Id smaller{ctx.OpISub(ctx.U32[1], bits, ctx.Const(1u))};
+    Id corrected;
+    if (rounding == IR::FpRounding::RZ) {
+        const Id away{ctx.OpFOrdGreaterThan(ctx.U1, ctx.OpFAbs(ctx.F32[1], back),
+                                           ctx.OpFAbs(ctx.F32[1], value))};
+        corrected = ctx.OpSelect(ctx.U32[1], away, smaller, bits);
+    } else {
+        const bool floor = rounding == IR::FpRounding::RM;
+        const Id adjust{floor ? ctx.OpFOrdGreaterThan(ctx.U1, back, value)
+                              : ctx.OpFOrdLessThan(ctx.U1, back, value)};
+        const Id negative{ctx.OpFOrdLessThan(ctx.U1, value, ctx.f32_zero_value)};
+        const Id larger{ctx.OpIAdd(ctx.U32[1], bits, ctx.Const(1u))};
+        const Id neighbor{floor ? ctx.OpSelect(ctx.U32[1], negative, larger, smaller)
+                                : ctx.OpSelect(ctx.U32[1], negative, smaller, larger)};
+        corrected = ctx.OpSelect(ctx.U32[1], adjust, neighbor, bits);
+    }
+    return ctx.OpCompositeExtract(ctx.F16[1], ctx.OpBitcast(ctx.F16[2], corrected), 0U);
 }
 } // Anonymous namespace
 
@@ -149,13 +181,13 @@ Id EmitConvertU32U64(EmitContext& ctx, Id value) {
     return ctx.OpUConvert(ctx.U32[1], value);
 }
 
-Id EmitConvertF16F32(EmitContext& ctx, Id value) {
+Id EmitConvertF16F32(EmitContext& ctx, IR::Inst* inst, Id value) {
+    const Id result{ConvertToHalf(ctx, value, inst->Flags<IR::FpControl>().rounding)};
 #ifdef __ANDROID__
-    return ctx.OpFConvert(ctx.F16[1], value);
+    return result;
 #else
-    const auto result = ctx.OpFConvert(ctx.F16[1], value);
-    const auto isOverflowing = ctx.OpIsNan(ctx.U1, result);
-    return ctx.OpSelect(ctx.F16[1], isOverflowing, ctx.Constant(ctx.F16[1], 0), result);
+    const Id is_nan{ctx.OpIsNan(ctx.U1, result)};
+    return ctx.OpSelect(ctx.F16[1], is_nan, ctx.Constant(ctx.F16[1], 0), result);
 #endif
 }
 

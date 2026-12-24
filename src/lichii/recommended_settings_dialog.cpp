@@ -13,6 +13,7 @@
 #include "lichii/recommended_settings_dialog.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
+#include "lichii/tools_dialog_layout.h"
 #include "lichii/spotlight/widgets.h"
 #include "qt_common/config/shared_translation.h"
 
@@ -118,45 +119,61 @@ protected:
 // rows than fit scroll inside it.
 class ChangeList : public QWidget {
 public:
-    explicit ChangeList(const std::vector<ChangeRow>& rows) {
-        constexpr int RowHeight = 44;
+    ChangeList(const std::vector<ChangeRow>& rows, const Spotlight::ToolsDialogLayout& look)
+        : plain(look.active) {
+        const int row_height = look.active ? look.Px(42, 30, 58) : 44;
         constexpr int VisibleRows = 6;
 
         auto* content = new QWidget;
         auto* column = new QVBoxLayout(content);
         column->setContentsMargins(0, 0, 0, 0);
         column->setSpacing(0);
-        const QIcon arrow = Spotlight::Icon(u"arrow-right", Spotlight::Color::TextMuted(), 14);
+        const int glyph = look.active ? look.Px(20, 14, 14) : 14;
+        const QIcon arrow = Spotlight::Icon(u"arrow-right", Spotlight::Color::TextMuted(), glyph);
         for (std::size_t i = 0; i < rows.size(); ++i) {
             if (i != 0) {
                 auto* divider = new Divider;
                 auto* inset = new QHBoxLayout;
-                inset->setContentsMargins(18, 0, 18, 0);
+                const int margin = look.active ? 0 : 18;
+                inset->setContentsMargins(margin, 0, margin, 0);
                 inset->addWidget(divider);
                 column->addLayout(inset);
             }
             auto* row = new QHBoxLayout;
-            row->setContentsMargins(16, 0, 16, 0);
-            row->setSpacing(10);
+            const int margin = look.active ? 0 : 16;
+            row->setContentsMargins(margin, 0, margin, 0);
+            row->setSpacing(look.phone ? 6 : 10);
             auto* name = new QLabel(rows[i].name);
-            name->setFont(Spotlight::Font(14, 500));
+            name->setFont(Spotlight::Font(look.active ? look.Px(20, 14, 14) : 14, 500));
             name->setWordWrap(true);
             Spotlight::SetTextColor(name, Spotlight::Color::Text());
             auto* previous = new QLabel(rows[i].previous);
-            previous->setFont(Spotlight::Font(13, 400));
-            Spotlight::SetTextColor(previous, Spotlight::Color::TextMuted());
+            const int size = look.active ? look.Px(20, 14, 14) : 13;
+            previous->setFont(Spotlight::Font(size, 400));
+            Spotlight::SetTextColor(previous, look.active ? Spotlight::Color::TextSoft()
+                                                          : Spotlight::Color::TextMuted());
             auto* to = new QLabel;
-            to->setPixmap(arrow.pixmap(14, 14));
+            to->setPixmap(arrow.pixmap(glyph, glyph));
             auto* current = new QLabel(rows[i].current);
-            current->setFont(Spotlight::Font(13, 600));
-            Spotlight::SetTextColor(current, Spotlight::Color::Success());
-            row->addWidget(name, 1);
+            current->setFont(Spotlight::Font(size, 600));
+            Spotlight::SetTextColor(current, look.active ? Spotlight::Color::AccentLight()
+                                                         : Spotlight::Color::Success());
+            auto* holder = new QWidget;
+            if (look.phone) {
+                auto* pair = new QVBoxLayout(holder);
+                pair->setContentsMargins(0, 5, 0, 5);
+                pair->setSpacing(5);
+                pair->addWidget(name);
+                pair->addLayout(row);
+                row->addStretch();
+            } else {
+                row->addWidget(name, 1);
+                holder->setLayout(row);
+            }
             row->addWidget(previous);
             row->addWidget(to);
             row->addWidget(current);
-            auto* holder = new QWidget;
-            holder->setMinimumHeight(RowHeight);
-            holder->setLayout(row);
+            holder->setMinimumHeight(row_height);
             column->addWidget(holder);
         }
 
@@ -173,12 +190,15 @@ public:
         scroll->setWidget(content);
         scroll->viewport()->setAutoFillBackground(false);
         content->setAutoFillBackground(false);
-        scroll->setFixedHeight(VisibleRows * (RowHeight + 1) - 1 + RowHeight / 2);
+        scroll->setFixedHeight(VisibleRows * (row_height + 1) - 1 + row_height / 2);
         layout->addWidget(scroll);
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
+        if (plain) {
+            return;
+        }
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(QPen(Spotlight::Color::StrokeSubtle(), 1));
@@ -186,6 +206,9 @@ protected:
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5),
                                 Spotlight::Radius::Inset, Spotlight::Radius::Inset);
     }
+
+private:
+    const bool plain;
 };
 
 QLabel* Footer(const QString& text) {
@@ -201,17 +224,23 @@ QAbstractButton* ShowChanges(Spotlight::Dialog& dialog, QStringView icon, const 
                              const QString& subtitle,
                              const std::vector<Settings::RecommendedSettingChange>& changes,
                              const QString& footer, QDialogButtonBox* buttons) {
-    dialog.SetIcon(icon, tint);
+    const Spotlight::ToolsDialogLayout look(&dialog);
+    dialog.SetIcon(icon, look.active ? Spotlight::Color::Accent() : tint);
     dialog.SetSubtitle(subtitle);
-    dialog.SetCardWidth(560);
+    dialog.SetCardWidth(look.CardWidth(560));
 
     auto* layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(14);
     if (!changes.empty()) {
-        layout->addWidget(new ChangeList(Describe(&dialog, changes)));
+        layout->addWidget(new ChangeList(Describe(&dialog, changes), look));
     }
-    layout->addWidget(Footer(footer));
+    auto* description = Footer(footer);
+    if (look.active) {
+        description->setFont(Spotlight::Font(look.Px(21, 14, 15), 400));
+        Spotlight::SetTextColor(description, Spotlight::Color::TextSoft());
+    }
+    layout->addWidget(description);
     buttons->setContentsMargins(0, 6, 0, 0);
     layout->addWidget(buttons);
     for (auto* button : buttons->buttons()) {

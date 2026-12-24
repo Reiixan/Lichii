@@ -18,8 +18,9 @@ TEST_CASE("Spatial cutscene replacement decodes sRGB into float without temporal
     // Star Fox's HDR mode feeds its spatial stand-in float colour.
     REQUIRE(DC::ValidColorFormats(PixelFormat::B10G11R11_FLOAT,
                                   PixelFormat::R16G16B16A16_FLOAT, false));
-    REQUIRE_FALSE(DC::ValidColorFormats(PixelFormat::B10G11R11_FLOAT,
-                                        PixelFormat::R16G16B16A16_FLOAT, true));
+    // HDR color can also be reconstructed into a half-float target with history.
+    REQUIRE(DC::ValidColorFormats(PixelFormat::B10G11R11_FLOAT,
+                                  PixelFormat::R16G16B16A16_FLOAT, true));
     for (const bool history : {false, true}) {
         REQUIRE(DC::ValidColorFormats(PixelFormat::B10G11R11_FLOAT,
                                       PixelFormat::B10G11R11_FLOAT, history));
@@ -125,5 +126,63 @@ TEST_CASE("Temporal replacement rejects invalid extents and nonfinite constants"
             REQUIRE_FALSE(DC::ValidGeometry({1280, 720}, {2560, 1440}, value, {1.0f, 1.0f}));
             REQUIRE_FALSE(DC::ValidGeometry({1280, 720}, {2560, 1440}, {}, value));
         }
+    }
+}
+
+TEST_CASE("Output motion uses display pixels and the current half-texel bias", "[dlss_contract]") {
+    const auto decode = [](u32 grid_y, u32 last_y, float offset) {
+        return DC::DecodeOutputMotion({60, grid_y}, {959, last_y}, {1919, 1079}, {1920, 1080},
+                                      {offset, -0.987654328f});
+    };
+    const auto frame = decode(34, 539, -0.15625f);
+    REQUIRE(frame);
+    REQUIRE(frame->jitter[0] == 0.34375f);
+    REQUIRE(frame->jitter[1] == -0.487654328f);
+    REQUIRE(2.0f * frame->scale[0] == 1.0f / 960.0f);
+    REQUIRE(2.0f * frame->scale[1] == 1.0f / 540.0f);
+    REQUIRE(decode(34, 539, -0.84375f)->jitter[0] == -0.34375f);
+    REQUIRE_FALSE(decode(33, 539, -0.15625f));
+    REQUIRE_FALSE(decode(34, 543, -0.15625f));
+    REQUIRE_FALSE(decode(34, 539, 0.01f));
+    REQUIRE_FALSE(decode(34, 539, std::numeric_limits<float>::quiet_NaN()));
+    REQUIRE_FALSE(DC::DecodeOutputMotion({60, 34}, {959, 539}, {1919, 1087}, {1920, 1080}, {}));
+}
+
+TEST_CASE("Full-frame motion reduction requires exact host extents", "[dlss_contract]") {
+    REQUIRE(DC::CanReduceOutputMotion({960, 540}, {1920, 1080}, {1920, 1080}));
+    REQUIRE(DC::CanReduceOutputMotion({1280, 720}, {2560, 1440}, {2560, 1440}));
+    REQUIRE_FALSE(DC::CanReduceOutputMotion({960, 540}, {1920, 1088}, {1920, 1080}));
+    REQUIRE_FALSE(DC::CanReduceOutputMotion({960, 540}, {1920, 1080}, {2560, 1440}));
+    REQUIRE_FALSE(DC::CanReduceOutputMotion({960, 540}, {960, 540}, {1920, 1080}));
+    REQUIRE_FALSE(DC::CanReduceOutputMotion({960, 544}, {1920, 1080}, {1920, 1080}));
+    const auto decoded = DC::DecodeOutputMotion({80, 45}, {1279, 719}, {2559, 1439},
+                                                {2560, 1440}, {-0.25f, -0.75f});
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded->scale[0] * 1280 == 0.5f);
+    REQUIRE(decoded->scale[1] * 720 == 0.5f);
+}
+
+TEST_CASE("Only Hogwarts output motion raises the temporal weight of moving pixels",
+          "[dlss_contract]") {
+    REQUIRE(DC::TemporalMotionWeight(true, std::nullopt) == 0.65f);
+    REQUIRE(DC::TemporalMotionWeight(false, std::nullopt) < 0.0f);
+    for (const bool hogwarts : {false, true}) {
+        REQUIRE(DC::TemporalMotionWeight(hogwarts, 0.3f) == 0.3f);
+        REQUIRE(DC::TemporalMotionWeight(hogwarts, 0.0f) == 0.0f);
+        REQUIRE(DC::TemporalMotionWeight(hogwarts, -1.0f) == -1.0f);
+    }
+}
+
+TEST_CASE("Hogwarts selects the host upscaler and honors explicit overrides", "[dlss_contract]") {
+    using Backend = DC::HogwartsUpscaler;
+    REQUIRE(DC::HogwartsPreference(false, "") == Backend::Fsr);
+    REQUIRE(DC::HogwartsPreference(true, "") == Backend::Dlss);
+    REQUIRE(DC::HogwartsPreference(true, "fsr") == Backend::Fsr);
+    REQUIRE(DC::HogwartsPreference(false, "dlss") == Backend::Fsr);
+    REQUIRE(DC::HogwartsPreference(true, "dlss") == Backend::Dlss);
+    for (bool enabled : {false, true}) {
+        REQUIRE(DC::HogwartsPreference(enabled, "native") == Backend::Native);
+        REQUIRE(DC::HogwartsPreference(enabled, "standin") == Backend::Standin);
+        REQUIRE(DC::HogwartsPreference(enabled, "spatial") == Backend::Native);
     }
 }

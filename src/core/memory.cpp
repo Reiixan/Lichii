@@ -67,6 +67,8 @@ struct Memory::Impl {
     void SetCurrentPageTable(Kernel::KProcess& process,
                              [[maybe_unused]] Kernel::Svc::CreateProcessFlag flags) {
         current_page_table = &process.GetPageTable().GetImpl();
+        page_watch_states.ResizeAndClear(
+            u64{1} << (current_page_table->GetAddressSpaceBits() - LICHII_PAGEBITS));
 
         bool use_fastmem = process.IsApplication() && Settings::IsFastmemEnabled();
 #ifdef HAS_HYPERVISOR
@@ -138,6 +140,7 @@ struct Memory::Impl {
         MapPages(page_table, base / LICHII_PAGESIZE, size / LICHII_PAGESIZE, target,
                  Common::PageType::Memory);
         ForgetReadTraps(GetInteger(base), size);
+        ResetPageWatch(GetInteger(base), size);
 
 #ifdef HAS_HYPERVISOR
         if (hv_vm) {
@@ -170,6 +173,7 @@ struct Memory::Impl {
         MapPages(page_table, base / LICHII_PAGESIZE, size / LICHII_PAGESIZE, 0,
                  Common::PageType::Unmapped);
         ForgetReadTraps(GetInteger(base), size);
+        ResetPageWatch(GetInteger(base), size);
 
         write_area_generation.fetch_add(1, std::memory_order_release);
         if (current_page_table->fastmem_arena) {
@@ -209,6 +213,7 @@ struct Memory::Impl {
             switch (page_type) {
             case Common::PageType::RasterizerCachedMemory:
                 if (protect_bytes > 0) {
+                    ResetPageWatch(protect_begin, protect_bytes);
                     host_buffer->Protect(protect_begin, protect_bytes, perms);
                     protect_bytes = 0;
                 }
@@ -221,6 +226,7 @@ struct Memory::Impl {
         }
 
         if (protect_bytes > 0) {
+            ResetPageWatch(protect_begin, protect_bytes);
             host_buffer->Protect(protect_begin, protect_bytes, perms);
         }
     }
@@ -538,12 +544,6 @@ struct Memory::Impl {
             return;
         }
 
-        if (current_page_table->fastmem_arena) {
-            const auto perm{debug ? Common::MemoryPermission{}
-                                  : Common::MemoryPermission::ReadWrite};
-            host_buffer->Protect(vaddr, size, perm);
-        }
-
         // Iterate over a contiguous CPU address space, marking/unmarking the region.
         // The region is at a granularity of CPU pages.
 
@@ -553,6 +553,15 @@ struct Memory::Impl {
         for (u64 i = 0; i < num_pages; ++i, vaddr += LICHII_PAGESIZE) {
             auto& entry = current_page_table->entries.GetUnchecked(vaddr >> LICHII_PAGEBITS);
             const auto [pointer, type, block] = entry.PointerTypeBlock(true);
+            // A page the rasterizer still caches stays protected without its watchpoint.
+            if (current_page_table->fastmem_arena &&
+                (debug || type != Common::PageType::RasterizerCachedMemory)) {
+                const u64 page = Common::AlignDown(vaddr, LICHII_PAGESIZE);
+                ResetPageWatch(page, LICHII_PAGESIZE);
+                host_buffer->Protect(page, LICHII_PAGESIZE,
+                                     debug ? Common::MemoryPermission{}
+                                           : Common::MemoryPermission::ReadWrite);
+            }
             if (debug) {
                 // Switch page type to debug if now debug
                 switch (type) {
@@ -644,12 +653,16 @@ struct Memory::Impl {
             }
             if (!cached) {
                 perm |= Common::MemoryPermission::Write;
-                host_buffer->Protect(vaddr, size, perm);
-            } else if (perm != Common::MemoryPermission{} && ReadTrapsEnabled()) {
-                ProtectCachedRegion(vaddr, size, perm);
-            } else {
-                host_buffer->Protect(vaddr, size, perm);
             }
+            const bool read_traps =
+                cached && perm != Common::MemoryPermission{} && ReadTrapsEnabled();
+            ForEachRegionToProtect(vaddr, size, cached, [&](u64 begin, u64 bytes) {
+                if (read_traps) {
+                    ProtectCachedRegion(begin, bytes, perm);
+                } else {
+                    host_buffer->Protect(begin, bytes, perm);
+                }
+            });
         }
 
         // Iterate over a contiguous CPU address space, which corresponds to the specified GPU
@@ -707,6 +720,72 @@ struct Memory::Impl {
                     UNREACHABLE();
                 }
             }
+        }
+    }
+
+    /// Calls `protect` on the parts of `[vaddr, vaddr + size)` whose host protection has to change
+    /// for the pages to become (un)cached. A page the guest keeps writing between GPU uses would
+    /// change twice per use, so after a few times it stays protected while uncached. The page
+    /// table already lets accesses through then, and one that goes through fastmem faults once and
+    /// is recompiled to use the page table, as for any cached page.
+    template <typename Protect>
+    void ForEachRegionToProtect(u64 vaddr, u64 size, bool cached, Protect&& protect) {
+        const u64 page_begin = vaddr >> LICHII_PAGEBITS;
+        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
+        const auto protect_run = [&](u64 begin, u64 end) {
+            if (end > begin) {
+                protect(begin << LICHII_PAGEBITS, (end - begin) << LICHII_PAGEBITS);
+            }
+        };
+        page_watch_states.CommitRegion(page_begin, page_end);
+        if (cached) {
+            // Pages between two that change are protected already: one call covers them all.
+            u64 change_begin = page_end;
+            u64 change_end = page_end;
+            for (u64 page = page_begin; page != page_end; ++page) {
+                auto& state = page_watch_states.GetUnchecked(page);
+                const u8 value = state.load(std::memory_order_relaxed);
+                if ((value & WatchHeld) != 0) {
+                    state.store(value & ~WatchHeld, std::memory_order_relaxed);
+                } else if (current_page_table->entries[page].Type() !=
+                           Common::PageType::RasterizerCachedMemory) {
+                    change_begin = (std::min)(change_begin, page);
+                    change_end = page + 1;
+                }
+            }
+            protect_run(change_begin, change_end);
+            return;
+        }
+        u64 run_begin = page_begin;
+        for (u64 page = page_begin; page != page_end; ++page) {
+            auto& state = page_watch_states.GetUnchecked(page);
+            const u8 value = state.load(std::memory_order_relaxed);
+            if ((value & WatchHeld) == 0) {
+                if (current_page_table->entries[page].Type() !=
+                    Common::PageType::RasterizerCachedMemory) {
+                    // Uncached already, and not protected then: there is nothing to keep.
+                    continue;
+                }
+                if (value < WatchHoldAfter) {
+                    state.store(value + 1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (Common::HostPageSize != LICHII_PAGESIZE) {
+                    // It would keep its neighbours in the same host page protected too.
+                    continue;
+                }
+                state.store(value | WatchHeld, std::memory_order_relaxed);
+            }
+            protect_run(run_begin, page);
+            run_begin = page + 1;
+        }
+        protect_run(run_begin, page_end);
+    }
+
+    /// The host protection of these pages was replaced: none of them is held any more.
+    void ResetPageWatch(u64 vaddr, u64 size) {
+        if (page_watch_states.size() != 0) {
+            page_watch_states.ZeroRegion(vaddr >> LICHII_PAGEBITS, (vaddr + size) >> LICHII_PAGEBITS);
         }
     }
 
@@ -1707,6 +1786,10 @@ struct Memory::Impl {
     std::vector<std::pair<u64, u64>> armed_read_trap_protect_runs;
     std::atomic<size_t> armed_read_trap_count{};
     mutable std::mutex read_trap_mutex;
+    /// Per guest page: how often it stopped being cached, and whether it kept its protection then.
+    static constexpr u8 WatchHeld = 0x80;
+    static constexpr u8 WatchHoldAfter = 8;
+    Common::SparseLargeVector<std::atomic<u8>> page_watch_states;
     std::span<Core::GPUDirtyMemoryManager> gpu_dirty_managers;
     std::mutex sys_core_guard;
 #ifdef __ANDROID__

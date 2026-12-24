@@ -45,6 +45,16 @@ public:
     using Word = std::uint32_t;
     using Address = std::uint64_t;
     using Descriptor = std::array<Word, 64>;
+    // A release or dependent action can expose the results before another launch.
+    static bool PublishesCompletion(const Descriptor& qmd) {
+        for (const auto base : ReleaseSlots) {
+            if (qmd[base + 1] & (1U << 23)) {
+                return true;
+            }
+        }
+        return (qmd[16] & 1U) != 0;
+    }
+
     struct RejectShaderDispatch { bool operator()(const Descriptor&) const { return false; } };
     /// A scheduler with a table of its own, not the one the channels share: the split GPU thread's
     /// front runs the scheduling ahead of its back to know what the launches release

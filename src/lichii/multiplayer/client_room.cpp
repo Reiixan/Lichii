@@ -12,15 +12,16 @@
 #include <QTime>
 #include <QtConcurrentRun>
 #include "common/logging.h"
-#include "network/announce_multiplayer_session.h"
-#include "ui_client_room.h"
-#include "qt_common/game_list/game_list_p.h"
 #include "lichii/multiplayer/client_room.h"
 #include "lichii/multiplayer/message.h"
 #include "lichii/multiplayer/moderation_dialog.h"
+#include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "network/announce_multiplayer_session.h"
+#include "qt_common/game_list/game_list_p.h"
+#include "ui_client_room.h"
 
 ClientRoomWindow::ClientRoomWindow(QWidget* parent)
     : Spotlight::Dialog(parent), ui(std::make_unique<Ui::ClientRoom>()) {
@@ -67,6 +68,31 @@ ClientRoomWindow::ClientRoomWindow(QWidget* parent)
 }
 
 ClientRoomWindow::~ClientRoomWindow() = default;
+
+void ClientRoomWindow::PrepareForShow() {
+    const bool moderator = !ui->moderation->isHidden();
+    if (room_form) {
+        room_form.reset();
+        ui->moderation->setVisible(moderator);
+        ui->chat->setMinimumHeight(0);
+        SetIcon(u"chat-circle", Spotlight::Color::Success());
+    }
+    ui->chat->PrepareForShow(parentWidget()->window()->size());
+    if (!Spotlight::IsBigPictureActive()) {
+        return;
+    }
+    const Multiplayer::RoomMetrics metrics(parentWidget()->window()->size());
+    SetIcon(u"users", Spotlight::Color::Accent());
+    room_form = std::make_unique<Multiplayer::RoomForm>(this, metrics, 1500, 1000);
+    ui->chat->setMinimumHeight(metrics.Pixels(365, 245, 450));
+    room_form->grid->addWidget(room_form->Take(ui->description), 0, 0, 1, 2);
+    room_form->grid->addWidget(room_form->Take(ui->chat), 1, 0, 1, 2);
+    room_form->grid->setRowStretch(1, 1);
+    room_form->buttons->addWidget(room_form->Take(ui->moderation));
+    room_form->buttons->addWidget(room_form->Take(ui->disconnect));
+    ui->moderation->setVisible(moderator);
+    room_form->Finish(metrics);
+}
 
 void ClientRoomWindow::SetModPerms(bool is_mod) {
     ui->chat->SetModPerms(is_mod);

@@ -5,7 +5,9 @@
 #include <utility>
 #include "common/settings.h"
 #include "ui_configure_touchscreen_advanced.h"
+#include "lichii/configuration/configure_input_stepper.h"
 #include "lichii/configuration/configure_touchscreen_advanced.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 
 ConfigureTouchscreenAdvanced::ConfigureTouchscreenAdvanced(QWidget* parent)
@@ -26,6 +28,14 @@ ConfigureTouchscreenAdvanced::ConfigureTouchscreenAdvanced(QWidget* parent)
     for (const auto& [slider, label] : sliders) {
         connect(slider, &QSlider::valueChanged, label, qOverload<int>(&QLabel::setNum));
         label->setNum(slider->value());
+    }
+    if (Spotlight::IsBigPictureActive()) {
+        using ConfigurationShared::UseInputStepper;
+        ui->label_2->setMinimumWidth(0);
+        ui->label_2->setWordWrap(true);
+        UseInputStepper(ui->diameter_x_boxRow, ui->label_3, ui->diameter_x_box, ui->diameter_x_value);
+        UseInputStepper(ui->diameter_y_boxRow, ui->label_4, ui->diameter_y_box, ui->diameter_y_value);
+        UseInputStepper(ui->angle_boxRow, ui->label_5, ui->angle_box, ui->angle_value);
     }
 }
 

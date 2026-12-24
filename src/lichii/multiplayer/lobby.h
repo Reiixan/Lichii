@@ -19,6 +19,10 @@ namespace Ui {
 class Lobby;
 }
 
+namespace Multiplayer {
+class RoomForm;
+}
+
 class LobbyModel;
 class LobbyFilterProxyModel;
 
@@ -45,6 +49,7 @@ public:
      */
     void UpdateGameList(QStandardItemModel* list);
     void RetranslateUi();
+    void PrepareForShow();
 
 public slots:
     /**
@@ -94,6 +99,7 @@ private:
     QString PasswordPrompt();
 
     std::unique_ptr<Ui::Lobby> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
 
     QStandardItemModel* model{};
     QStandardItemModel* game_list{};

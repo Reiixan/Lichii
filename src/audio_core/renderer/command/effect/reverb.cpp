@@ -198,11 +198,10 @@ static void UpdateReverbEffectParameter(const ReverbInfo::ParameterVersion2& par
  *
  * @param params                        - Input parameters to update the state.
  * @param state                         - State to be updated.
- * @param workbuffer                    - Game-supplied memory for the state. (Unused)
  * @param long_size_pre_delay_supported - Use a longer pre-delay time before reverb begins.
  */
 static void InitializeReverbEffect(const ReverbInfo::ParameterVersion2& params,
-                                   ReverbInfo::State& state, const CpuAddr workbuffer,
+                                   ReverbInfo::State& state,
                                    const bool long_size_pre_delay_supported) {
     state = {};
 
@@ -239,11 +238,9 @@ static void InitializeReverbEffect(const ReverbInfo::ParameterVersion2& params,
  * @param inputs        - Array of input mix buffers to copy.
  * @param outputs       - Array of output mix buffers to receive copy.
  * @param channel_count - Number of channels in inputs and outputs.
- * @param sample_count  - Number of samples within each channel.
  */
 static void ApplyReverbEffectBypass(std::span<std::span<const s32>> inputs,
-                                    std::span<std::span<s32>> outputs, const u32 channel_count,
-                                    const u32 sample_count) {
+                                    std::span<std::span<s32>> outputs, const u32 channel_count) {
     for (u32 i = 0; i < channel_count; i++) {
         if (inputs[i].data() != outputs[i].data()) {
             std::memcpy(outputs[i].data(), inputs[i].data(), outputs[i].size_bytes());
@@ -423,11 +420,11 @@ static void ApplyReverbEffect(const ReverbInfo::ParameterVersion2& params, Rever
             ApplyReverbEffect<6>(params, state, inputs, outputs, sample_count);
             break;
         default:
-            ApplyReverbEffectBypass(inputs, outputs, params.channel_count, sample_count);
+            ApplyReverbEffectBypass(inputs, outputs, params.channel_count);
             break;
         }
     } else {
-        ApplyReverbEffectBypass(inputs, outputs, params.channel_count, sample_count);
+        ApplyReverbEffectBypass(inputs, outputs, params.channel_count);
     }
 }
 
@@ -463,7 +460,7 @@ void ReverbCommand::Process(const AudioRenderer::CommandListProcessor& processor
         if (parameter.state == ReverbInfo::ParameterState::Updating) {
             UpdateReverbEffectParameter(parameter, *state_);
         } else if (parameter.state == ReverbInfo::ParameterState::Initialized) {
-            InitializeReverbEffect(parameter, *state_, workbuffer, long_size_pre_delay_supported);
+            InitializeReverbEffect(parameter, *state_, long_size_pre_delay_supported);
         }
     }
     ApplyReverbEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,

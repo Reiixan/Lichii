@@ -7,7 +7,6 @@
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QListWidgetItem>
@@ -26,6 +25,7 @@
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
 #include "lichii/configuration/configure_network.h"
+#include "qt_common/abstract/file_picker.h"
 #include "ui_configure_network.h"
 
 namespace {
@@ -78,7 +78,7 @@ ConfigureNetwork::ConfigureNetwork(const Core::System& system_, QWidget* parent)
         network_interface_missing.clear();
     });
     connect(ui->redirect_ca_browse, &QPushButton::clicked, this, [this] {
-        const QString path = QFileDialog::getOpenFileName(
+        const QString path = QtCommon::FilePicker::ChooseOpenFile(
             this, tr("Select the CA certificate"), QFileInfo(ui->redirect_ca->text()).dir().path(),
             tr("DER certificates (*.der *.cer *.crt);;All files (*)"));
         if (!path.isEmpty()) {

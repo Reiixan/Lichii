@@ -12,7 +12,6 @@
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/settings.h"
-#include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -32,7 +31,7 @@ namespace Service::HID {
 NPad::NPad(Core::HID::HIDCore& hid_core_, KernelHelpers::ServiceContext& service_context_)
     : hid_core{hid_core_}
     , service_context{service_context_}
-    , npad_resource{hid_core_.kernel, service_context}
+    , npad_resource{service_context}
     , abstracted_pads{{
         AbstractPad{hid_core_.kernel},
         AbstractPad{hid_core_.kernel},
@@ -514,8 +513,7 @@ void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HI
     }
 }
 
-void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing,
-                    bool step_status) {
+void NPad::OnUpdate(Kernel::KernelCore& kernel, bool step_status) {
     if (ref_counter == 0) {
         hid_core.SetJoycon2GuestMouseActive(false);
         return;
@@ -730,7 +728,7 @@ Result NPad::SetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Cor
         std::erase(style_set_aruids, aruid);
         style_set_aruids.push_back(aruid);
         hid_core.SetSupportedStyleTag({supported_style_set});
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -770,7 +768,7 @@ Result NPad::SetSupportedNpadIdType(Kernel::KernelCore& kernel, u64 aruid, std::
     Result result = npad_resource.SetSupportedNpadIdType(aruid, supported_npad_list);
 
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
 
     return result;
@@ -790,7 +788,7 @@ Result NPad::SetNpadHandheldActivationMode(Kernel::KernelCore& kernel, u64 aruid
     std::scoped_lock lock{mutex};
     Result result = npad_resource.SetNpadHandheldActivationMode(aruid, mode);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -1198,7 +1196,7 @@ Result NPad::ApplyNpadSystemCommonPolicy(Kernel::KernelCore& kernel, u64 aruid) 
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.ApplyNpadSystemCommonPolicy(aruid, false);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -1207,7 +1205,7 @@ Result NPad::ApplyNpadSystemCommonPolicyFull(Kernel::KernelCore& kernel, u64 aru
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.ApplyNpadSystemCommonPolicy(aruid, true);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -1216,7 +1214,7 @@ Result NPad::ClearNpadSystemCommonPolicy(Kernel::KernelCore& kernel, u64 aruid) 
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.ClearNpadSystemCommonPolicy(aruid);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }

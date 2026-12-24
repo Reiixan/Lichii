@@ -19,11 +19,10 @@ class ServiceManager;
 }
 
 namespace Service::Glue::Time {
-class StandardSteadyClockResource;
 
 class AlarmWorker {
 public:
-    explicit AlarmWorker(Core::System& system, StandardSteadyClockResource& steady_clock_resource);
+    explicit AlarmWorker(Core::System& system);
     ~AlarmWorker();
 
     void Initialize(std::shared_ptr<Service::PSC::Time::ServiceManager> time_m);
@@ -49,7 +48,6 @@ private:
     Kernel::KReadableEvent* m_event{};
     Kernel::KEvent* m_timer_event{};
     std::shared_ptr<Core::Timing::EventType> m_timer_timing_event;
-    StandardSteadyClockResource& m_steady_clock_resource;
 };
 
 } // namespace Service::Glue::Time

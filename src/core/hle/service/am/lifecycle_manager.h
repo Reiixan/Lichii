@@ -10,10 +10,6 @@
 #include "core/hle/service/am/am_types.h"
 #include "core/hle/service/os/event.h"
 
-namespace Core {
-class System;
-}
-
 namespace Service::AM {
 
 enum class ActivityState : u32 {
@@ -37,8 +33,7 @@ enum class SuspendMode : u32 {
 
 class LifecycleManager {
 public:
-    explicit LifecycleManager(Core::System& system, KernelHelpers::ServiceContext& context,
-                              bool is_application);
+    explicit LifecycleManager(KernelHelpers::ServiceContext& context, bool is_application);
     ~LifecycleManager();
 
 public:
@@ -166,7 +161,6 @@ private:
     bool m_is_application{};
     bool m_focus_state_changed_notification_enabled{true};
     bool m_operation_mode_changed_notification_enabled{true};
-    bool m_hdcp_state_changed_notification_enabled{true};
     bool m_performance_mode_changed_notification_enabled{true};
     bool m_resume_notification_enabled{};
 

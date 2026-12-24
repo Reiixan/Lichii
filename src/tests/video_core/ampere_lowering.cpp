@@ -533,7 +533,11 @@ TEST_CASE("Ampere integer-to-float conversions take immediates", "[video_core][a
     CHECK(lowered.instructions[0] == 0x010420000007f007ULL);
     CHECK(lowered.instructions[1] == 0x010438000007f004ULL);
     const Instruction warp_sync{{0x00007348, 0x00000007, 0x03800000, 0x000fe800}};
-    const auto rejected = LowerToMaxwell(std::array{code[0], code[1], warp_sync, EXIT});
+    const auto synced = LowerToMaxwell(std::array{code[0], code[1], warp_sync, EXIT});
+    REQUIRE(synced);
+    CHECK(synced.instructions.size() == 3);
+    const Instruction unsupported_op{{0x00007fff, 0x00000007, 0x03800000, 0x000fe800}};
+    const auto rejected = LowerToMaxwell(std::array{code[0], code[1], unsupported_op, EXIT});
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error == "unsupported native opcode");
     CHECK(rejected.error_offset == 0x20);

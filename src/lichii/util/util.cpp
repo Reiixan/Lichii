@@ -4,11 +4,13 @@
 // SPDX-FileCopyrightText: 2015 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <QApplication>
 #include <QPainter>
 
 #include "applets/qt_profile_select.h"
 #include "core/frontend/applets/profile_select.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/util/util.h"
 #include "qt_common/config/uisettings.h"
@@ -69,7 +71,9 @@ const std::optional<Common::UUID> GetProfileID() {
             .display_options = {},
             .purpose = Service::AM::Frontend::UserSelectionPurpose::General,
         };
-        QtProfileSelectionDialog dialog(*QtCommon::system, QtCommon::rootObject, parameters);
+        auto* parent = Spotlight::IsBigPictureActive() ? QApplication::activeModalWidget() : nullptr;
+        QtProfileSelectionDialog dialog(*QtCommon::system, parent ? parent : QtCommon::rootObject,
+                                        parameters);
         dialog.setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowTitleHint |
                               Qt::WindowSystemMenuHint | Qt::WindowCloseButtonHint);
         dialog.setWindowModality(Qt::WindowModal);

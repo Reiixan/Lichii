@@ -8,6 +8,8 @@
 #include "hid_core/hid_types.h"
 #include "ui_configure_vibration.h"
 #include "lichii/configuration/configure_vibration.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 
 namespace {
@@ -30,7 +32,9 @@ void LinkEnabled(QCheckBox* box, QSlider* slider, QLabel* label) {
 ConfigureVibration::ConfigureVibration(QWidget* parent, Core::HID::HIDCore& hid_core_)
     : Spotlight::Dialog(parent), ui(std::make_unique<Ui::ConfigureVibration>()), hid_core{hid_core_} {
     ui->setupUi(this);
-    layout()->setSizeConstraint(QLayout::SetFixedSize);
+    if (!Spotlight::IsBigPictureActive()) {
+        layout()->setSizeConstraint(QLayout::SetFixedSize);
+    }
     SetIcon(QStringLiteral("wave-sine"), Spotlight::Color::Accent());
     for (auto* section : {ui->labelVibrationSection, ui->labelSettingsSection}) {
         QFont font = section->font();
@@ -93,6 +97,54 @@ ConfigureVibration::ConfigureVibration(QWidget* parent, Core::HID::HIDCore& hid_
     }
 
     RetranslateUI();
+    if (!Spotlight::IsBigPictureActive()) {
+        return;
+    }
+    ui->vibrationStrengthGroup->setMinimumWidth(0);
+    ui->playerColumns->setSpacing(12);
+    if (Spotlight::FormFactorForSize(parent->window()->size()) ==
+        Spotlight::BigPictureFormFactor::Phone) {
+        ui->playerColumns->setDirection(QBoxLayout::TopToBottom);
+    }
+    const auto add_switch = [](QHBoxLayout* row, QCheckBox* source) {
+        auto* label = new QLabel(source->text());
+        label->setWordWrap(true);
+        auto* toggle = Spotlight::SettingsPage::BindToggle(source);
+        toggle->setAccessibleName(source->text());
+        toggle->setToolTip(source->toolTip());
+        label->setBuddy(toggle);
+        source->hide();
+        row->setSpacing(8);
+        row->insertWidget(0, label);
+        row->addWidget(toggle);
+    };
+    const std::array rows{ui->playerRow1, ui->playerRow2, ui->playerRow3, ui->playerRow4,
+                          ui->playerRow5, ui->playerRow6, ui->playerRow7, ui->playerRow8};
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        auto* slider = vibration_sliders[i];
+        slider->setAccessibleName(vibration_checkboxes[i]->text());
+        slider->setMinimumWidth(56);
+        slider->setMaximumWidth(200);
+        rows[i]->setStretchFactor(slider, 1);
+        vibration_labels[i]->setFixedWidth(vibration_labels[i]->fontMetrics().horizontalAdvance(
+            QStringLiteral("150%")) + 6);
+        add_switch(rows[i], vibration_checkboxes[i]);
+    }
+    int index = 0;
+    for (auto* source : {ui->checkBoxAccurateVibration, ui->checkBoxDualSenseHaptics,
+                         ui->checkBoxFrequencyRumble, ui->checkBoxTriggerRumble}) {
+        auto* row = new QHBoxLayout;
+        ui->settingsLayout->insertLayout(index++, row);
+        row->addStretch();
+        add_switch(row, source);
+    }
+    ui->sliderTriggerRumble->setAccessibleName(ui->checkBoxTriggerRumble->text());
+    ui->labelTriggerHint->setWordWrap(true);
+    for (QWidget* widget : std::array<QWidget*, 3>{ui->sliderTriggerRumble, ui->labelTriggerRumble,
+                                                  ui->labelTriggerHint}) {
+        widget->setVisible(ui->checkBoxTriggerRumble->isChecked());
+        connect(ui->checkBoxTriggerRumble, &QCheckBox::toggled, widget, &QWidget::setVisible);
+    }
 }
 
 ConfigureVibration::~ConfigureVibration() {

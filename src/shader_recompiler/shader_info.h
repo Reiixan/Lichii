@@ -180,6 +180,9 @@ struct StorageBufferDescriptor {
     u32 indirect_offset{~0U};
     /// How far the program's stores reach past the pointer (unbounded unless proven)
     StorageWriteExtent write_extent{};
+    /// When set, the constant buffer holds an Ampere bindless cbuf descriptor (`cx[URn][offset]`):
+    /// bits 0..44 = (gpu_va >> 4), bits 45..62 = (size >> 4).
+    bool is_bindless_cbuf{false};
 
     auto operator<=>(const StorageBufferDescriptor&) const = default;
 };

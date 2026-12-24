@@ -12,6 +12,7 @@
 #include <QPainterPath>
 #include <QScrollBar>
 
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 
 LobbyRoomView::LobbyRoomView(QWidget* parent) : QTreeView(parent) {
@@ -119,12 +120,15 @@ void LobbyRoomView::drawRow(QPainter* painter, const QStyleOptionViewItem& optio
                             const QModelIndex& index) const {
     const bool selected = selectionModel() && selectionModel()->isSelected(index);
     const bool hovered = hovered_row.isValid() && hovered_row == index.siblingAtColumn(0);
-    if (selected || hovered) {
+    const bool bp = Spotlight::IsBigPictureActive();
+    if (bp || selected || hovered) {
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(selected ? Spotlight::Color::AccentSoft()
-                                   : Spotlight::Color::RowHover());
+        painter->setPen(bp && selected && hasFocus() ? QPen(Spotlight::Color::Accent(), 2)
+                                                     : Qt::NoPen);
+        painter->setBrush(selected  ? Spotlight::Color::AccentSoft()
+                          : hovered ? Spotlight::Color::RowHover()
+                                    : Spotlight::Color::FillFaint());
         painter->drawRoundedRect(QRectF(option.rect).adjusted(6, 2, -6, -2),
                                  Spotlight::Radius::Small, Spotlight::Radius::Small);
         painter->restore();

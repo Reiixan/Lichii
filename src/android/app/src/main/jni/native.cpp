@@ -685,9 +685,6 @@ std::pair<u32, std::string> get_pretty_cpus() {
     std::string cpus;
 
     if (!core_layout.empty()) {
-        const CpuPartInfo* lowest_part = nullptr;
-        u32 lowest_part_id = 0xFFFFFFFF;
-
         for (const auto& [midr, count] : core_layout) {
             const auto vendor = (midr >> 24) & 0xff;
             const auto part = (midr >> 4) & 0xfff;

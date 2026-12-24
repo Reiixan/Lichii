@@ -1,6 +1,6 @@
 # Translating
 
-This directory stores translation patches (TS files) for the Lichii Qt frontend. This directory is linked with the [Eden project on Transifex](https://app.transifex.com/edenemu/eden-emulator), so you can update the translation by executing `tx pull -t -a` in the root of this repository. If you want to contribute to the translation, please go the Transifex link and submit your translation there.
+This directory stores Qt translation files (`.ts`) for the Lichii Qt frontend. These files originated from upstream Eden's Transifex project; to contribute or update translations for Lichii, edit the relevant `.ts` file and open a pull request on GitHub (see `tools/translations/qt-source.sh` for regenerating `en.ts`).
 
 When creating/improving translations, please keep in mind:
 

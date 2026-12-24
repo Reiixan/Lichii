@@ -1,52 +1,25 @@
-# User Handbook - Working with Updates/DLC in Eden
+# User Handbook - Working with Updates/DLC
 
-Use this guide when you want to install Updates or DLC for your games in Eden.
+Use this guide when you want to install or disable separate Update or DLC files in Lichii.
 
-<aside>
+> **Note:** Merged NSP/XCI files that already combine the base game with Updates/DLC do not require installation to NAND.
 
-***NOTE***: This applies to separate Update/DLC files, not "merged" NSP/XCI's which include the base game and Updates/DLC applied on top of them in a single file.  These files work in Eden, but would not require the following steps.
+## Prerequisites
 
-</aside>
-
-**[See here](https://evilperson1337.notion.site/Working-with-Updates-DLC-in-Eden-2b057c2edaf681dfb65dfc4dd96980c0) for an illustrated guide.**
-
----
-
-### Pre-Requisites
-
-1. Eden already setup and configured for your platform.
-2. Update or DLC files you are authorized to copy and use. Lichii does not provide these files or download sources for them.
-
----
+- Lichii configured with keys and firmware.
+- Update or DLC files you are authorized to copy and use. Lichii does not provide these files or download sources for them.
 
 ## Installing Updates/DLC
 
-1. Open Eden to the Main Window.
-2. Select *File > Install Files to NAND...*.
-3. Navigate to the Update/DLC files you want to install.
-    <aside>
-    
-    ***TIP***: You can install multiple files at once by selecting multiple files in this window.
-    
-    </aside>
-    
-4. The file(s) will be scanned for validity and then a confirmation window will appear, select *Install* to begin installation.
-    <aside>
-    
-    ***TIP***: You can deselect any that you do not want to install with the checkbox by each entry.
-    
-    </aside>
-    
-5. Upon installation, you will get a prompt saying it was installed successfully.    
-6. Look at the *Add-Ons* column in the main window, you should now see the additional installed content reflected.
-
----
+1. Open Lichii and select **File > Install Files to NAND...**.
+2. Select one or more Update/DLC files.
+3. Review the confirmation dialog (uncheck any items you do not want to install) and click **Install**.
+4. Once complete, the installed content appears in the game's **Add-Ons** column.
 
 ## Disabling Updates/DLC
 
-Upon occasion you may find that you want to disable a certain DLC or Update (incompatibility with a mod, causes significant regression, etc.). Luckily the process if very easy to do so.
+To temporarily disable an installed Update or DLC:
 
-1. *Right-Click* the game for which you want to disable the additional content.
-2. Select *Configure Game.*
-3. Uncheck the box next to the DLC or Update you want to disable and hit **OK**.
-4. The listing should now reflect that it has been disabled with a **[D]** before the entry.  If you load the game, you will observe that the reported version is not updated (assuming the game reports this information).
+1. Right-click the game and choose **Game settings**.
+2. Open **Add-ons**, switch to **Updates and DLC**, and turn off the Update or DLC entry.
+3. Select **Library** to apply the changes. The entry is marked with `[D]` in the Add-Ons column while disabled.

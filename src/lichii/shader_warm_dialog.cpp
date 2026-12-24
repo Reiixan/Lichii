@@ -20,6 +20,7 @@
 #include <QVBoxLayout>
 
 #include "common/settings.h"
+#include "lichii/game_dialog_layout.h"
 #include "lichii/shader_warm_dialog.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
@@ -117,15 +118,16 @@ ShaderWarmDialog::ShaderWarmDialog(Core::System& system_, std::filesystem::path 
     setWindowTitle(tr("Preparing shaders"));
     SetSubtitle(tr("%1 \u00b7 fewer hitches the first time you play").arg(game_name));
     SetIcon(u"sparkle", Spotlight::Color::Warning());
-    SetCardWidth(520);
+    const Spotlight::GameDialogLayout metrics(this);
+    metrics.Apply(this, 520);
     setModal(false);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(metrics.Gap());
 
     auto* list = new QVBoxLayout;
-    list->setSpacing(12);
+    list->setSpacing(metrics.active ? metrics.Px(10, 7) : 12);
     for (std::size_t i = 0; i < stages.size(); ++i) {
         auto* row = new QHBoxLayout;
         row->setSpacing(12);
@@ -134,7 +136,15 @@ ShaderWarmDialog::ShaderWarmDialog(Core::System& system_, std::filesystem::path 
         stage.tile->setFixedSize(StageTile, StageTile);
         stage.name = new QLabel(tr(StageNames[i].shown));
         stage.value = new QLabel;
-        stage.value->setFont(Spotlight::Font(12, 600));
+        stage.value->setFont(Spotlight::Font(metrics.active ? metrics.Text() : 12, 600));
+        if (metrics.active) {
+            const int side = metrics.Px(36, StageTile);
+            stage.tile->setFixedSize(side, side);
+            stage.tile->setScaledContents(true);
+            stage.name->setWordWrap(true);
+            stage.value->setWordWrap(true);
+            row->setContentsMargins(0, metrics.Px(10, 6), 0, metrics.Px(10, 6));
+        }
         Spotlight::SetTextColor(stage.value, Spotlight::Color::TextMuted());
         row->addWidget(stage.tile);
         row->addWidget(stage.name, 1);
@@ -163,6 +173,16 @@ ShaderWarmDialog::ShaderWarmDialog(Core::System& system_, std::filesystem::path 
     auto* buttons = new QDialogButtonBox;
     button = buttons->addButton(tr("Stop"), QDialogButtonBox::RejectRole);
     button->setProperty("kind", QStringLiteral("destructive"));
+    if (metrics.active) {
+        result_notice->setFont(Spotlight::Font(metrics.Text(), 400));
+        footer->setFont(Spotlight::Font(metrics.Text(), 400));
+        footer->setWordWrap(true);
+        metrics.StyleButton(button, true);
+        button->setFocus(Qt::TabFocusReason);
+        if (metrics.phone) {
+            bottom->setDirection(QBoxLayout::TopToBottom);
+        }
+    }
     connect(buttons, &QDialogButtonBox::rejected, this, &ShaderWarmDialog::reject);
     bottom->addWidget(buttons);
     layout->addLayout(bottom);
@@ -173,13 +193,15 @@ ShaderWarmDialog::ShaderWarmDialog(Core::System& system_, std::filesystem::path 
 /// Marks the stages before `index` done, `index` running with `value`, and the rest waiting.
 void ShaderWarmDialog::SetStage(int index, const QString& value) {
     const qreal ratio = devicePixelRatioF();
+    const Spotlight::GameDialogLayout metrics(this);
     for (int i = 0; i < static_cast<int>(stages.size()); ++i) {
         Stage& stage = stages[static_cast<std::size_t>(i)];
         const StageState state = i < index    ? StageState::Done
                                  : i == index ? StageState::Active
                                               : StageState::Pending;
         stage.tile->setPixmap(StageIcon(state, ratio));
-        stage.name->setFont(Spotlight::Font(14, state == StageState::Active ? 600 : 500));
+        stage.name->setFont(
+            Spotlight::Font(metrics.ButtonText(), state == StageState::Active ? 600 : 500));
         Spotlight::SetTextColor(stage.name, state == StageState::Pending
                                                 ? Spotlight::Color::TextMuted()
                                                 : Spotlight::Color::Text());

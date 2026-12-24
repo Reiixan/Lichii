@@ -10,10 +10,6 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
-#ifdef HAS_OPENGL
-#include "shader_recompiler/backend/glasm/emit_glasm.h"
-#include "shader_recompiler/backend/glsl/emit_glsl.h"
-#endif
 #include "shader_recompiler/byte_addressed_image.h"
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
@@ -310,11 +306,7 @@ TEST_CASE("Image descriptor merging preserves BA validation and coherent memory 
 
 TEST_CASE("Image backends preserve raw B32 storage and add one conditional image fence",
           "[video_core][fast_fusion_byte_store]") {
-#ifdef HAS_OPENGL
-    constexpr std::array<unsigned, 3> backends{0U, 1U, 2U};
-#else
     constexpr std::array<unsigned, 1> backends{0U};
-#endif
     for (const bool image_coherent : {false, true}) {
         for (const bool global_coherent : {false, true}) {
             for (const unsigned backend : backends) {
@@ -352,32 +344,7 @@ TEST_CASE("Image backends preserve raw B32 storage and add one conditional image
                           (0x108U | (image_coherent ? 0x800U : 0U) |
                            (global_coherent ? 0x40U : 0U)));
                 }
-#ifdef HAS_OPENGL
-                else if (backend == 1) {
-                    const auto glsl{Backend::GLSL::EmitGLSL(fixture.profile, fixture.program)};
-                    CHECK((glsl.find("coherent ") != std::string::npos) == image_coherent);
-                    CHECK(glsl.find("r32ui") != std::string::npos);
-                    CHECK(glsl.find("uimage2D") != std::string::npos);
-                    const auto fence{glsl.find("groupMemoryBarrier();")};
-                    CHECK((fence != std::string::npos) == (image_coherent || global_coherent));
-                    if (fence != std::string::npos) {
-                        CHECK(glsl.find("groupMemoryBarrier();", fence + 1) == std::string::npos);
-                    }
-                } else {
-                    const auto glasm{Backend::GLASM::EmitGLASM(fixture.profile, {}, fixture.program)};
-                    CHECK(glasm.find(image_coherent ? "STOREIM.COH.U32" : "STOREIM.U32") !=
-                          std::string::npos);
-                    CHECK(glasm.find(image_coherent ? "LOADIM.COH.U32" : "LOADIM.U32") !=
-                          std::string::npos);
-                    CHECK(glasm.find(",2D;") != std::string::npos);
-                    CHECK(glasm.find("SHADOW") == std::string::npos);
-                    const auto membar{glasm.find("MEMBAR.CTA;")};
-                    CHECK((membar != std::string::npos) == (image_coherent || global_coherent));
-                    if (membar != std::string::npos) {
-                        CHECK(glasm.find("MEMBAR.CTA;", membar + 1) == std::string::npos);
-                    }
-                }
-#endif
+
             }
         }
     }

@@ -36,6 +36,7 @@
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
 #include "lichii/compatibility_report.h"
+#include "lichii/game/common.h"
 #include "lichii/hotkeys.h"
 #include "lichii/user_data_migration.h"
 
@@ -63,7 +64,7 @@ class GImageInfo;
 class GRenderWindow;
 class LoadingScreen;
 class OverlayDialog;
-class BugReportDialog;
+class BugReporter;
 class ControllerDialog;
 class QLabel;
 class MultiplayerState;
@@ -158,6 +159,7 @@ class MainWindow;
 }
 
 namespace Spotlight {
+class BigPictureNav;
 class Launcher;
 class RunningTitleBar;
 } // namespace Spotlight
@@ -420,7 +422,6 @@ private slots:
     void OnTasStartStop();
     void OnTasRecord();
     void OnTasReset();
-    void OnToggleGraphicsAPI();
     void OnToggleDockedMode();
     void OnToggleGpuAccuracy();
     void OnToggleAdaptingFilter();
@@ -457,6 +458,12 @@ private slots:
 #endif
     void OnGameListRefresh();
     void InitializeHotkeys();
+    void ToggleBigPictureMode();
+    void SetBigPictureMode(bool enabled, bool play_boot = true);
+    void OnBigPictureGuidePressed();
+    void RestoreDesktopFromBigPicture();
+    bool IsBigPictureGameplay() const;
+    void UpdateBigPictureGameplayGuard();
     void ToggleFullscreen();
     bool UsingExclusiveFullscreen();
     void ShowFullscreen();
@@ -600,6 +607,8 @@ private:
     std::unique_ptr<Ui::MainWindow> ui;
 
     std::unique_ptr<DiscordRPC::DiscordInterface> discord_rpc;
+    u64 discord_program_id{};
+    s64 discord_session_start{};
     std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
     std::chrono::steady_clock::time_point last_controller_autodetect{};
@@ -629,7 +638,22 @@ private:
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
     Spotlight::Launcher* launcher = nullptr;
+    Spotlight::BigPictureNav* big_picture_nav = nullptr;
     Spotlight::RunningTitleBar* running_title_bar = nullptr;
+    QAction* big_picture_action = nullptr;
+    bool big_picture_active = false;
+    QElapsedTimer guide_dismissed;
+    bool reopen_guide = false;
+    struct DesktopWindowSnapshot {
+        QByteArray geometry;
+        bool maximized = false;
+        bool fullscreen = false;
+        Lichii::LibraryPlatform platform = Lichii::LibraryPlatform::All;
+        QString search_text;
+        bool valid = false;
+    } desktop_before_big_picture;
+    bool restore_desktop_after_emulation = false;
+    u64 big_picture_boot_generation = 0;
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;
     QTimer emu_terminate_timer;
@@ -650,7 +674,7 @@ private:
     // A forced pull that has to wait for the game to stop or for the running pull.
     bool nextendo_profile_force{};
     Spotlight::StoppingOverlay* shutdown_dialog{};
-    BugReportDialog* bug_report_dialog{};
+    BugReporter* bug_reporter{};
     PerformanceOverlay* perf_overlay = nullptr;
 #ifdef HAS_RESHADE
     ConfigurePostProcessing* post_processing_dialog = nullptr;

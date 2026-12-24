@@ -35,14 +35,12 @@ import io.github.zortos293.lichii.utils.NativePostProcessing
 import io.github.zortos293.lichii.utils.DirectoryInitialization
 import io.github.zortos293.lichii.utils.FullscreenHelper
 import androidx.core.content.edit
-import androidx.fragment.app.FragmentActivity
 import io.github.zortos293.lichii.fragments.MessageDialogFragment
 
 class SettingsFragmentPresenter(
     private val settingsViewModel: SettingsViewModel,
     private val adapter: SettingsAdapter,
-    private var menuTag: MenuTag,
-    private var activity: FragmentActivity?
+    private var menuTag: MenuTag
 ) {
     private var settingsList = ArrayList<SettingsItem>()
 

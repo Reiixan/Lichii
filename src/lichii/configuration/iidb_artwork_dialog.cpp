@@ -26,6 +26,7 @@
 #include <QVBoxLayout>
 #include "lichii/configuration/iidb_key_dialog.h"
 #include "lichii/game/artwork_image.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
@@ -145,7 +146,7 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
     : Spotlight::Dialog(parent), key{key_}, client{client_} {
     setWindowTitle(tr("Browse iiDB Artwork"));
     SetIcon(u"image", Spotlight::Color::Accent());
-    auto* scroll = new FittedScrollArea(this);
+    scroll = new FittedScrollArea(this);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -179,7 +180,12 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
     search_button->setProperty("kind", u"primary"_s);
     key_button = new QPushButton(Spotlight::Icon(u"key"_s, Spotlight::Color::Text(), 16),
                                  tr("API Key…"), this);
-    search_row->addWidget(title, 1);
+    const bool phone = IsPhoneDialog();
+    if (phone) {
+        title_group->addWidget(title);
+    } else {
+        search_row->addWidget(title, 1);
+    }
     search_row->addWidget(search_button);
     search_row->addWidget(key_button);
     title_group->addLayout(search_row);
@@ -225,11 +231,16 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
     }
     track_layout->addWidget(categories);
     category_row->addWidget(category_track);
-    category_row->addStretch(1);
-    category_row->addWidget(Caption(tr("Artwork gallery"), this));
+    if (!phone) {
+        category_row->addStretch(1);
+        category_row->addWidget(Caption(tr("Artwork gallery"), this));
+    }
     layout->addLayout(category_row);
 
     auto* content = new QHBoxLayout;
+    if (phone) {
+        content->setDirection(QBoxLayout::TopToBottom);
+    }
     content->setSpacing(16);
     auto* browsing = new QVBoxLayout;
     browsing->setSpacing(10);
@@ -269,7 +280,7 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
     thumbnail_status->setText(
         tr("Some thumbnails could not load because iiDB asked Lichii to wait."));
     auto thumbnail_notice_policy = thumbnail_status->sizePolicy();
-    thumbnail_notice_policy.setRetainSizeWhenHidden(true);
+    thumbnail_notice_policy.setRetainSizeWhenHidden(!phone);
     thumbnail_status->setSizePolicy(thumbnail_notice_policy);
     browsing->addWidget(thumbnail_status);
     auto* browsing_buttons = new QHBoxLayout;
@@ -289,7 +300,9 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
     preview->setObjectName(u"iidbPreviewCard"_s);
     preview->setAttribute(Qt::WA_StyledBackground);
     preview->setStyleSheet(CardStyle(preview->objectName(), 20));
-    preview->setFixedWidth(329);
+    if (!phone) {
+        preview->setFixedWidth(329);
+    }
     auto* preview_layout = new QVBoxLayout(preview);
     preview_layout->setContentsMargins(14, 14, 14, 14);
     preview_layout->setSpacing(8);
@@ -332,7 +345,11 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
 
     status = new Spotlight::Notice(this);
     status->setObjectName(u"iidbStatus"_s);
-    layout->addWidget(status);
+    if (phone) {
+        title_group->addWidget(status);
+    } else {
+        layout->addWidget(status);
+    }
     preview_status = new Spotlight::Notice(this);
     preview_status->setObjectName(u"iidbPreviewStatus"_s);
     preview_status->hide();
@@ -344,6 +361,9 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
         tr("Catalog data from iiDB, adapted from the Libretro Database and its upstream sources "
            "(No-Intro and Redump).");
     auto* credits = new QHBoxLayout;
+    if (phone) {
+        credits->setDirection(QBoxLayout::TopToBottom);
+    }
     credits->setSpacing(12);
     const std::pair<QString, QString> sources[] = {
         {tr("iiDB"), u"https://iidb.iisu.network"_s},
@@ -365,8 +385,13 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
                                               devicePixelRatioF()));
         auto* pair = new QHBoxLayout;
         pair->setSpacing(6);
-        pair->addWidget(link);
-        pair->addWidget(icon);
+        if (phone) {
+            pair->addWidget(icon);
+            pair->addWidget(link, 1);
+        } else {
+            pair->addWidget(link);
+            pair->addWidget(icon);
+        }
         credits->addLayout(pair);
     }
     credits->addStretch(1);
@@ -424,7 +449,9 @@ ArtworkDialog::ArtworkDialog(QWidget* parent, const QString& game_title, const Q
         ClearPreview();
         LoadVisibleThumbnail();
     });
-    connect(gallery, &QListWidget::itemDoubleClicked, this, [this] { Preview(); });
+    connect(gallery, Spotlight::IsBigPictureActive() ? &QListWidget::itemActivated
+                                                     : &QListWidget::itemDoubleClicked,
+            this, &ArtworkDialog::Preview);
     connect(preview_button, &QPushButton::clicked, this, &ArtworkDialog::Preview);
     connect(gallery->verticalScrollBar(), &QScrollBar::valueChanged, this,
             &ArtworkDialog::LoadVisibleThumbnail);
@@ -696,6 +723,7 @@ void ArtworkDialog::Preview() {
             if (error != Error::None) {
                 SetPreviewStatus(ErrorText(error), Spotlight::Notice::Tone::Warning);
             } else if (const auto original = ArtworkImage::Decode(bytes); !original.isNull()) {
+                SetPreviewStatus({}, Spotlight::Notice::Tone::Neutral);
                 pending_icon = ArtworkImage::SquareIcon(original);
                 const auto fit = PreviewSize;
                 source_preview->setPixmap(QPixmap::fromImage(
@@ -708,6 +736,15 @@ void ArtworkDialog::Preview() {
                 use->setEnabled(!pending_icon.isNull());
             } else {
                 SetPreviewStatus(ErrorText(Error::InvalidImage), Spotlight::Notice::Tone::Error);
+            }
+            if (IsPhoneDialog()) {
+                QTimer::singleShot(0, this, [this] {
+                    if (original_size->isVisible()) {
+                        scroll->ensureWidgetVisible(original_size, 0, 12);
+                    } else if (preview_status->isVisible()) {
+                        scroll->ensureWidgetVisible(preview_status, 0, 12);
+                    }
+                });
             }
             LoadVisibleThumbnail();
         });

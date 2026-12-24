@@ -96,8 +96,7 @@ class SettingsFragment : Fragment() {
         presenter = SettingsFragmentPresenter(
             settingsViewModel,
             settingsAdapter!!,
-            args.menuTag,
-            activity
+            args.menuTag
         )
 
         binding.toolbarSettings.title = resolveToolbarTitle()

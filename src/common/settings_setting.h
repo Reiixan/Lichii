@@ -18,6 +18,18 @@
 
 namespace Settings {
 
+template <typename Type>
+[[nodiscard]] constexpr Type SanitizeEnumValue(const Type& val) {
+    if constexpr (std::is_same_v<Type, RendererBackend>) {
+        // Legacy configs with OpenGL (0, 3, 4) or any unsupported value fall back to Vulkan.
+        return val == RendererBackend::Null ? RendererBackend::Null : RendererBackend::Vulkan;
+    } else {
+        const auto r_min = std::underlying_type_t<Type>(EnumMetadata<Type>::GetFirst());
+        const auto r_max = std::underlying_type_t<Type>(EnumMetadata<Type>::GetLast());
+        return Type(std::clamp(std::underlying_type_t<Type>(val), r_min, r_max));
+    }
+}
+
 /** The Setting class is a simple resource manager. It defines a label and default value
  * alongside the actual value of the setting for simpler and less-error prone use with frontend
  * configurations. Specifying a default value and label is required. A minimum and maximum range
@@ -102,9 +114,7 @@ public:
         // Enums have a maximal range which they're allowed
         Type temp{};
         if constexpr (std::is_enum_v<Type>) {
-            auto const r_min = std::underlying_type_t<Type>(0);
-            auto const r_max = std::underlying_type_t<Type>(EnumMetadata<Type>::GetLast());
-            temp = Type(std::clamp(std::underlying_type_t<Type>(val), r_min, r_max));
+            temp = SanitizeEnumValue(val);
         } else {
             temp = ranged ? std::clamp(val, this->minimum, this->maximum) : val;
         }
@@ -169,7 +179,12 @@ public:
      * @returns A reference to the setting
      */
     virtual const Type& operator=(const Type& val) {
-        Type temp{ranged ? std::clamp(val, minimum, maximum) : val};
+        Type temp{};
+        if constexpr (std::is_enum_v<Type>) {
+            temp = SanitizeEnumValue(val);
+        } else {
+            temp = ranged ? std::clamp(val, minimum, maximum) : val;
+        }
         std::swap(value, temp);
         return value;
     }
@@ -303,7 +318,8 @@ public:
      */
     template <typename T = BasicSetting>
     explicit SwitchableSetting(Linkage& linkage, const Type& default_val, const std::string& name, Category category_, u32 specialization_ = Specialization::Default, bool save_ = true, bool runtime_modifiable_ = false, T* other_setting_ = nullptr) requires(!ranged)
-        : Setting<Type, false>{ linkage, default_val, name, category_, specialization_, save_, runtime_modifiable_, other_setting_} {
+        : Setting<Type, false>{ linkage, default_val, name, category_, specialization_, save_, runtime_modifiable_, other_setting_},
+          custom{default_val} {
         linkage.restore_functions.emplace_back([this]() { this->SetGlobal(true); });
     }
     virtual ~SwitchableSetting() = default;
@@ -321,13 +337,15 @@ public:
     /// @param other_setting_ A second Setting to associate to this one in metadata
     template <typename T = BasicSetting>
     explicit SwitchableSetting(Linkage& linkage, const Type& default_val, const Type& min_val, const Type& max_val, const std::string& name, Category category_, u32 specialization_ = Specialization::Default, bool save_ = true, bool runtime_modifiable_ = false, T* other_setting_ = nullptr) requires(ranged)
-        : Setting<Type, true>{linkage, default_val, min_val, max_val, name, category_, specialization_, save_, runtime_modifiable_, other_setting_} {
+        : Setting<Type, true>{linkage, default_val, min_val, max_val, name, category_, specialization_, save_, runtime_modifiable_, other_setting_},
+          custom{default_val} {
         linkage.restore_functions.emplace_back([this]() { this->SetGlobal(true); });
     }
 
     template <typename T = BasicSetting>
     explicit SwitchableSetting(Linkage& linkage, const Type& default_val, const std::string& name, Category category_, u32 specialization_ = Specialization::Default, bool save_ = true, bool runtime_modifiable_ = false, T* other_setting_ = nullptr) requires(ranged)
-        : Setting<Type, true>{linkage, default_val, EnumMetadata<Type>::GetFirst(), EnumMetadata<Type>::GetLast(), name, category_, specialization_, save_, runtime_modifiable_, other_setting_} {
+        : Setting<Type, true>{linkage, default_val, EnumMetadata<Type>::GetFirst(), EnumMetadata<Type>::GetLast(), name, category_, specialization_, save_, runtime_modifiable_, other_setting_},
+          custom{default_val} {
         linkage.restore_functions.emplace_back([this]() { this->SetGlobal(true); });
     }
 
@@ -380,9 +398,7 @@ public:
         // Enums have a maximal range which they're allowed
         Type temp{};
         if constexpr (std::is_enum_v<Type>) {
-            auto const r_min = std::underlying_type_t<Type>(0);
-            auto const r_max = std::underlying_type_t<Type>(EnumMetadata<Type>::GetLast());
-            temp = Type(std::clamp(std::underlying_type_t<Type>(val), r_min, r_max));
+            temp = SanitizeEnumValue(val);
         } else {
             temp = ranged ? std::clamp(val, this->minimum, this->maximum) : val;
         }
@@ -409,7 +425,12 @@ public:
      * @returns A reference to the current setting value
      */
     const Type& operator=(const Type& val) override final {
-        Type temp{ranged ? std::clamp(val, this->minimum, this->maximum) : val};
+        Type temp{};
+        if constexpr (std::is_enum_v<Type>) {
+            temp = SanitizeEnumValue(val);
+        } else {
+            temp = ranged ? std::clamp(val, this->minimum, this->maximum) : val;
+        }
         if (use_global) {
             std::swap(this->value, temp);
             return this->value;

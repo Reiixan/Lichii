@@ -111,7 +111,7 @@ MultiWaitHolder* EventObserver::WaitSignaled(std::stop_token stop_token) {
 void EventObserver::Process(MultiWaitHolder* holder) {
     switch (static_cast<UserDataTag>(holder->GetUserData())) {
     case UserDataTag::WakeupEvent:
-        this->OnWakeupEvent(holder);
+        this->OnWakeupEvent();
         break;
     case UserDataTag::AppletProcess:
         this->OnProcessEvent(static_cast<ProcessHolder*>(holder));
@@ -121,7 +121,7 @@ void EventObserver::Process(MultiWaitHolder* holder) {
     }
 }
 
-void EventObserver::OnWakeupEvent(MultiWaitHolder* holder) {
+void EventObserver::OnWakeupEvent() {
     m_wakeup_event.Clear(m_system.Kernel());
 
     // Perform recalculation.

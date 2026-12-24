@@ -34,6 +34,7 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "shader_recompiler/exception.h"
 
@@ -360,10 +361,13 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             const auto trace_begin = std::chrono::steady_clock::now();
             TracePipelineBuild("BEGIN", "compute", shader_hash, traced, unoptimized);
             t_blob_diag.clear();
+            std::optional<Common::Nx2Activity::WorkScope> building;
+            building.emplace(Common::Nx2Activity::Work::ComputeBuild, shader_hash);
             pipeline = binaries ? binaries->CreateComputePipeline(compute_ci, *pipeline_cache,
                                                                   binary_key)
                                 : device.GetLogical().CreateComputePipeline(compute_ci,
                                                                             *pipeline_cache);
+            building.reset();
             TracePipelineBuild("END", "compute", shader_hash, traced, unoptimized,
                                std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - trace_begin)
@@ -511,7 +515,7 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         buffer_cache.BindComputeStorageBuffer(ssbo_index, desc.cbuf_index, desc.cbuf_offset,
                                               desc.is_written, desc.indirect_offset,
 
-                                              desc.write_extent);
+                                              desc.write_extent, desc.is_bindless_cbuf);
         ++ssbo_index;
     }
 
@@ -524,17 +528,68 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     const auto& qmd{kepler_compute.launch_description};
     const auto& cbufs{qmd.const_buffer_config};
     const bool via_header_index{qmd.linked_tsc != 0};
+    const auto read_u32{[&](GPUVAddr addr) -> u32 {
+        if (const auto value = kepler_compute.ReplayConstant<u32>(addr)) {
+            return *value;
+        }
+        const u32 offset = static_cast<u32>(addr & 0xfff);
+        if (offset <= 0xffc) [[likely]] {
+            if (const u8* const p = buffer_cache.LookupGpuPageHost(addr & ~GPUVAddr{0xfff}))
+                [[likely]] {
+                u32 value;
+                std::memcpy(&value, p + offset, sizeof(value));
+                return value;
+            }
+        }
+        return gpu_memory.Read<u32>(addr);
+    }};
+    const auto read_u64{[&](GPUVAddr addr) -> u64 {
+        if (const auto value = kepler_compute.ReplayConstant<u64>(addr)) {
+            return *value;
+        }
+        const u32 offset = static_cast<u32>(addr & 0xfff);
+        if (offset <= 0xff8) [[likely]] {
+            if (const u8* const p = buffer_cache.LookupGpuPageHost(addr & ~GPUVAddr{0xfff}))
+                [[likely]] {
+                u64 value;
+                std::memcpy(&value, p + offset, sizeof(value));
+                return value;
+            }
+        }
+        return gpu_memory.Read<u64>(addr);
+    }};
     const auto cbuf_address{[&](u32 cbuf) -> VideoCommon::CbufBinding {
         return cbuf < cbufs.size() && ((qmd.const_buffer_enable_mask >> cbuf) & 1) != 0
                    ? VideoCommon::CbufBinding{cbufs[cbuf].Address(), cbufs[cbuf].size.Value()}
                    : VideoCommon::CbufBinding{};
     }};
+    const u64 storage_alignment = device.GetStorageBufferAlignment();
+    const GPUVAddr storage_align_mask = ~(GPUVAddr{(std::max)(storage_alignment, u64{1})} - 1);
+    const auto storage_base{[&](u32 binding) -> GPUVAddr {
+        if (binding >= info.storage_buffers_descriptors.size()) {
+            return 0;
+        }
+        const auto& desc = info.storage_buffers_descriptors[binding];
+        const GPUVAddr descriptor_addr = VideoCommon::ResolveCbufWordAddress(
+            cbuf_address, desc.cbuf_index, desc.cbuf_offset, sizeof(u64));
+        if (descriptor_addr == 0) {
+            return 0;
+        }
+        GPUVAddr base = read_u64(descriptor_addr);
+        if (desc.is_bindless_cbuf) {
+            base = (base & 0x00001fffffffffffULL) << 4;
+        }
+        if (base != 0 && desc.indirect_offset != ~0U) {
+            base = read_u64(base + desc.indirect_offset);
+        }
+        return base & storage_align_mask;
+    }};
     const auto read_handle{[&](const auto& desc, u32 index) {
         if (desc.handle_program != ~0U) {
             // Read by the shader from a storage buffer: computed for this dispatch.
-            return TexturePair(VideoCommon::EvaluateTextureHandle(
-                                   info, desc.handle_program, gpu_memory, cbuf_address,
-                                   device.GetStorageBufferAlignment(), index),
+            return TexturePair(VideoCommon::EvaluateTextureHandleCached(
+                                   info, desc.handle_program, cbuf_address, read_u32,
+                                   storage_base, index),
                                via_header_index);
         }
         ASSERT(((qmd.const_buffer_enable_mask >> desc.cbuf_index) & 1) != 0);
@@ -548,12 +603,12 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
                 const u32 secondary_offset{desc.secondary_cbuf_offset};
                 const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].Address() +
                                              secondary_offset};
-                const u32 lhs_raw{gpu_memory.Read<u32>(addr) << desc.shift_left};
-                const u32 rhs_raw{gpu_memory.Read<u32>(separate_addr) << desc.secondary_shift_left};
+                const u32 lhs_raw{read_u32(addr) << desc.shift_left};
+                const u32 rhs_raw{read_u32(separate_addr) << desc.secondary_shift_left};
                 return TexturePair(lhs_raw | rhs_raw, via_header_index);
             }
         }
-        return TexturePair(gpu_memory.Read<u32>(addr), via_header_index);
+        return TexturePair(read_u32(addr), via_header_index);
     }};
     const auto add_image{[&](const auto& desc, bool blacklist) {
         for (u32 index = 0; index < desc.count; ++index) {
@@ -579,9 +634,9 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             const size_t first{views.size()};
             u32 last_sampler_index{~0U};
             VideoCommon::SamplerId sampler{};
-            VideoCommon::EvaluateTextureHandles(
-                info, desc.handle_program, gpu_memory, cbuf_address,
-                device.GetStorageBufferAlignment(), desc.count, [&](u32, u32 raw) {
+            VideoCommon::EvaluateTextureHandlesCached(
+                info, desc.handle_program, cbuf_address, read_u32, storage_base, desc.count,
+                [&](u32, u32 raw) {
                     const auto handle{TexturePair(raw, via_header_index)};
                     views.push_back({handle.first});
                     if (handle.second != last_sampler_index) {
@@ -786,7 +841,7 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
         ASSERT(desc.count == 1);
         buffer_cache.BindComputeStorageBuffer(ssbo_index, desc.cbuf_index, desc.cbuf_offset,
                                               desc.is_written, desc.indirect_offset,
-                                              desc.write_extent);
+                                              desc.write_extent, desc.is_bindless_cbuf);
         ++ssbo_index;
     }
 
@@ -794,6 +849,9 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
     const auto& qmd{kepler_compute.launch_description};
     const auto& cbufs{qmd.const_buffer_config};
     const auto read_u32{[&](GPUVAddr addr) -> u32 {
+        if (const auto value = kepler_compute.ReplayConstant<u32>(addr)) {
+            return *value;
+        }
         const u32 offset = static_cast<u32>(addr & 0xfff);
         if (offset <= 0xffc) [[likely]] {
             if (const u8* const p = buffer_cache.LookupGpuPageHost(addr & ~GPUVAddr{0xfff}))
@@ -806,6 +864,9 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
         return gpu_memory.Read<u32>(addr);
     }};
     const auto read_u64{[&](GPUVAddr addr) -> u64 {
+        if (const auto value = kepler_compute.ReplayConstant<u64>(addr)) {
+            return *value;
+        }
         const u32 offset = static_cast<u32>(addr & 0xfff);
         if (offset <= 0xff8) [[likely]] {
             if (const u8* const p = buffer_cache.LookupGpuPageHost(addr & ~GPUVAddr{0xfff}))
@@ -835,6 +896,9 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
             return 0;
         }
         GPUVAddr base = read_u64(descriptor_addr);
+        if (desc.is_bindless_cbuf) {
+            base = (base & 0x00001fffffffffffULL) << 4;
+        }
         if (base != 0 && desc.indirect_offset != ~0U) {
             base = read_u64(base + desc.indirect_offset);
         }

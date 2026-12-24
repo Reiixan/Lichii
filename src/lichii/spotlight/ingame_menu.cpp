@@ -7,6 +7,9 @@
 #include <iterator>
 #include <QAbstractSlider>
 #include <QAction>
+#include <QApplication>
+#include <QGraphicsOpacityEffect>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -17,10 +20,12 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScroller>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
+#include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
@@ -28,6 +33,28 @@ namespace Spotlight {
 namespace {
 
 constexpr auto PopupFlags = Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint;
+
+QString ShortcutText(const QKeySequence& shortcut) {
+    return IsBigPictureActive() ? QString{} : KeyText(shortcut);
+}
+
+void ConfigureScrollArea(QScrollArea* area) {
+    auto* bar = area->verticalScrollBar();
+    if (!IsBigPictureActive()) {
+        bar->setStyleSheet({});
+        QScroller::ungrabGesture(area->viewport());
+        return;
+    }
+    bar->setStyleSheet(
+        QStringLiteral(
+            "QScrollBar:vertical { width: 5px; margin: 24px 0; background: transparent; }"
+            "QScrollBar::handle:vertical { background: %1; border-radius: 2px; min-height: 24px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: "
+            "transparent; }")
+            .arg(CssColor(Color::Stroke())));
+    QScroller::grabGesture(area->viewport(), QScroller::TouchGesture);
+}
 
 QColor HairlineColor() {
     return Color::Divider();
@@ -38,6 +65,12 @@ QLabel* Label(const QString& text, const QFont& font, const QColor& color, QWidg
     label->setTextFormat(Qt::PlainText);
     label->setFont(font);
     SetTextColor(label, color);
+    QObject::connect(static_cast<InGameMenu*>(parent->window()), &InGameMenu::LayoutChanged, label,
+                     [label, font](qreal scale) {
+                         QFont scaled = font;
+                         scaled.setPixelSize(qRound(font.pixelSize() * scale));
+                         label->setFont(scaled);
+                     });
     return label;
 }
 
@@ -158,12 +191,34 @@ private:
 
 class HoverButton : public QAbstractButton {
 public:
-    explicit HoverButton(QWidget* parent) : QAbstractButton(parent) {
+    explicit HoverButton(QWidget* parent, int design_height = 0, int design_width = 0)
+        : QAbstractButton(parent) {
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::TabFocus);
+        const auto resize_button = [this, design_height, design_width](qreal factor) {
+            scale = factor;
+            if (design_height) {
+                setFixedHeight(qRound(design_height * scale));
+            }
+            if (design_width) {
+                setFixedWidth(qRound(design_width * scale));
+            }
+            updateGeometry();
+        };
+        resize_button(1.0);
+        connect(static_cast<InGameMenu*>(window()), &InGameMenu::LayoutChanged, this,
+                resize_button);
     }
 
 protected:
+    qreal scale = 1.0;
+
+    QRect BeginPaint(QPainter& painter) const {
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.scale(scale, scale);
+        return QRect{QPoint{}, size() / scale};
+    }
+
     void enterEvent(QEnterEvent*) override {
         update();
     }
@@ -180,6 +235,8 @@ public:
     explicit CloseHint(QWidget* parent) : HoverButton(parent) {
         setText(InGameMenu::tr("Close"));
         setAccessibleName(text());
+        connect(&ControllerHints::Instance(), &ControllerHints::Changed, this,
+                qOverload<>(&QWidget::update));
     }
 
     void SetKey(QString key) {
@@ -190,26 +247,34 @@ public:
 
     QSize sizeHint() const override {
         int width = 20 + QFontMetrics(Font(12, 600)).horizontalAdvance(text()) + 6 +
-                    KeyWidth(InGameMenu::tr("Esc"));
+                    (IsBigPictureActive() ? 24 : KeyWidth(InGameMenu::tr("Esc")));
         if (!menu_key.isEmpty()) {
             width += 6 + KeyWidth(menu_key);
         }
-        return {width, 32};
+        return QSize{width, 32} * scale;
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(hasFocus() ? QPen(Color::Accent()) : Qt::NoPen);
-        painter.setBrush(underMouse() ? Color::WithAlpha(Color::Hud(), IsLight() ? 0xf5 : 0xcc)
-                                      : Color::WithAlpha(Color::Hud(), IsLight() ? 0xe8 : 0x99));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 16, 16);
+        const QRect bounds = BeginPaint(painter);
+        painter.setPen(hasFocus()             ? QPen(Color::Accent())
+                       : IsBigPictureActive() ? QPen(Color::Stroke())
+                                              : Qt::NoPen);
+        painter.setBrush(IsBigPictureActive() ? Color::HudSolid()
+                         : underMouse() ? Color::WithAlpha(Color::Hud(), IsLight() ? 0xf5 : 0xcc)
+                                        : Color::WithAlpha(Color::Hud(), IsLight() ? 0xe8 : 0x99));
+        painter.drawRoundedRect(QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5), 16, 16);
         painter.setFont(Font(12, 600));
         painter.setPen(Color::Text());
         const int label = painter.fontMetrics().horizontalAdvance(text());
         painter.drawText(QRect{10, 0, label, 32}, Qt::AlignVCenter, text());
         int x = 10 + label + 6;
+        if (IsBigPictureActive()) {
+            PaintControllerGlyph(painter, QRect{x, 4, 24, 24}, ControllerGlyph::B, Color::Text(),
+                                 Color::InverseInk());
+            return;
+        }
         const QColor fill = Color::Ink(0x24);
         const QColor stroke = Color::Ink(0x33, 0x40);
         for (const QString& key : {InGameMenu::tr("Esc"), menu_key}) {
@@ -228,10 +293,9 @@ private:
 class ActionTile final : public HoverButton {
 public:
     ActionTile(QAction* action_, QString icon, const QString& label, QWidget* parent)
-        : HoverButton(parent), action(action_), icon_name(std::move(icon)) {
+        : HoverButton(parent, 81, 62), action(action_), icon_name(std::move(icon)) {
         setText(label);
         setAccessibleName(label);
-        setFixedSize(62, 81);
     }
 
     void SetIcon(QString icon) {
@@ -242,20 +306,23 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
+        const QRect bounds = BeginPaint(painter);
         const QRectF tile{9, 0, 44, 44};
-        painter.setPen(hasFocus() ? QPen(Color::Accent()) : Qt::NoPen);
+        painter.setPen(hasFocus() ? QPen(Color::Accent(), IsBigPictureActive() ? 2 : 1)
+                                  : Qt::NoPen);
         painter.setBrush(Fill());
         painter.drawRoundedRect(hasFocus() ? tile.adjusted(0.5, 0.5, -0.5, -0.5) : tile, 15, 15);
         const QColor ink = isEnabled() ? Color::Text() : Color::TextFaint();
-        painter.drawPixmap(QPointF{21, 12}, IconPixmap(icon_name, 20, ink, devicePixelRatioF()));
+        painter.drawPixmap(QPointF{21, 12},
+                           IconPixmap(icon_name, 20, ink, devicePixelRatioF() * scale));
         painter.setFont(Font(12, 600));
         painter.setPen(ink);
-        painter.drawText(QRect{0, 47, width(), 16}, Qt::AlignCenter,
-                         painter.fontMetrics().elidedText(text(), Qt::ElideRight, width()));
+        painter.drawText(QRect{0, 47, bounds.width(), 16}, Qt::AlignCenter,
+                         painter.fontMetrics().elidedText(text(), Qt::ElideRight, bounds.width()));
         painter.setFont(Font(11));
         painter.setPen(Color::TextSecondary());
-        painter.drawText(QRect{0, 66, width(), 15}, Qt::AlignCenter, KeyText(action->shortcut()));
+        painter.drawText(QRect{0, 66, bounds.width(), 15}, Qt::AlignCenter,
+                         ShortcutText(action->shortcut()));
     }
 
 private:
@@ -266,30 +333,30 @@ private:
 class FeatureChip final : public HoverButton {
 public:
     FeatureChip(QAction* action_, QString icon, const QString& label, QWidget* parent)
-        : HoverButton(parent), action(action_), icon_name(std::move(icon)) {
+        : HoverButton(parent, 32), action(action_), icon_name(std::move(icon)) {
         setText(label);
         setAccessibleName(label);
         setFont(Font(13, 600));
-        setFixedHeight(32);
     }
 
     QSize sizeHint() const override {
-        return {12 + 16 + 6 + fontMetrics().horizontalAdvance(text()) +
-                    (action->isChecked() ? 6 + 16 : 0) + 12,
-                32};
+        return QSize{12 + 16 + 6 + fontMetrics().horizontalAdvance(text()) +
+                         (action->isChecked() ? 6 + 16 : 0) + 12,
+                     32} *
+               scale;
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
+        const QRect bounds = BeginPaint(painter);
         const bool on = action->isChecked();
         QColor fill = on ? (underMouse() ? Color::AccentLight() : Color::Accent()) : Fill();
         const QColor ink = on ? Color::OnAccent() : Color::Text();
         painter.setPen(hasFocus() ? QPen(Color::Text()) : Qt::NoPen);
         painter.setBrush(fill);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 16, 16);
-        const qreal ratio = devicePixelRatioF();
+        painter.drawRoundedRect(QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5), 16, 16);
+        const qreal ratio = devicePixelRatioF() * scale;
         painter.drawPixmap(12, 8, IconPixmap(icon_name, 16, ink, ratio));
         painter.setFont(font());
         painter.setPen(ink);
@@ -307,34 +374,38 @@ private:
 
 class SettingsRow final : public HoverButton {
 public:
-    SettingsRow(QAction* action_, QWidget* parent) : HoverButton(parent), action(action_) {
+    SettingsRow(QAction* action_, QWidget* parent) : HoverButton(parent, 46), action(action_) {
         setText(InGameMenu::tr("All game settings"));
         setAccessibleName(text());
-        setFixedHeight(46);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(hasFocus() ? QPen(Color::Accent()) : Qt::NoPen);
-        painter.setBrush(Fill());
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 15, 15);
-        const qreal ratio = devicePixelRatioF();
+        const QRect bounds = BeginPaint(painter);
+        painter.setPen(hasFocus()             ? QPen(Color::Accent())
+                       : IsBigPictureActive() ? QPen(Color::Stroke())
+                                              : Qt::NoPen);
+        painter.setBrush(IsBigPictureActive() && !underMouse() ? Qt::NoBrush : QBrush(Fill()));
+        painter.drawRoundedRect(QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5), 15, 15);
+        const qreal ratio = devicePixelRatioF() * scale;
         painter.drawPixmap(14, 15, IconPixmap(u"sliders-horizontal", 16, Color::Text(), ratio));
-        painter.setFont(Font(14, 600));
-        painter.setPen(Color::Text());
-        painter.drawText(QRect{39, 0, width() - 39, height()}, Qt::AlignVCenter, text());
-        int right = width() - 14 - 16;
+        int right = bounds.width() - 14 - 16;
         painter.drawPixmap(right, 15,
                            IconPixmap(u"caret-right", 16, Color::TextSecondary(), ratio));
-        const QString key = KeyText(action->shortcut());
+        const QString key = ShortcutText(action->shortcut());
         if (!key.isEmpty()) {
             right -= 9 + KeyWidth(key);
             PaintKey(painter, QRect{right, 11, KeyWidth(key), 24}, key, Color::Fill(),
                      Color::Fill());
         }
+        painter.setFont(Font(14, 600));
+        painter.setPen(Color::Text());
+        painter.drawText(QRect{39, 0, bounds.width() - 39, bounds.height()}, Qt::AlignVCenter,
+                         IsBigPictureActive()
+                             ? painter.fontMetrics().elidedText(text(), Qt::ElideRight, right - 44)
+                             : text());
     }
 
 private:
@@ -349,9 +420,11 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(Color::StrokeSubtle());
-        painter.setBrush(Color::Popover());
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        const bool bp = IsBigPictureActive();
+        const int corner = qRound(radius * GameOverlayScale(window()->size()));
+        painter.setPen(bp ? Color::Stroke() : Color::StrokeSubtle());
+        painter.setBrush(bp ? Color::WithAlpha(Color::Panel(), 0xf7) : Color::Popover());
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), corner, corner);
     }
 
 private:
@@ -370,6 +443,16 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
+        if (IsBigPictureActive()) {
+            BeginPaint(painter);
+            painter.setPen(hasFocus() ? QPen(Color::Accent(), 2) : Qt::NoPen);
+            painter.setBrush(Fill());
+            painter.drawRoundedRect(QRectF{1, 1, 26, 26}, 9, 9);
+            painter.setFont(font());
+            painter.setPen(Color::Text());
+            painter.drawText(QRect{0, 0, 28, 28}, Qt::AlignCenter, text());
+            return;
+        }
         painter.setFont(font());
         painter.setPen(underMouse() || hasFocus() ? Color::Text() : Color::TextSecondary());
         painter.drawText(rect(), Qt::AlignCenter, text());
@@ -378,8 +461,7 @@ protected:
 
 class VolumeTrack final : public QAbstractSlider {
 public:
-    VolumeTrack(int length, int knob_, QWidget* parent)
-        : QAbstractSlider(parent), knob(knob_) {
+    VolumeTrack(int length, int knob_, QWidget* parent) : QAbstractSlider(parent), knob(knob_) {
         setOrientation(Qt::Horizontal);
         setRange(0, 200);
         setPageStep(5);
@@ -389,18 +471,25 @@ public:
         setAccessibleName(InGameMenu::tr("Volume"));
     }
 
+    void SetSize(int length, int diameter) {
+        knob = diameter;
+        setFixedSize(length, knob);
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const qreal fraction = qreal(value() - minimum()) / std::max(1, maximum() - minimum());
         const qreal length = width();
-        const qreal top = (knob - 6) / 2.0;
+        const qreal thickness = IsBigPictureActive() ? qRound(knob * 0.25) : 6;
+        const qreal top = (knob - thickness) / 2.0;
         painter.setPen(Qt::NoPen);
         painter.setBrush(Color::Stroke());
-        painter.drawRoundedRect(QRectF{0, top, length, 6}, 3, 3);
+        painter.drawRoundedRect(QRectF{0, top, length, thickness}, thickness / 2, thickness / 2);
         painter.setBrush(Color::Accent());
-        painter.drawRoundedRect(QRectF{0, top, length * fraction, 6}, 3, 3);
+        painter.drawRoundedRect(QRectF{0, top, length * fraction, thickness}, thickness / 2,
+                                thickness / 2);
         const qreal x = std::clamp(length * fraction - knob / 2.0, 0.0, length - knob);
         painter.setBrush(Color::WithAlpha(Color::Shadow(), IsLight() ? 0x32 : 0x4d));
         painter.drawEllipse(QRectF{x - 0.5, 0.5, knob + 1.0, knob + 1.0});
@@ -434,9 +523,8 @@ private:
 class ValueButton final : public HoverButton {
 public:
     explicit ValueButton(QWidget* parent, bool compact = false)
-        : HoverButton(parent), inset(compact ? 18 : 14) {
+        : HoverButton(parent, compact ? 28 : 34), inset(compact ? 18 : 14), small(compact) {
         setFont(Font(compact ? 12 : 13, 600));
-        setFixedHeight(compact ? 28 : 34);
     }
 
     void SetValue(const QString& value) {
@@ -448,29 +536,45 @@ public:
     }
 
     QSize sizeHint() const override {
-        return {inset + fontMetrics().horizontalAdvance(text()) + 8 + 16 + inset - 4, height()};
+        return {
+            qRound((inset + fontMetrics().horizontalAdvance(text()) + 8 + 16 + inset - 4) * scale),
+            height()};
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(hasFocus() ? QPen(Color::Accent()) : Qt::NoPen);
+        auto bounds = BeginPaint(painter);
+        if (IsBigPictureActive()) {
+            const int chip = std::min(qRound(sizeHint().width() / scale), bounds.width() * 3 / 5);
+            const int label = bounds.width() - chip - 10;
+            painter.setFont(small ? Font(13) : Font(14, 600));
+            painter.setPen(Color::Text());
+            painter.drawText(
+                QRect{0, 0, label, bounds.height()}, Qt::AlignVCenter,
+                painter.fontMetrics().elidedText(accessibleName(), Qt::ElideRight, label));
+            painter.translate(bounds.width() - chip, 0);
+            bounds.setWidth(chip);
+        }
+        painter.setPen(hasFocus()             ? QPen(Color::Accent(), IsBigPictureActive() ? 2 : 1)
+                       : IsBigPictureActive() ? QPen(Color::Stroke())
+                                              : Qt::NoPen);
         painter.setBrush(Fill());
-        const qreal radius = std::min(12.0, height() / 2.0);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        const qreal radius = IsBigPictureActive() ? bounds.height() / 2.0 : 12.0;
+        painter.drawRoundedRect(QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
         painter.setFont(font());
         painter.setPen(isEnabled() ? Color::Text() : Color::TextFaint());
-        const int caret = width() - inset + 4 - 16;
-        painter.drawText(QRect{inset, 0, caret - 6 - inset, height()}, Qt::AlignVCenter,
+        const int caret = bounds.width() - inset + 4 - 16;
+        painter.drawText(QRect{inset, 0, caret - 6 - inset, bounds.height()}, Qt::AlignVCenter,
                          fontMetrics().elidedText(text(), Qt::ElideRight, caret - 6 - inset));
         painter.drawPixmap(
-            caret, (height() - 16) / 2,
-            IconPixmap(u"caret-down", 16, Color::TextSecondary(), devicePixelRatioF()));
+            caret, (bounds.height() - 16) / 2,
+            IconPixmap(u"caret-down", 16, Color::TextSecondary(), devicePixelRatioF() * scale));
     }
 
 private:
     int inset;
+    bool small;
 };
 
 class VolumeControl final : public QWidget {
@@ -491,6 +595,22 @@ public:
         value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         value->setFixedWidth(44);
         layout->addWidget(value);
+        connect(static_cast<InGameMenu*>(window()), &InGameMenu::LayoutChanged, this,
+                [this, minus, plus, layout](qreal scale) {
+                    const bool bp = IsBigPictureActive();
+                    layout->setSpacing(bp ? qRound(8 * scale) : 10);
+                    for (auto* button : {minus, plus}) {
+                        button->setFixedSize(
+                            bp ? QSize{28, 28} * scale
+                               : QSize{button->fontMetrics().horizontalAdvance(button->text()) + 2,
+                                       20});
+                    }
+                    const bool phone =
+                        FormFactorForSize(window()->size()) == BigPictureFormFactor::Phone;
+                    track->SetSize(qRound((phone ? 80 : 120) * scale),
+                                   bp ? qRound(24 * scale) : 16);
+                    value->setFixedWidth(qRound(44 * scale));
+                });
     }
 
     void Set(int volume, bool muted) {
@@ -514,41 +634,54 @@ int PageHeight(const QWidget& pages, int width) {
     return height >= 0 ? height : pages.sizeHint().height();
 }
 
-void PaintRowHover(QPainter& painter, const QAbstractButton& button) {
+void PaintRowHover(QPainter& painter, const QAbstractButton& button, const QRect& bounds) {
     if (!button.isEnabled() || (!button.underMouse() && !button.hasFocus())) {
         return;
     }
-    painter.setPen(button.hasFocus() ? QPen(Color::Accent()) : Qt::NoPen);
+    painter.setPen(button.hasFocus() ? QPen(Color::Accent(), IsBigPictureActive() ? 2 : 1)
+                                     : Qt::NoPen);
     painter.setBrush(button.underMouse() ? QBrush(Color::FillFaint()) : QBrush());
-    painter.drawRoundedRect(QRectF(button.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
+    painter.drawRoundedRect(QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
 }
 
 /// A row of More controls for one action of the quick controls menus: a switch for a setting
 /// that toggles, its hotkey, and a caret when it opens a dialog.
 class MoreRow final : public HoverButton {
 public:
-    MoreRow(QAction* action_, QWidget* parent) : HoverButton(parent), action(action_) {
+    enum class Surface { Both, Desktop, Picture, PicturePerformance };
+
+    MoreRow(QAction* action_, bool caret_, Surface surface_, QWidget* parent)
+        : HoverButton(parent), action(action_), caret(caret_), surface(surface_) {
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         connect(action, &QAction::changed, this, &MoreRow::Sync);
         Sync();
     }
 
     void Sync() {
-        setVisible(action->isVisible());
+        setVisible(action->isVisible() && (surface == Surface::Both ||
+                                           (surface != Surface::Desktop) == IsBigPictureActive()));
         setEnabled(action->isEnabled());
         setAccessibleName(Name());
-        setFixedHeight((action->isCheckable() ? 26 : !Key().isEmpty() ? 24 : 17) + 9);
+        if (surface == Surface::PicturePerformance) {
+            setCheckable(true);
+            setChecked(action->isChecked());
+        }
+        setFixedHeight(IsBigPictureActive() ? qRound(44 * scale)
+                                            : (action->isCheckable() ? 26
+                                               : !Key().isEmpty()    ? 24
+                                                                     : 17) +
+                                                  9);
         update();
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        PaintRowHover(painter, *this);
-        int right = width() - RowInset;
+        const QRect bounds = BeginPaint(painter);
+        PaintRowHover(painter, *this, bounds);
+        int right = bounds.width() - RowInset;
         if (action->isCheckable()) {
-            const QRectF track{right - 44.0, (height() - 26) / 2.0, 44, 26};
+            const QRectF track{right - 44.0, (bounds.height() - 26) / 2.0, 44, 26};
             painter.setPen(Qt::NoPen);
             painter.setBrush(action->isChecked() ? Color::Accent() : Color::ControlHover());
             painter.drawRoundedRect(track, 13, 13);
@@ -560,21 +693,22 @@ protected:
         const QString name = Name();
         if (const QString key = Key(); !key.isEmpty()) {
             right -= KeyWidth(key);
-            PaintKey(painter, QRect{right, (height() - 24) / 2, KeyWidth(key), 24}, key,
+            PaintKey(painter, QRect{right, (bounds.height() - 24) / 2, KeyWidth(key), 24}, key,
                      Color::Control(), Color::Stroke());
             right -= 12;
-        } else if (name.endsWith(QChar(0x2026))) {
+        } else if (name.endsWith(QChar(0x2026)) ||
+                   (IsBigPictureActive() && caret && !action->isCheckable())) {
             right -= 16;
-            painter.drawPixmap(
-                right, (height() - 16) / 2,
-                IconPixmap(u"caret-right", 16, Color::TextSecondary(), devicePixelRatioF()));
+            painter.drawPixmap(right, (bounds.height() - 16) / 2,
+                               IconPixmap(u"caret-right", 16, Color::TextSecondary(),
+                                          devicePixelRatioF() * scale));
             right -= 12;
         }
-        const QFont font = Font(13);
+        const QFont font = surface == Surface::PicturePerformance ? Font(14, 600) : Font(13);
         painter.setFont(font);
         painter.setPen(isEnabled() ? Color::Text() : Color::TextMuted());
         const int width = std::max(0, right - RowInset);
-        painter.drawText(QRect{RowInset, 0, width, height()}, Qt::AlignVCenter,
+        painter.drawText(QRect{RowInset, 0, width, bounds.height()}, Qt::AlignVCenter,
                          QFontMetrics(font).elidedText(name, Qt::ElideRight, width));
     }
 
@@ -584,49 +718,164 @@ private:
     }
 
     QString Key() const {
+        if (surface == Surface::PicturePerformance) {
+            return action->isChecked() ? InGameMenu::tr("On") : InGameMenu::tr("Off");
+        }
+        if (IsBigPictureActive()) {
+            return {};
+        }
         const QString key = action->property("spotlightKey").toString();
         return key.isEmpty() ? KeyText(action->shortcut()) : key;
     }
 
     QAction* action;
+    bool caret;
+    Surface surface;
 };
 
 /// Opens More controls from the first page, or leads back to it.
 class PageButton final : public HoverButton {
 public:
     PageButton(const QString& name, bool back_, QWidget* parent)
-        : HoverButton(parent), back(back_) {
+        : HoverButton(parent, back_ ? 31 : 42), back(back_) {
         setText(name);
         setAccessibleName(back ? InGameMenu::tr("Back") : name);
-        setFixedHeight(back ? 31 : 42);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        PaintRowHover(painter, *this);
-        const qreal ratio = devicePixelRatioF();
-        const int icon_top = (height() - 16) / 2;
+        const QRect bounds = BeginPaint(painter);
+        if (!back && IsBigPictureActive()) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(Fill());
+            painter.drawRoundedRect(bounds, 14, 14);
+        }
+        PaintRowHover(painter, *this, bounds);
+        const qreal ratio = devicePixelRatioF() * scale;
+        const int icon_top = (bounds.height() - 16) / 2;
         painter.setPen(Color::Text());
         if (back) {
-            painter.drawPixmap(RowInset, icon_top,
+            const int inset = IsBigPictureActive() ? 19 : RowInset;
+            painter.drawPixmap(inset, icon_top,
                                IconPixmap(u"caret-left", 16, Color::Text(), ratio));
-            painter.setFont(DisplayFont(18));
-            painter.drawText(QRect{RowInset + 24, 0, width() - RowInset - 24, height()},
+            painter.setFont(IsBigPictureActive() ? Font(14, 600) : DisplayFont(18));
+            painter.drawText(QRect{inset + 24, 0, bounds.width() - inset - 24, bounds.height()},
                              Qt::AlignVCenter, text());
             return;
         }
         painter.setFont(Font(14, 600));
-        painter.drawText(QRect{RowInset, 0, width() - 2 * RowInset - 16, height()},
+        const int inset = IsBigPictureActive() ? 14 : RowInset;
+        painter.drawText(QRect{inset, 0, bounds.width() - 2 * inset - 16, bounds.height()},
                          Qt::AlignVCenter, text());
-        painter.drawPixmap(width() - RowInset - 16, icon_top,
+        painter.drawPixmap(bounds.width() - inset - 16, icon_top,
                            IconPixmap(u"caret-right", 16, Color::TextSecondary(), ratio));
     }
 
 private:
     bool back;
+};
+
+class ChoiceSheet final : public QWidget {
+public:
+    explicit ChoiceSheet(QWidget* parent) : QWidget(parent) {
+        setGeometry(parent->rect());
+    }
+
+    QRect sheet;
+    bool phone = false;
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.fillRect(rect(), Color::WithAlpha(Color::DialogScrim(), 0x66));
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Color::Stroke());
+        painter.setBrush(Color::WithAlpha(Color::MenuSurface(), phone ? 0xff : 0xf7));
+        if (phone) {
+            painter.drawRoundedRect(sheet.adjusted(-1, 0, 1, 24), 24, 24);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(Color::Stroke());
+            painter.drawRoundedRect(QRect{width() / 2 - 20, sheet.y() + 10, 40, 5}, 2.5, 2.5);
+        } else {
+            painter.drawRect(sheet);
+        }
+    }
+};
+
+class ChoiceButton final : public QAbstractButton {
+public:
+    enum class Kind { Action, Radio, Check, Back, Gear };
+    ChoiceButton(const QString& name, Kind kind_, int pixels, QWidget* parent)
+        : QAbstractButton(parent), kind(kind_) {
+        setText(name);
+        setAccessibleName(kind == Kind::Back ? InGameMenu::tr("Back") : name);
+        setFont(Font(pixels));
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setFocusPolicy(Qt::StrongFocus);
+        setCursor(Qt::PointingHandCursor);
+    }
+
+protected:
+    void enterEvent(QEnterEvent*) override {
+        update();
+    }
+    void leaveEvent(QEvent*) override {
+        update();
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const int unit = font().pixelSize();
+        if (!isEnabled()) {
+            painter.setOpacity(0.45);
+        } else if (hasFocus() || underMouse()) {
+            painter.setPen(hasFocus() ? QPen(Color::Accent(), 2) : Qt::NoPen);
+            painter.setBrush(hasFocus() ? Color::AccentSoft() : Color::Fill());
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), unit / 2, unit / 2);
+        }
+        int left = unit * 2 / 3;
+        const int diameter = qRound(unit * 1.36);
+        const QRect mark{left, (height() - diameter) / 2, diameter, diameter};
+        if (kind == Kind::Gear || kind == Kind::Back) {
+            const int side = kind == Kind::Gear ? diameter : unit;
+            const int x = kind == Kind::Gear ? (width() - side) / 2 : 2;
+            painter.drawPixmap(
+                x, (height() - side) / 2,
+                IconPixmap(kind == Kind::Gear ? u"sliders-horizontal" : u"caret-left", side,
+                           Color::TextSoft(), devicePixelRatioF()));
+            if (kind == Kind::Gear) {
+                return;
+            }
+            left = x + side + unit / 2;
+        } else if (kind == Kind::Radio || kind == Kind::Check) {
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(isChecked() ? Color::Accent() : Color::Stroke(), 2));
+            if (kind == Kind::Radio) {
+                painter.drawEllipse(mark);
+                if (isChecked()) {
+                    const int inset = diameter / 4;
+                    painter.setPen(Qt::NoPen);
+                    painter.setBrush(Color::Accent());
+                    painter.drawEllipse(mark.adjusted(inset, inset, -inset, -inset));
+                }
+            } else if (isChecked()) {
+                painter.drawPixmap(mark.topLeft(), IconPixmap(u"check", diameter, Color::Accent(),
+                                                              devicePixelRatioF()));
+            } else {
+                painter.drawRoundedRect(mark.adjusted(3, 3, -3, -3), 4, 4);
+            }
+            left += diameter + unit / 2;
+        }
+        painter.setPen(kind == Kind::Back ? Color::TextSoft() : Color::Text());
+        const QRect caption = rect().adjusted(left, 0, -unit / 2, 0);
+        painter.drawText(caption, Qt::AlignVCenter,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, caption.width()));
+    }
+
+private:
+    Kind kind;
 };
 
 } // namespace
@@ -639,9 +888,9 @@ public:
 
     void SetImage(const QPixmap& source) {
         const qreal ratio = devicePixelRatioF();
-        image = source.isNull() ? QPixmap{}
-                                : source.scaled(QSize{52, 52} * ratio, Qt::KeepAspectRatio,
-                                                Qt::SmoothTransformation);
+        image = source.isNull()
+                    ? QPixmap{}
+                    : source.scaled(size() * ratio, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         image.setDevicePixelRatio(ratio);
         update();
     }
@@ -650,7 +899,7 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        PaintWholeIcon(painter, rect(), image, 6);
+        PaintWholeIcon(painter, rect(), image, 6 * GameOverlayScale(window()->size()));
     }
 
 private:
@@ -690,6 +939,7 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
       popup_actions{actions.pause,   actions.restart,    actions.stop,
                     actions.capture, actions.fullscreen, actions.controls.settings},
       controls(actions.controls) {
+    setObjectName(QStringLiteral("spotlightInGameMenu"));
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_NoMouseReplay);
     setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
@@ -703,6 +953,7 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
     panel = new PanelFrame(26, this);
     auto* frame = new QVBoxLayout(panel);
     frame->setContentsMargins(1, 1, 1, 1);
+    frame->setSpacing(0);
     scroll = new QScrollArea(panel);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -738,6 +989,11 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
     tiles->setSpacing(0);
     const auto tile = [&](QAction* action, QString icon, const QString& name) {
         auto* button = new ActionTile(action, std::move(icon), name, content);
+        connect(qApp, &QApplication::focusChanged, button, [this, button](QWidget*, QWidget* to) {
+            if (to == button && IsBigPictureActive()) {
+                scroll->verticalScrollBar()->setValue(0);
+            }
+        });
         const auto sync = [button, action] {
             button->setEnabled(action->isEnabled());
             button->setToolTip(action->toolTip());
@@ -762,6 +1018,12 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
     tile(actions.fullscreen, QStringLiteral("monitor"), tr("Fullscreen"));
     layout->addLayout(tiles);
     layout->addWidget(new Hairline(content));
+
+    auto* performance = new MoreRow(controls.performance_overlay, false,
+                                    MoreRow::Surface::PicturePerformance, content);
+    connect(this, &InGameMenu::LayoutChanged, performance, &MoreRow::Sync);
+    connect(performance, &QAbstractButton::clicked, controls.performance_overlay, &QAction::trigger);
+    layout->addWidget(performance);
 
     auto* features = new QVBoxLayout;
     features->setSpacing(8);
@@ -803,7 +1065,22 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
         auto* names_column = new QVBoxLayout;
         names_column->setSpacing(1);
         names_column->addStretch();
-        names_column->addWidget(Label(name, Font(14, 600), Color::Text(), holder));
+        auto* caption = Label(name, Font(14, 600), Color::Text(), holder);
+        names_column->addWidget(caption);
+        connect(this, &InGameMenu::LayoutChanged, holder,
+                [this, holder, item, caption, control](qreal scale) {
+                    holder->setMinimumHeight(qRound(42 * scale));
+                    const bool dropdown =
+                        IsBigPictureActive() && (control == resolution || control == frame_gen);
+                    item->setSpacing(dropdown ? 0 : qRound(10 * scale));
+                    item->setStretch(0, dropdown ? 0 : 1);
+                    item->setStretch(1, dropdown ? 1 : 0);
+                    caption->setVisible(!dropdown);
+                    caption->setWordWrap(IsBigPictureActive());
+                    const bool stacked = IsBigPictureActive() && width() < 370 &&
+                                         (control == preset || control == console_mode);
+                    item->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+                });
         if (note) {
             *note = Label({}, Font(12, 400), Color::TextSecondary(), holder);
             names_column->addWidget(*note);
@@ -818,7 +1095,7 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
         auto* button = new ValueButton(content);
         row(name, button);
         connect(button, &QAbstractButton::clicked, this,
-                [button, menu] { PopupMenu(menu, button); });
+                [this, button, menu] { OpenChoices(menu, button); });
         return button;
     };
 
@@ -858,6 +1135,35 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
         action->trigger();
     });
     layout->addWidget(settings);
+
+    auto* exit_bp = new PageButton(tr("Exit Big Picture Mode"), false, content);
+    exit_bp->setObjectName(QStringLiteral("spotlightInGameExitBigPicture"));
+    connect(exit_bp, &QAbstractButton::clicked, this, [this] {
+        hide();
+        emit ExitBigPictureRequested();
+    });
+    exit_bp->hide();
+    exit_big_picture_row = exit_bp;
+    layout->addWidget(exit_bp);
+
+    connect(this, &InGameMenu::LayoutChanged, this,
+            [this, layout, title_row, features, chips, rows](qreal scale) {
+                const int side = qRound(19 * scale);
+                const int pad = qRound(17 * scale);
+                layout->setContentsMargins(side, pad, side, pad);
+                layout->setSpacing(qRound(12 * scale));
+                title_row->setSpacing(qRound(12 * scale));
+                art->setFixedSize(QSize{52, 52} * scale);
+                features->setSpacing(qRound(8 * scale));
+                chips->setSpacing(qRound(6 * scale));
+                rows->setSpacing(qRound(4 * scale));
+                for (auto* segments : {preset, console_mode}) {
+                    segments->SetControlHeight(qRound(38 * scale));
+                }
+            });
+
+    cue_bar = new BigPictureCueBar(this);
+    UpdateCues();
 }
 
 void InGameMenu::Open(QWidget* anchor, const QKeySequence& shortcut, const QPixmap& icon,
@@ -866,8 +1172,22 @@ void InGameMenu::Open(QWidget* anchor, const QKeySequence& shortcut, const QPixm
         setParent(anchor->window(), PopupFlags);
         setAttribute(Qt::WA_TranslucentBackground);
     }
+    setGeometry(QRect{anchor->mapToGlobal(QPoint{}), anchor->size()});
+    const auto factor = FormFactorForSize(size());
+    const bool phone = factor == BigPictureFormFactor::Phone;
+    menu_scale = phone ? std::clamp((width() - 40) / 350.0, 0.8, 1.0) : GameOverlayScale(size());
+    emit LayoutChanged(menu_scale);
+    ConfigureScrollArea(scroll);
+    if (IsBigPictureActive() && !preset->graphicsEffect()) {
+        auto* dim = new QGraphicsOpacityEffect(preset);
+        dim->setOpacity(0.45);
+        preset->setGraphicsEffect(dim);
+    } else if (!IsBigPictureActive()) {
+        preset->setGraphicsEffect(nullptr);
+    }
     menu_shortcut = shortcut;
-    static_cast<CloseHint*>(close_hint)->SetKey(KeyText(shortcut));
+    close_hint->setFocusPolicy(IsBigPictureActive() ? Qt::NoFocus : Qt::TabFocus);
+    static_cast<CloseHint*>(close_hint)->SetKey(ShortcutText(shortcut));
     art->SetImage(icon);
     title->setText(name);
     play_time->setText(played);
@@ -878,20 +1198,31 @@ void InGameMenu::Open(QWidget* anchor, const QKeySequence& shortcut, const QPixm
     pause_tile->setAccessibleName(pause_text.remove(QLatin1Char('&')));
     static_cast<ActionTile*>(pause_tile)->setText(pause_text);
 
-    constexpr int margin = 20;
-    close_hint->move(margin, margin);
-    const int panel_width = std::min(420, anchor->width() - 2 * margin);
+    const int margin = qRound(20 * menu_scale);
+    close_hint->move(margin, phone ? 47 : margin);
+    const int panel_width = std::min(qRound(420 * menu_scale), anchor->width() - 2 * margin);
     const int left = anchor->width() - panel_width - margin;
-    const int top =
-        left < close_hint->width() + 2 * margin ? close_hint->height() + 2 * margin : margin;
+    const int top = left < close_hint->width() + 2 * margin
+                        ? close_hint->y() + close_hint->height() + margin
+                        : margin;
+    exit_big_picture_row->setVisible(IsBigPictureActive());
     panel_limit = std::max(anchor->height() - top - margin, 0);
+    UpdateCues();
+    if (IsBigPictureActive() && cue_bar->geometry().right() >= left) {
+        panel_limit = std::max(0, panel_limit - cue_bar->height() - margin / 2);
+    }
     panel->setGeometry(left, top, panel_width,
                        std::min(PageHeight(*pages, panel_width - 2) + 2, panel_limit));
-    setGeometry(QRect{anchor->mapToGlobal(QPoint{}), anchor->size()});
+    scroll->verticalScrollBar()->setValue(0);
     show();
     raise();
     activateWindow();
-    setFocus(Qt::PopupFocusReason);
+    if (IsBigPictureActive() && pause_tile != nullptr) {
+        setAttribute(Qt::WA_KeyboardFocusChange, true);
+        pause_tile->setFocus(Qt::TabFocusReason);
+    } else {
+        setFocus(Qt::PopupFocusReason);
+    }
 }
 
 void InGameMenu::SetSummary(const InGameSummary& summary_) {
@@ -920,12 +1251,35 @@ void InGameMenu::SetVolume(int value, bool muted) {
 }
 
 void InGameMenu::paintEvent(QPaintEvent*) {
-    QPainter(this).fillRect(rect(), Color::WithAlpha(Color::DialogScrim(), 0x59));
+    QPainter(this).fillRect(
+        rect(), Color::WithAlpha(Color::DialogScrim(), IsBigPictureActive() ? 0x99 : 0x59));
+}
+
+void InGameMenu::UpdateCues() {
+    const auto factor = FormFactorForSize(size());
+    const int margin = qRound(20 * menu_scale);
+    const bool nested = choices || (more_page && !more_page->isHidden());
+    cue_bar->SetCues({
+        {ControllerGlyph::Dpad, tr("Move")},
+        {ControllerGlyph::A, tr("Select")},
+        {ControllerGlyph::B, nested ? tr("Back") : tr("Close")},
+    });
+    cue_bar->SetFormFactor(factor == BigPictureFormFactor::Phone ? BigPictureFormFactor::Tablet
+                                                                : factor);
+    cue_bar->SetScale(BigPictureTvScale(size()));
+    const QSize cue_size = cue_bar->sizeHint();
+    cue_bar->setGeometry(margin, height() - margin - cue_size.height(), cue_size.width(),
+                         cue_size.height());
+    cue_bar->setVisible(factor != BigPictureFormFactor::Desktop);
+    cue_bar->raise();
 }
 
 void InGameMenu::hideEvent(QHideEvent* event) {
     QWidget::hideEvent(event);
-    if (more_page && more_page->isVisible()) {
+    CloseChoices();
+    if (more_page && !more_page->isHidden()) {
+        more_back->hide();
+        panel->layout()->setContentsMargins(1, 1, 1, 1);
         more_page->hide();
         content->show();
     }
@@ -933,9 +1287,10 @@ void InGameMenu::hideEvent(QHideEvent* event) {
 }
 
 void InGameMenu::ShowMoreControls(bool show) {
-    const bool keyboard = (show ? more_entry : more_back)->hasFocus();
+    const bool keyboard = IsBigPictureActive() || (show ? more_entry : more_back)->hasFocus();
     if (show && !more_page) {
         BuildMoreControls();
+        emit LayoutChanged(menu_scale);
     }
     if (show) {
         for (QMenu* menu : {controls.effects, controls.audio, controls.speed, controls.session}) {
@@ -949,11 +1304,24 @@ void InGameMenu::ShowMoreControls(bool show) {
     }
     content->setVisible(!show);
     more_page->setVisible(show);
+    const bool pinned = show && IsBigPictureActive();
+    if (show) {
+        auto* target = pinned ? panel : more_page;
+        static_cast<QVBoxLayout*>(target->layout())->insertWidget(0, more_back);
+    }
+    more_back->setVisible(show);
+    const int pad = pinned ? qRound(16 * menu_scale) : 0;
+    panel->layout()->setContentsMargins(1, pad + 1, 1, 1);
+    const int header = pinned ? more_back->height() + pad : 0;
     panel->resize(panel->width(),
-                  std::min(PageHeight(*pages, panel->width() - 2) + 2, panel_limit));
+                  std::min(PageHeight(*pages, panel->width() - 2) + 2 + header, panel_limit));
+    UpdateCues();
     scroll->verticalScrollBar()->setValue(0);
     if (keyboard) {
         (show ? more_back : more_entry)->setFocus(Qt::TabFocusReason);
+        if (!show && IsBigPictureActive()) {
+            scroll->ensureWidgetVisible(more_entry);
+        }
     } else {
         setFocus(Qt::OtherFocusReason);
     }
@@ -965,6 +1333,11 @@ void InGameMenu::BuildMoreControls() {
     auto* layout = new QVBoxLayout(more_page);
     layout->setContentsMargins(16 - RowInset, 16, 16 - RowInset, 16);
     layout->setSpacing(0);
+    connect(this, &InGameMenu::LayoutChanged, more_page, [layout](qreal scale) {
+        const int side = qRound(((IsBigPictureActive() ? 19 : 16) - RowInset) * scale);
+        const int pad = qRound(16 * scale);
+        layout->setContentsMargins(side, pad, side, pad);
+    });
     auto* back = new PageButton(tr("More controls"), true, more_page);
     more_back = back;
     connect(back, &QAbstractButton::clicked, this, [this] { ShowMoreControls(false); });
@@ -976,12 +1349,20 @@ void InGameMenu::BuildMoreControls() {
         auto* item = new QHBoxLayout(holder);
         item->setContentsMargins(RowInset, 0, RowInset, 0);
         item->setSpacing(12);
-        item->addWidget(Label(name, Font(13), Color::Text(), holder), 1);
+        auto* caption = Label(name, Font(13), Color::Text(), holder);
+        item->addWidget(caption, 1);
         auto* button = new ValueButton(holder, true);
         button->setAccessibleName(name);
         item->addWidget(button);
         connect(button, &QAbstractButton::clicked, this,
-                [button, menu] { PopupMenu(menu, button); });
+                [this, button, menu] { OpenChoices(menu, button); });
+        connect(this, &InGameMenu::LayoutChanged, holder, [holder, item, caption](qreal scale) {
+            caption->setVisible(!IsBigPictureActive());
+            item->setStretch(1, IsBigPictureActive() ? 1 : 0);
+            holder->setFixedHeight(IsBigPictureActive() ? qRound(48 * scale) : 37);
+            const int side = qRound(RowInset * scale);
+            item->setContentsMargins(side, 0, side, 0);
+        });
         layout->addWidget(holder);
         return button;
     };
@@ -990,8 +1371,10 @@ void InGameMenu::BuildMoreControls() {
     more_accuracy->SetValue(summary.accuracy);
     more_anti_aliasing->SetValue(summary.anti_aliasing);
 
-    const auto add_row = [&](QAction* action, bool keep_open) {
-        auto* row = new MoreRow(action, more_page);
+    using Surface = MoreRow::Surface;
+    const auto add_row = [&](QAction* action, bool keep_open, bool caret,
+                             Surface surface = Surface::Both) {
+        auto* row = new MoreRow(action, caret, surface, more_page);
         more_rows.push_back(row);
         connect(row, &QAbstractButton::clicked, this, [this, action, keep_open] {
             if (!keep_open || action->text().endsWith(QChar(0x2026))) {
@@ -1008,20 +1391,172 @@ void InGameMenu::BuildMoreControls() {
         auto* label = Label(name, Font(12, 600), Color::TextSecondary(), more_page);
         label->setFixedHeight(16 + 9);
         label->setContentsMargins(RowInset, 0, RowInset, 0);
+        connect(this, &InGameMenu::LayoutChanged, label, [label](qreal scale) {
+            label->setFixedHeight(IsBigPictureActive() ? qRound(32 * scale) : 25);
+            const int side = qRound(RowInset * scale);
+            label->setContentsMargins(side, 0, side, 0);
+        });
         layout->addWidget(label);
         for (QAction* action : menu->actions()) {
             if (!action->isSeparator() && !action->menu() &&
                 !qobject_cast<QWidgetAction*>(action)) {
-                add_row(action, keep_open || action->isCheckable());
+                add_row(action, keep_open || action->isCheckable(),
+                        menu == controls.effects ||
+                            (menu == controls.session && action->isEnabled()));
             }
         }
     };
     section(tr("Post-processing"), controls.effects, true);
     section(tr("Audio"), controls.audio, true);
     section(tr("Emulation speed"), controls.speed, true);
-    add_row(controls.rescan, false);
-    add_row(controls.performance_overlay, true);
+    add_row(controls.rescan, false, true);
+    add_row(controls.performance_overlay, true, false, Surface::Desktop);
+    for (auto* action : {controls.amiibo, controls.report_bug, controls.tas_record}) {
+        if (action) {
+            add_row(action, false, true, Surface::Picture);
+        }
+    }
     section(tr("Session status"), controls.session, false);
+}
+
+void InGameMenu::OpenChoices(QMenu* menu, ValueButton* button) {
+    if (!IsBigPictureActive()) {
+        PopupMenu(menu, button);
+        return;
+    }
+    emit menu->aboutToShow();
+    auto* overlay = new ChoiceSheet(this);
+    choices = overlay;
+    choice_origin = button;
+    UpdateCues();
+    panel->setEnabled(false);
+    close_hint->setEnabled(false);
+    const auto factor = FormFactorForSize(size());
+    const bool phone = factor == BigPictureFormFactor::Phone;
+    const bool tv = factor == BigPictureFormFactor::TV;
+    const qreal scale = tv ? BigPictureTvScale(size()) : 1.0;
+    const int sheet_width = phone ? width() : tv ? qRound(680 * scale) : 420;
+    const int side = phone ? 12 : tv ? qRound(40 * scale) : 24;
+    const int top = phone ? 23 : tv ? qRound(44 * scale) : 28;
+    const int bottom = cue_bar->geometry().right() >= width() - sheet_width
+                           ? height() - cue_bar->y() + 8
+                           : 24;
+    const int row_height = tv ? qRound(56 * scale) : 46;
+    const int pixels = tv ? qRound(22 * scale) : 16;
+    overlay->phone = phone;
+    auto* area = new QScrollArea(overlay);
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setFocusPolicy(Qt::NoFocus);
+    area->viewport()->setAutoFillBackground(false);
+    ConfigureScrollArea(area);
+    auto* body = new QWidget(area);
+    area->setWidget(body);
+    auto* layout = new QVBoxLayout(body);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(4);
+    layout->setAlignment(Qt::AlignTop);
+    const bool from_more = more_page && more_page->isVisible();
+    using Kind = ChoiceButton::Kind;
+    auto* back =
+        new ChoiceButton(from_more ? tr("In-game menu › More controls") : tr("In-game menu"),
+                         Kind::Back, tv ? qRound(18 * scale) : 13, body);
+    back->setFixedHeight(tv ? qRound(30 * scale) : 25);
+    connect(back, &QAbstractButton::clicked, this, &InGameMenu::CloseChoices);
+    layout->addWidget(back);
+    const auto heading =
+        menu == controls.filter ? tr("Resolution · Scaling filter") : button->accessibleName();
+    auto* caption = Label(heading,
+                          DisplayFont(tv      ? qRound(32 * scale)
+                                      : phone ? 20
+                                              : 22),
+                          Color::Text(), body);
+    caption->setWordWrap(true);
+    layout->addWidget(caption);
+    layout->addSpacing(tv ? qRound(16 * scale) : 8);
+    auto* grid = new QGridLayout;
+    grid->setVerticalSpacing(2);
+    grid->setHorizontalSpacing(12);
+    layout->addLayout(grid);
+    QList<QAction*> actions;
+    for (auto* action : menu->actions()) {
+        if (action->isVisible()) {
+            actions.push_back(action);
+        }
+    }
+    const bool split = menu == controls.filter && sheet_width >= 350;
+    const int rows =
+        split ? (static_cast<int>(actions.size()) + 1) / 2 : static_cast<int>(actions.size());
+    QWidget* focus = back;
+    for (int index = 0; index < actions.size(); ++index) {
+        QAction* action = actions[index];
+        if (action->isSeparator()) {
+            grid->addWidget(new Hairline(body), index, 0);
+            continue;
+        }
+        const auto name = action->text().section(QLatin1Char('\t'), 0, 0).remove(QLatin1Char('&'));
+        const Kind kind = !action->isCheckable()       ? Kind::Action
+                          : menu == controls.frame_gen ? Kind::Check
+                                                       : Kind::Radio;
+        auto* option = new ChoiceButton(name, kind, pixels, body);
+        option->setFixedHeight(row_height);
+        option->setToolTip(action->toolTip());
+        option->setCheckable(action->isCheckable());
+        const auto sync = [option, action] {
+            option->setChecked(action->isChecked());
+            option->setEnabled(action->isEnabled());
+            option->setVisible(action->isVisible());
+        };
+        connect(action, &QAction::changed, option, sync);
+        sync();
+        connect(option, &QAbstractButton::clicked, this, [this, action] {
+            CloseChoices();
+            action->trigger();
+        });
+        grid->addWidget(option, index % rows, index / rows);
+        if (action->isEnabled() && (focus == back || action->isChecked())) {
+            focus = option;
+        }
+        if (controls.flyhigh_settings && controls.flyhigh_settings->parent() == action) {
+            auto* gear =
+                new ChoiceButton(controls.flyhigh_settings->text(), Kind::Gear, pixels, body);
+            gear->setFixedSize(row_height, row_height);
+            gear->setEnabled(controls.flyhigh_settings->isEnabled());
+            connect(gear, &QAbstractButton::clicked, this, [this] {
+                hide();
+                controls.flyhigh_settings->trigger();
+            });
+            grid->addWidget(gear, index, 1);
+        }
+    }
+    grid->setColumnStretch(0, 1);
+    if (split) {
+        grid->setColumnStretch(1, 1);
+    }
+    const int sheet_height =
+        phone ? std::min(height() - 44, body->sizeHint().height() + top + bottom) : height();
+    overlay->sheet = {width() - sheet_width, height() - sheet_height, sheet_width, sheet_height};
+    area->setGeometry(overlay->sheet.adjusted(side, top, -side, -bottom));
+    overlay->show();
+    focus->setFocus(Qt::TabFocusReason);
+    area->ensureWidgetVisible(focus);
+}
+
+void InGameMenu::CloseChoices() {
+    if (!choices) {
+        return;
+    }
+    choices->hide();
+    choices->deleteLater();
+    choices = nullptr;
+    UpdateCues();
+    panel->setEnabled(true);
+    close_hint->setEnabled(true);
+    if (isVisible()) {
+        choice_origin->setFocus(Qt::TabFocusReason);
+        scroll->ensureWidgetVisible(choice_origin);
+    }
 }
 
 bool InGameMenu::IsCloseKey(const QKeyEvent& event) const {
@@ -1040,13 +1575,22 @@ QAction* InGameMenu::ActionForKey(const QKeyEvent& event) const {
 }
 
 void InGameMenu::mousePressEvent(QMouseEvent* event) {
-    if (!panel->geometry().contains(event->position().toPoint())) {
+    if (choices) {
+        if (!static_cast<ChoiceSheet*>(choices)->sheet.contains(event->position().toPoint())) {
+            CloseChoices();
+        }
+    } else if (!panel->geometry().contains(event->position().toPoint())) {
         hide();
     }
     event->accept();
 }
 
 void InGameMenu::keyPressEvent(QKeyEvent* event) {
+    if (choices && (event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Escape)) {
+        event->accept();
+        CloseChoices();
+        return;
+    }
     if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
         if (auto* button = qobject_cast<QAbstractButton*>(focusWidget())) {
             event->accept();
@@ -1054,7 +1598,9 @@ void InGameMenu::keyPressEvent(QKeyEvent* event) {
             return;
         }
     }
-    if (event->key() == Qt::Key_Backspace && more_page && more_page->isVisible()) {
+    if ((event->key() == Qt::Key_Backspace ||
+         (IsBigPictureActive() && event->key() == Qt::Key_Escape)) &&
+        more_page && more_page->isVisible()) {
         event->accept();
         ShowMoreControls(false);
         return;

@@ -6,6 +6,7 @@
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "lichii/tools_dialog_layout.h"
 #include "qt_common/qt_string_lookup.h"
 #include "qt_common/util/content.h"
 #include "util/util.h"
@@ -68,22 +69,23 @@ DataDialog::DataDialog(QWidget* parent) : Spotlight::Dialog(parent) {
     using FrontendCommon::DataManager::DataDir;
     namespace Lookup = QtCommon::StringLookup;
     setWindowTitle(tr("Storage"));
-    SetIcon(u"hard-drives", Spotlight::Color::Info());
-    SetCardWidth(760);
+    const Spotlight::ToolsDialogLayout look(this);
+    SetIcon(u"hard-drives", look.active ? Spotlight::Color::Accent() : Spotlight::Color::Info());
+    SetCardWidth(look.CardWidth(760, 1100, 700));
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(look.active ? look.Px(22, 14, 14) : 14);
 
-    auto* panel = new DataPanel;
+    QWidget* panel = look.active ? new QWidget(this) : new DataPanel;
     auto* list = new QVBoxLayout(panel);
     list->setContentsMargins(1, 1, 1, 1);
-    list->setSpacing(0);
+    list->setSpacing(look.active ? layout->spacing() : 0);
     const auto add = [&](std::size_t index, DataDir dir, Lookup::StringKey tooltip,
                          const char* export_name, const QString& title, const QString& description,
                          QStringView icon, const QColor& tint) {
         auto* row = new DataWidget(dir, tooltip, QString::fromLatin1(export_name), title,
-                                   description, icon, tint, index != 0);
+                                   description, icon, tint, index != 0, look.active ? panel : nullptr);
         connect(row, &DataWidget::SizeChanged, this, &DataDialog::UpdateTotal);
         list->addWidget(row);
         rows[index] = row;
@@ -109,18 +111,26 @@ DataDialog::DataDialog(QWidget* parent) : Spotlight::Dialog(parent) {
     notice->setText(tr("Clearing cannot be undone. Export first if you might want it back."));
     layout->addWidget(notice);
 
-    auto* footer = new QHBoxLayout;
-    footer->setContentsMargins(0, 6, 0, 0);
     auto* legend = new QLabel(tr("Open \u00b7 Export \u00b7 Import \u00b7 Clear"));
-    legend->setFont(Spotlight::Font(12, 400));
-    Spotlight::SetTextColor(legend, Spotlight::Color::TextMuted());
-    footer->addWidget(legend, 1);
+    legend->setFont(Spotlight::Font(look.active ? look.Px(21, 14, 15) : 12, 400));
+    Spotlight::SetTextColor(legend, look.active ? Spotlight::Color::TextSoft()
+                                               : Spotlight::Color::TextMuted());
     auto* buttons = new QDialogButtonBox;
     QPushButton* done = buttons->addButton(tr("Done"), QDialogButtonBox::AcceptRole);
     done->setDefault(true);
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
-    footer->addWidget(buttons);
-    layout->addLayout(footer);
+    if (look.active) {
+        notice->setFont(Spotlight::Font(look.Px(19, 13, 14), 400));
+        legend->setWordWrap(true);
+        layout->addWidget(legend);
+        layout->addWidget(buttons);
+    } else {
+        auto* footer = new QHBoxLayout;
+        footer->setContentsMargins(0, 6, 0, 0);
+        footer->addWidget(legend, 1);
+        footer->addWidget(buttons);
+        layout->addLayout(footer);
+    }
 
     UpdateTotal();
 }
@@ -151,47 +161,69 @@ DataWidget::DataWidget(FrontendCommon::DataManager::DataDir data_dir,
     : QWidget(parent), m_dir(data_dir), m_exportName(exportName), m_tint(tint), m_divider(divider) {
     setToolTip(QtCommon::StringLookup::Lookup(tooltip));
 
-    auto* layout = new QHBoxLayout(this);
-    layout->setContentsMargins(16, 12, 16, 12);
-    layout->setSpacing(14);
-    layout->addWidget(IconTile(icon, tint, devicePixelRatioF()));
+    const Spotlight::ToolsDialogLayout look(window());
+    auto* layout = new QBoxLayout(look.phone ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight,
+                                  this);
+    const int x = look.active ? look.Px(17, 11, 12) : 16;
+    const int y = look.active ? look.Px(13, 8, 9) : 12;
+    layout->setContentsMargins(x, y, x, y);
+    layout->setSpacing(look.active ? 12 : 14);
 
     auto* text = new QVBoxLayout;
-    text->setSpacing(5);
-    auto* heading = new QHBoxLayout;
-    heading->setSpacing(8);
+    text->setSpacing(look.active ? 2 : 5);
     auto* name = new QLabel(title);
-    name->setFont(Spotlight::Font(15, 600));
+    name->setFont(Spotlight::Font(look.active ? look.Px(21, 14, 15) : 15, 600));
     Spotlight::SetTextColor(name, Spotlight::Color::Text());
     m_size = new QLabel;
-    m_size->setFont(Spotlight::Font(14, 600));
-    Spotlight::SetTextColor(m_size, Spotlight::Color::Text());
-    heading->addWidget(name, 1);
-    heading->addWidget(m_size);
-    text->addLayout(heading);
-    auto* detail = new QLabel(description);
-    detail->setFont(Spotlight::Font(12, 400));
-    Spotlight::SetTextColor(detail, Spotlight::Color::TextSecondary());
-    text->addWidget(detail);
-    m_bar = new QWidget;
-    m_bar->setFixedHeight(BarHeight);
-    text->addWidget(m_bar);
+    if (look.active) {
+        look.StyleRow(this);
+        m_description = description;
+        name->setWordWrap(true);
+        m_size->setWordWrap(true);
+        m_size->setFont(Spotlight::Font(look.Px(20, 14, 14), 400));
+        Spotlight::SetTextColor(m_size, Spotlight::Color::TextSoft());
+        text->addWidget(name);
+        text->addWidget(m_size);
+    } else {
+        layout->addWidget(IconTile(icon, tint, devicePixelRatioF()));
+        auto* heading = new QHBoxLayout;
+        heading->setSpacing(8);
+        m_size->setFont(Spotlight::Font(14, 600));
+        Spotlight::SetTextColor(m_size, Spotlight::Color::Text());
+        heading->addWidget(name, 1);
+        heading->addWidget(m_size);
+        text->addLayout(heading);
+        auto* detail = new QLabel(description);
+        detail->setFont(Spotlight::Font(12, 400));
+        Spotlight::SetTextColor(detail, Spotlight::Color::TextSecondary());
+        text->addWidget(detail);
+        m_bar = new QWidget;
+        m_bar->setFixedHeight(BarHeight);
+        text->addWidget(m_bar);
+    }
     layout->addLayout(text, 1);
 
     auto* actions = new QHBoxLayout;
     actions->setSpacing(6);
     const auto action = [&](const char* icon_name, const QString& tip, void (DataWidget::*slot)()) {
-        auto* button = new Spotlight::CircleButton(QString::fromLatin1(icon_name), 32);
+        auto* button = new Spotlight::CircleButton(QString::fromLatin1(icon_name),
+                                                    look.active ? look.Px(46, 30, 32) : 32);
         button->setToolTip(tip);
         button->setAccessibleName(tr("%1: %2").arg(tip, title));
         connect(button, &QAbstractButton::clicked, this, slot);
         actions->addWidget(button);
         return button;
     };
-    action("folder-open", tr("Open"), &DataWidget::open);
+    auto* open_button = action("folder-open", tr("Open"), &DataWidget::open);
+    if (look.active && !divider) {
+        open_button->setFocus();
+    }
     action("export", tr("Export"), &DataWidget::upload);
     action("download-simple", tr("Import"), &DataWidget::download);
     action("trash", tr("Clear"), &DataWidget::clear)->SetTint(Spotlight::Color::Destructive());
+    if (look.phone) {
+        actions->addStretch();
+    }
     layout->addLayout(actions);
 
     scan();
@@ -207,6 +239,9 @@ void DataWidget::SetTotal(u64 total) {
 }
 
 void DataWidget::paintEvent(QPaintEvent*) {
+    if (!m_bar) {
+        return;
+    }
     QPainter painter(this);
     if (m_divider) {
         painter.fillRect(QRect(18, 0, width() - 36, 1), Spotlight::Color::Divider());
@@ -260,8 +295,12 @@ void DataWidget::download() {
     });
 }
 
+void DataWidget::SetSizeText(const QString& text) {
+    m_size->setText(m_bar ? text : tr("%1 · %2").arg(text, m_description));
+}
+
 void DataWidget::scan() {
-    m_size->setText(tr("Calculating..."));
+    SetSizeText(tr("Calculating..."));
     m_bytes.reset();
     emit SizeChanged();
 
@@ -269,8 +308,7 @@ void DataWidget::scan() {
 
     connect(watcher, &QFutureWatcher<u64>::finished, this, [=, this]() {
         m_bytes = watcher->result();
-        m_size->setText(
-            QString::fromStdString(FrontendCommon::DataManager::ReadableBytesSize(*m_bytes)));
+        SetSizeText(QString::fromStdString(FrontendCommon::DataManager::ReadableBytesSize(*m_bytes)));
         watcher->deleteLater();
         emit SizeChanged();
     });

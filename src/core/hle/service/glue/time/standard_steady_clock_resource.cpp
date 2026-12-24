@@ -17,7 +17,7 @@ namespace {
 [[maybe_unused]] constexpr u32 Max77620PmicSession = 0x3A000001;
 [[maybe_unused]] constexpr u32 Max77620RtcSession = 0x3B000001;
 
-Result GetTimeInSeconds(Core::System& system, s64& out_time_s) {
+Result GetTimeInSeconds(s64& out_time_s) {
     out_time_s = std::chrono::duration_cast<std::chrono::seconds>(
                      std::chrono::system_clock::now().time_since_epoch())
                      .count();
@@ -83,7 +83,7 @@ Result StandardSteadyClockResource::SetCurrentTime() {
 
     s64 rtc_time_s{};
     // TODO R_TRY(Rtc::GetTimeInSeconds(rtc_time_s, Max77620RtcSession))
-    R_TRY(GetTimeInSeconds(m_system, rtc_time_s));
+    R_TRY(GetTimeInSeconds(rtc_time_s));
 
     auto end_tick{m_system.CoreTiming().GetClockTicks()};
     auto diff{Service::PSC::Time::ConvertToTimeSpan(end_tick - start_tick)};
@@ -103,7 +103,7 @@ Result StandardSteadyClockResource::SetCurrentTime() {
 Result StandardSteadyClockResource::GetRtcTimeInSeconds(s64& out_time) {
     // TODO
     // R_TRY(Rtc::GetTimeInSeconds(time_s, Max77620RtcSession)
-    R_RETURN(GetTimeInSeconds(m_system, out_time));
+    R_RETURN(GetTimeInSeconds(out_time));
 }
 
 void StandardSteadyClockResource::UpdateTime() {

@@ -26,8 +26,6 @@ import tempfile
 import zlib
 from pathlib import Path
 
-SAMPLE_TRACE = "sample"
-
 
 def replay(cli, trace, out, extra=(), environment=None):
     out = Path(out)

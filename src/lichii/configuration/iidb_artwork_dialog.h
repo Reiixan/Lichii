@@ -17,6 +17,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPushButton;
+class QScrollArea;
 class QStackedWidget;
 class QTabBar;
 
@@ -70,6 +71,7 @@ private:
     bool preview_loading = false;
     QImage pending_icon;
 
+    QScrollArea* scroll;
     QLineEdit* title;
     QPushButton* search_button;
     QPushButton* key_button;

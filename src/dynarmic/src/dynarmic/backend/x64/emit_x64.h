@@ -191,7 +191,11 @@ private:
 constexpr size_t FallbackBitsizeIndex(size_t bitsize) noexcept {
     return static_cast<size_t>(std::countr_zero(bitsize) - 3);
 }
-using FallbackTable = std::array<std::array<std::array<std::array<void (*)(), 16>, 16>, 5>, 2>;
+/// 32- and 64-bit accesses whose value is in an XMM register (A64 fp_memory_in_xmm).
+constexpr size_t FallbackXmmIndex(size_t bitsize) noexcept {
+    return FallbackBitsizeIndex(bitsize) + 3;
+}
+using FallbackTable = std::array<std::array<std::array<std::array<void (*)(), 16>, 16>, 7>, 2>;
 
 struct EmitContext {
     EmitContext(RegAlloc& reg_alloc, IR::Block& block, LabelPool& shared_labels,

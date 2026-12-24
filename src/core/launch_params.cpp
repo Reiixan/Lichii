@@ -39,6 +39,7 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
         {"debug", required_argument, 0, 'd'},
         {"config", required_argument, 0, 'c'},
         {"fullscreen", no_argument, 0, 'f'},
+        {"big-picture", no_argument, 0, 0x109},
         {"help", no_argument, 0, 'h'},
         {"game", required_argument, 0, 'g'},
         {"multiplayer", required_argument, 0, 'm'},
@@ -84,6 +85,10 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
             case 'f':
                 p.fullscreen = true;
                 LOG_INFO(Frontend, "Starting in fullscreen mode...");
+                break;
+            case 0x109:
+                p.big_picture = true;
+                LOG_INFO(Frontend, "Starting in Big Picture mode...");
                 break;
             case 'h':
                 p.print_help = true;
@@ -252,6 +257,7 @@ std::string HelpText(std::string_view argv0) {
         " [options] <filename>\n"
         "-c, --config          Load the specified configuration file\n"
         "-f, --fullscreen      Start in fullscreen mode\n"
+        "--big-picture         Start in Big Picture couch/controller mode\n"
         "--display <index>     Open the window on the given display (windowed mode on native\n"
         "                      Wayland cannot be placed; the compositor picks the output)\n"
         "-g, --game            File path of the game to load\n"

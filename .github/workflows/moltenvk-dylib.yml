@@ -223,7 +223,7 @@ jobs:
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=ON \
             -DLICHII_BUILD_PLATFORM=macos-arm64 \
-            -DUSE_DISCORD_PRESENCE=OFF
+            -DUSE_DISCORD_PRESENCE=ON
 
       - name: Build
         run: cmake --build build/release --target lichii lichii-cmd --parallel 3

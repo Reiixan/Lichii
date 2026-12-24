@@ -18,6 +18,10 @@ namespace Ui {
 class HostRoom;
 }
 
+namespace Multiplayer {
+class RoomForm;
+}
+
 namespace Core {
 class System;
 class AnnounceMultiplayerSession;
@@ -51,6 +55,7 @@ public:
      */
     void UpdateGameList(QStandardItemModel* list);
     void RetranslateUi();
+    void PrepareForShow();
 
 signals:
     void SaveConfig();
@@ -60,6 +65,7 @@ private:
     std::unique_ptr<Network::VerifyUser::Backend> CreateVerifyBackend(bool use_validation) const;
 
     std::unique_ptr<Ui::HostRoom> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
     std::weak_ptr<Core::AnnounceMultiplayerSession> announce_multiplayer_session;
     QStandardItemModel* game_list;
     ComboBoxProxyModel* proxy;

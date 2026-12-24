@@ -15,6 +15,7 @@
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "lichii/tools_dialog_layout.h"
 
 namespace ST = FrontendCommon::SettingsTransfer;
 
@@ -43,48 +44,60 @@ protected:
 // scroll inside it.
 class RowList : public QWidget {
 public:
-    explicit RowList(const std::vector<Row>& rows, int visible_rows = 5) {
-        constexpr int RowHeight = 52;
+    RowList(const Spotlight::Dialog& dialog, const std::vector<Row>& rows, int visible_rows = 5) {
+        const Spotlight::ToolsDialogLayout look(&dialog);
+        const int row_height = look.active ? look.Px(78, 52, 56) : 52;
+        separate_rows = look.active;
 
         auto* content = new QWidget;
         auto* column = new QVBoxLayout(content);
         column->setContentsMargins(0, 0, 0, 0);
-        column->setSpacing(0);
+        column->setSpacing(look.active ? look.Px(7, 5, 5) : 0);
         for (std::size_t i = 0; i < rows.size(); ++i) {
-            if (i != 0) {
+            if (i != 0 && !look.active) {
                 auto* inset = new QHBoxLayout;
                 inset->setContentsMargins(18, 0, 18, 0);
                 inset->addWidget(new Divider);
                 column->addLayout(inset);
             }
             auto* row = new QHBoxLayout;
-            row->setContentsMargins(16, 8, 16, 8);
-            row->setSpacing(12);
+            const int x = look.active ? look.Px(17, 11, 12) : 16;
+            const int y = look.active ? look.Px(12, 8, 9) : 8;
+            row->setContentsMargins(x, y, x, y);
+            row->setSpacing(look.active ? look.Px(15, 10, 10) : 12);
             auto* icon = new QLabel;
-            icon->setPixmap(Spotlight::Icon(rows[i].icon, Spotlight::Color::TextSecondary(), 18)
-                                .pixmap(18, 18));
-            icon->setAlignment(Qt::AlignTop);
+            const int glyph = look.active ? look.Px(25, 17, 18) : 18;
+            const auto tint = look.active ? Spotlight::Color::Text() : Spotlight::Color::TextSecondary();
+            icon->setPixmap(Spotlight::Icon(rows[i].icon, tint, glyph).pixmap(glyph, glyph));
+            icon->setAlignment(look.active ? Qt::AlignVCenter : Qt::AlignTop);
             auto* text = new QVBoxLayout;
             text->setSpacing(2);
             auto* title = new QLabel(rows[i].title);
-            title->setFont(Spotlight::Font(14, 500));
+            title->setFont(Spotlight::Font(look.active ? look.Px(21, 14, 15) : 14, 500));
             title->setWordWrap(true);
             Spotlight::SetTextColor(title, Spotlight::Color::Text());
             text->addWidget(title);
             if (!rows[i].detail.isEmpty()) {
                 auto* detail = new QLabel(rows[i].detail);
-                detail->setFont(Spotlight::Font(12, 400));
+                detail->setFont(Spotlight::Font(look.active ? look.Px(20, 14, 14) : 12, 400));
+                if (look.active) {
+                    detail->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+                }
                 detail->setWordWrap(true);
                 detail->setTextInteractionFlags(Qt::TextSelectableByMouse);
                 Spotlight::SetTextColor(detail, rows[i].detail_color.isValid()
                                                     ? rows[i].detail_color
-                                                    : Spotlight::Color::TextMuted());
+                                                    : look.active ? Spotlight::Color::TextSoft()
+                                                                  : Spotlight::Color::TextMuted());
                 text->addWidget(detail);
             }
             row->addWidget(icon);
             row->addLayout(text, 1);
             auto* holder = new QWidget;
-            holder->setMinimumHeight(RowHeight);
+            holder->setMinimumHeight(row_height);
+            if (look.active) {
+                look.StyleRow(holder);
+            }
             holder->setLayout(row);
             column->addWidget(holder);
         }
@@ -102,12 +115,15 @@ public:
         scroll->setWidget(content);
         scroll->viewport()->setAutoFillBackground(false);
         content->setAutoFillBackground(false);
-        scroll->setFixedHeight(visible_rows * (RowHeight + 1) - 1 + RowHeight / 2);
+        scroll->setFixedHeight(visible_rows * (row_height + 1) - 1 + row_height / 2);
         layout->addWidget(scroll);
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
+        if (separate_rows) {
+            return;
+        }
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(QPen(Spotlight::Color::StrokeSubtle(), 1));
@@ -115,6 +131,9 @@ protected:
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5),
                                 Spotlight::Radius::Inset, Spotlight::Radius::Inset);
     }
+
+private:
+    bool separate_rows{};
 };
 
 QLabel* Text(const QString& text, int size, const QColor& color, int weight = 400) {
@@ -266,14 +285,25 @@ QString SourceLine(const ST::Manifest& source) {
 QAbstractButton* Show(Spotlight::Dialog& dialog, QStringView icon, const QColor& tint,
                       const QString& subtitle, const std::vector<QWidget*>& widgets,
                       QDialogButtonBox* buttons) {
-    dialog.SetIcon(icon, tint);
+    const Spotlight::ToolsDialogLayout look(&dialog);
+    dialog.SetIcon(icon, look.active ? Spotlight::Color::Accent() : tint);
     dialog.SetSubtitle(subtitle);
-    dialog.SetCardWidth(580);
+    dialog.SetCardWidth(look.CardWidth(580));
 
     auto* layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(12);
+    layout->setSpacing(look.active ? look.Px(22, 14, 14) : 12);
     for (auto* widget : widgets) {
+        if (auto* label = qobject_cast<QLabel*>(widget); look.active && label) {
+            const bool heading = label->font().weight() == QFont::DemiBold;
+            label->setFont(Spotlight::Font(heading ? look.Px(18, 12, 13) : look.Px(21, 14, 15),
+                                           label->font().weight()));
+            if (heading) {
+                label->setText(label->text().toUpper());
+                Spotlight::SetTextColor(label, Spotlight::Color::TextMuted());
+            }
+            label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        }
         layout->addWidget(widget);
     }
     layout->addStretch();
@@ -314,7 +344,7 @@ bool SettingsTransferDialog::AskExport(QWidget* parent, const ST::Bundle& bundle
     return Show(dialog, u"export", Spotlight::Color::Info(),
                 tr("Save your settings to one file, then import it into a new Lichii install or "
                    "on another PC."),
-                {new RowList(ContentRows(ContentsOf(bundle.files), false)),
+                {new RowList(dialog, ContentRows(ContentsOf(bundle.files), false)),
                  Text(NotIncluded(), 12, Spotlight::Color::TextSecondary())},
                 buttons) == save;
 }
@@ -372,11 +402,11 @@ bool SettingsTransferDialog::AskImport(QWidget* parent, const ST::Manifest& sour
 
     Contents contents = ContentsOf(plan.files);
     contents.games_replaced = plan.games_replaced;
-    std::vector<QWidget*> widgets{new RowList(ContentRows(contents, true))};
+    std::vector<QWidget*> widgets{new RowList(dialog, ContentRows(contents, true))};
     if (!plan.dropped.empty()) {
         widgets.push_back(
             Text(tr("Folders this PC doesn't have"), 13, Spotlight::Color::Text(), 600));
-        widgets.push_back(new RowList(DroppedRows(plan), 3));
+        widgets.push_back(new RowList(dialog, DroppedRows(plan), 3));
     }
     QString footer = tr("Lichii keeps a copy of your current settings: Tools \u203a Undo Settings "
                         "Import puts them back.");
@@ -394,11 +424,11 @@ void SettingsTransferDialog::ShowImported(QWidget* parent, const ST::ImportPlan&
     dialog.setWindowTitle(tr("Settings imported"));
     Contents contents = ContentsOf(plan.files);
     contents.games_replaced = plan.games_replaced;
-    std::vector<QWidget*> widgets{new RowList(ContentRows(contents, true))};
+    std::vector<QWidget*> widgets{new RowList(dialog, ContentRows(contents, true))};
     if (!plan.dropped.empty()) {
         widgets.push_back(
             Text(tr("Folders this PC doesn't have"), 13, Spotlight::Color::Text(), 600));
-        widgets.push_back(new RowList(DroppedRows(plan), 3));
+        widgets.push_back(new RowList(dialog, DroppedRows(plan), 3));
     }
     widgets.push_back(Text(tr("A few settings, such as the language, apply the next time Lichii "
                               "starts. To go back, use Tools \u203a Undo Settings Import."),

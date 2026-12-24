@@ -236,7 +236,6 @@ public:
 private:
     void CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities);
     void CreateSemaphores();
-    void CreateImageViews();
 
     void Destroy();
 

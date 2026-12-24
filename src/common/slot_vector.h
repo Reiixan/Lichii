@@ -91,10 +91,6 @@ public:
         Iterator(SlotVector<T>* slot_vector_, SlotId id_) noexcept
             : slot_vector{slot_vector_}, id{id_} {}
 
-        bool IsValid(const u64* bitset) const noexcept {
-            return ((bitset[id.Value() / 64] >> (id.Value() % 64)) & 1) != 0;
-        }
-
         SlotVector<T>* slot_vector;
         SlotId id;
     };
@@ -179,10 +175,6 @@ private:
 
     void ResetStorageBit(u32 index) noexcept {
         stored_bitset[index / 64] &= ~(u64(1) << (index % 64));
-    }
-
-    bool ReadStorageBit(u32 index) noexcept {
-        return ((stored_bitset[index / 64] >> (index % 64)) & 1) != 0;
     }
 
     void ValidateIndex(SlotId id) const noexcept {

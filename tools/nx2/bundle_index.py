@@ -22,7 +22,8 @@ FORMAT = "lichii-bug-bundle"
 MAX_ENTRIES = 20000
 MAX_UNPACKED = 2 * 2**30
 SHADER_LISTS = ("frame/shaders/shaders.jsonl", "shaders/shaders.jsonl")
-FILES = ("settings.txt", "system.json", "mods.json", "frame_times.json", "README.md")
+FILES = ("activity.json", "threads-host.txt", "threads-guest.txt", "events.txt", "memory.json", "settings.txt",
+         "system.json", "mods.json", "frame_times.json", "frame_history.json", "README.md")
 
 
 class BundleError(Exception):
@@ -101,6 +102,29 @@ def number(value, digits=1):
     return f"{value:.{digits}f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else esc(value)
 
 
+def state_text(manifest):
+    ago = manifest.get("last_game_frame_s_ago")
+    text = esc(manifest.get("state"))
+    return text if ago is None else f"{text} · last game frame {number(ago, 3)} s before the report"
+
+
+def list_rows(manifest, key, columns):
+    entries = manifest.get(key)
+    if not isinstance(entries, list):
+        return ""
+    return "".join("<tr>" + "".join(f"<td>{esc(entry.get(c))}</td>" for c in columns) + "</tr>"
+                   for entry in entries if isinstance(entry, dict))
+
+
+def working_rows(out):
+    """The threads that were waiting on the driver or the GPU, from activity.json."""
+    try:
+        activity = json.loads((out / "activity.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return list_rows(activity, "working_now", ("what", "for_s", "thread", "tick", "id")) if isinstance(activity, dict) else ""
+
+
 def summary_rows(manifest, frame_times):
     def section(key):
         value = manifest.get(key)
@@ -116,6 +140,7 @@ def summary_rows(manifest, frame_times):
         ("GPU", " · ".join(esc(gpu.get(k)) for k in ("device", "vendor", "driver", "api", "renderer"))),
         ("system", " · ".join((esc(system.get("os")), esc(system.get("cpu")),
                                f"{esc(system.get('threads'))} threads", f"{esc(system.get('ram_mib'))} MiB RAM"))),
+        ("state", state_text(manifest)),
         ("trigger", esc(manifest.get("trigger"))),
         ("created", esc(manifest.get("created"))),
     ]
@@ -211,11 +236,19 @@ def build_page(out, manifest, frame_index):
     if (out / "screenshot.png").is_file():
         parts.append('<h2>Screenshot</h2><a href="screenshot.png"><img class="shot" src="screenshot.png"></a>')
     files = ['<li><a href="frame/index.html">frame/index.html</a> (frame capture)</li>'] if frame_index else []
-    logs = sorted(p.relative_to(out).as_posix() for p in (out / "logs").glob("*") if p.is_file()) if (out / "logs").is_dir() else []
-    for name in [*FILES, *logs]:
+    folders = [sorted(p.relative_to(out).as_posix() for p in (out / folder).glob("*") if p.is_file())
+               for folder in ("crashes", "logs")]
+    for name in [*FILES, *folders[0], *folders[1]]:
         if (out / name).is_file():
             files.append(f'<li><a href="{html.escape(quote(name))}">{esc(name)}</a></li>')
     parts.append(f"<h2>Files</h2><ul>{''.join(files) or '<li>none</li>'}</ul>")
+    working = working_rows(out)
+    if working:
+        parts.append("<h2>Waiting on the GPU or the driver at that moment</h2><table><tr><th>what</th><th>for (s)</th>"
+                     f"<th>thread</th><th>GPU tick</th><th>id</th></tr>{working}</table>")
+    incomplete = list_rows(manifest, "incomplete", ("what", "error"))
+    if incomplete:
+        parts.append(f"<h2>Parts that did not finish</h2><table><tr><th>what</th><th>why</th></tr>{incomplete}</table>")
     dropped = dropped_rows(manifest)
     if dropped:
         parts.append("<h2>Dropped to fit the size limit</h2><table><tr><th>what</th><th>files</th><th>bytes</th><th>reason</th></tr>"

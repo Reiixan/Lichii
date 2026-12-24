@@ -164,7 +164,7 @@ If your initial configure failed:
 - Evaluate the error and find any related settings
 - See the [CPM docs](CPMUtil.md) to see if you may need to forcefully bundle any packages
 
-Otherwise, feel free to ask for help in Stoat or Discord.
+Otherwise, open an issue on [GitHub](https://github.com/zortos293/Lichii/issues).
 
 ### Linker errors with the bundled Qt on Visual Studio 2022
 
@@ -206,6 +206,6 @@ Your compiled executable will be in:
 
 Internal helper tools keep their upstream binary names (`eden-cli`, `eden-room`).
 
-## Scripts
+## CI workflows
 
-Take a look at our [CI scripts](https://github.com/Eglantine-CI/Workflow). You can use `.ci/common/configure.sh` on any POSIX-compliant shell, but you are heavily encouraged to instead write your own based. It's not really that hard, provided you can read CMake.
+See the [CI and release guide](CI.md) and `.github/workflows/` for the exact flags and toolchains used by release and pull-request builds.

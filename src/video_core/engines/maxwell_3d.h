@@ -2675,7 +2675,16 @@ public:
                 GeometryShaderDmFifo gs_dm_fifo;                                       ///< 0x0214
                 L2CacheControl l2_cache_control;                                       ///< 0x0218
                 InvalidateShaderCache invalidate_shader_cache;                         ///< 0x021C
-                INSERT_PADDING_BYTES_NOINIT(0xA8);
+                INSERT_PADDING_BYTES_NOINIT(0x40);
+                struct {
+                    u32 mode;                                                          ///< 0x0260
+                    u32 instance_count;                                                ///< 0x0264
+                    u32 index_first;                                                   ///< 0x0268
+                    u32 index_count;                                                   ///< 0x026C
+                    u32 vertex_first;                                                  ///< 0x0270
+                    u32 vertex_count;                                                  ///< 0x0274
+                } inline_draw;                                                         ///< 0x0260
+                INSERT_PADDING_BYTES_NOINIT(0x50);
                 SyncInfo sync_info;                                                    ///< 0x02C8
                 INSERT_PADDING_BYTES_NOINIT(0x4);
                 u32 prim_circular_buffer_throttle;                                     ///< 0x02D0
@@ -3130,7 +3139,7 @@ public:
         void DrawIndex(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count, u32 base_index, u32 base_instance, u32 num_instances);
         void DrawArrayIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology);
         void DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count);
-        void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index);
+        void SetInlineIndexBuffer(u32 index);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method, const u32* base_start, u32 amount);
         void DrawBegin(Maxwell3D& maxwell3d);
         void DrawEnd(Maxwell3D& maxwell3d, u32 instance_count = 1, bool force_draw = false);
@@ -3581,6 +3590,9 @@ private:
                          u32 amount);
     void FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
                       u32 count);
+    void FrontDmaWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 count);
+    void FrontDmaReduction(VideoCommon::GpuSplit& split, FrontState& state, u32 control);
+    void FrontDmaSync(VideoCommon::GpuSplit& split, FrontState& state, u32 value);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state);
     void FrontVerify(VideoCommon::GpuSplit& split, FrontState& state);
     void FinishFrontMacro(Core::System& system);
@@ -3628,6 +3640,7 @@ ASSERT_REG_POSITION(mandated_early_z, 0x0210);
 ASSERT_REG_POSITION(gs_dm_fifo, 0x0214);
 ASSERT_REG_POSITION(l2_cache_control, 0x0218);
 ASSERT_REG_POSITION(invalidate_shader_cache, 0x021C);
+ASSERT_REG_POSITION(inline_draw, 0x0260);
 ASSERT_REG_POSITION(sync_info, 0x02C8);
 ASSERT_REG_POSITION(prim_circular_buffer_throttle, 0x02D0);
 ASSERT_REG_POSITION(flush_invalidate_rop_mini_cache, 0x02D4);

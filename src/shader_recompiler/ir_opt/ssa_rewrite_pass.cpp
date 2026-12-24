@@ -53,7 +53,6 @@ struct OverflowFlagTag : FlagTag {
 };
 
 struct GotoVariable : FlagTag {
-    GotoVariable() = default;
     explicit GotoVariable(u32 index_) : index{index_} {}
 
     auto operator<=>(const GotoVariable&) const noexcept = default;
@@ -136,7 +135,6 @@ enum class Status {
 
 struct ReadState {
     ReadState(IR::Block* block_) : block{block_} {}
-    ReadState() = default;
 
     IR::Block* block{};
     IR::Value result{};

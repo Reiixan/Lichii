@@ -132,7 +132,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "description": {"type": "string"},
-                "size_limit_mib": {"type": "integer", "minimum": 1, "maximum": 100},
+                "size_limit_mib": {"type": "integer", "minimum": 1, "maximum": 256},
                 "timeout_s": {"type": "integer", "minimum": 5, "maximum": 600},
                 "index": {"type": "boolean"},
             },

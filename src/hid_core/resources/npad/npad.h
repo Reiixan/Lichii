@@ -69,8 +69,7 @@ public:
     // debug server's npad sync on the present path) writes the current state without the turbo
     // and forced-motion step. It leaves connection and style changes and the mouse samplers to
     // the timer: those signal or release kernel objects, and keep the timer's schedule.
-    void OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing,
-                  bool step_status = true);
+    void OnUpdate(Kernel::KernelCore& kernel, bool step_status = true);
 
     Result SetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet supported_style_set);
     Result GetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet& out_supported_style_set) const;

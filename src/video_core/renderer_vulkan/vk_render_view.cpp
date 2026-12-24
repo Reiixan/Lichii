@@ -100,8 +100,8 @@ void VerifyRenderViewBuild(Maxwell3D& view, Maxwell3D& engine, const DynamicFeat
     } else if (!Same(v.pipelines, e.pipelines) || !Same(v.program_region, e.program_region)) {
         Note(Check::BuildPipeline, "programs");
     }
-    if (!Same(v.rt, e.rt) || !Same(v.rt_control, e.rt_control) || !Same(v.zeta, e.zeta) ||
-        v.zeta_enable != e.zeta_enable || !Same(v.zeta_size, e.zeta_size) ||
+    if (!Same(v.rt, e.rt) || !Same(v.rt_control, e.rt_control) || !Same(v.rt_layer, e.rt_layer) ||
+        !Same(v.zeta, e.zeta) || v.zeta_enable != e.zeta_enable || !Same(v.zeta_size, e.zeta_size) ||
         !Same(v.surface_clip, e.surface_clip) ||
         v.anti_alias_samples_mode != e.anti_alias_samples_mode) {
         Note(Check::BuildRenderTargets, "registers");

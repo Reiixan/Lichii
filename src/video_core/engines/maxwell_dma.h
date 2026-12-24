@@ -78,6 +78,16 @@ struct ImageOperand {
     Parameters params;
     GPUVAddr address;
     RemapKind remap = RemapKind::Identity;
+    std::optional<u32> origin_x{};
+    std::optional<u32> origin_y{};
+
+    [[nodiscard]] constexpr u32 OriginX() const noexcept {
+        return origin_x.value_or(params.origin.x.Value());
+    }
+
+    [[nodiscard]] constexpr u32 OriginY() const noexcept {
+        return origin_y.value_or(params.origin.y.Value());
+    }
 };
 
 struct BufferOperand {
@@ -336,6 +346,15 @@ public:
 
     /// The methods of the register file (CallMethod ignores the ones past it).
     static constexpr u32 RegisterCount = 0x800;
+
+    /// Writes `value` into `registers[method]` and keeps packed 16-bit and Ampere 32-bit
+    /// source/destination origin registers synchronized.
+    static void WriteRegister(std::span<u32, RegisterCount> registers, u32 method,
+                              u32 value) noexcept;
+
+    /// Synchronizes Ampere 32-bit origin registers from legacy packed 16-bit origins when
+    /// restoring a snapshot recorded before 32-bit origin mirroring existed.
+    static void SyncLegacyOrigins(std::span<u32, RegisterCount> registers) noexcept;
     /// Guest memory [address, address + size) a launch writes (size 0: none).
     struct WriteRange {
         GPUVAddr address{};
@@ -412,7 +431,12 @@ private:
                 DMA::Parameters dst_params;
                 INSERT_PADDING_BYTES_NOINIT(0x4);
                 DMA::Parameters src_params;
-                INSERT_PADDING_BYTES_NOINIT(0x9D4);
+                INSERT_PADDING_BYTES_NOINIT(0x4);
+                u32 src_origin_x;
+                u32 src_origin_y;
+                u32 dst_origin_x;
+                u32 dst_origin_y;
+                INSERT_PADDING_BYTES_NOINIT(0x9C0);
                 u32 pm_trigger_end;
                 INSERT_PADDING_BYTES_NOINIT(0xEE8);
             };
@@ -438,6 +462,10 @@ private:
     ASSERT_REG_POSITION(remap_const, 0x700);
     ASSERT_REG_POSITION(dst_params, 0x70C);
     ASSERT_REG_POSITION(src_params, 0x728);
+    ASSERT_REG_POSITION(src_origin_x, 0x744);
+    ASSERT_REG_POSITION(src_origin_y, 0x748);
+    ASSERT_REG_POSITION(dst_origin_x, 0x74C);
+    ASSERT_REG_POSITION(dst_origin_y, 0x750);
     ASSERT_REG_POSITION(pm_trigger_end, 0x1114);
 #undef ASSERT_REG_POSITION
     static_assert(SemaphoreMethod * sizeof(u32) == offsetof(Regs, semaphore));

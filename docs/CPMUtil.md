@@ -255,11 +255,11 @@ CPMUtil will create three lists of dependencies where `AddPackage` or similar wa
   - If the package was included as a system package, `(system)` is appended thereafter
   - Packages whose versions can't be deduced will be left as `unknown`.
 
-For an example of how this might be implemented in an application, see Eden's implementation:
+For an example of how this is implemented in Lichii, see:
 
-- [`dep_hashes.h.in`](https://git.eden-emu.dev/eden-emu/eden/src/branch/master/src/dep_hashes.h.in)
-- [`GenerateDepHashes.cmake`](https://git.eden-emu.dev/eden-emu/eden/src/branch/master/CMakeModules/GenerateDepHashes.cmake)
-- [`deps_dialog.cpp`](https://git.eden-emu.dev/eden-emu/eden/src/branch/master/src/yuzu/deps_dialog.cpp)
+- [`dep_hashes.h.in`](../src/dep_hashes.h.in)
+- [`GenerateDepHashes.cmake`](../CMakeModules/GenerateDepHashes.cmake)
+- [`deps_dialog.cpp`](../src/lichii/deps_dialog.cpp)
 
 ## Addendum: Notes for Packagers
 
@@ -273,7 +273,7 @@ Alternatively, if CPMUtil pulls in a package that has no suitable way to install
 
 ### Unsandboxed
 
-For others (AUR, MPR, etc). CPMUtil will handle everything for you, including if some of the project's dependencies are missing from your distribution's repositories. See [`eden-git`](https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h=eden-git) for an example.
+For others (AUR, MPR, etc.), CPMUtil handles missing distribution dependencies automatically. See [`dist/packaging/arch/lichii-git/PKGBUILD`](../dist/packaging/arch/lichii-git/PKGBUILD) for an example.
 
 ## Addendum: Dependent Packages
 
@@ -349,7 +349,7 @@ Then, call `find_package(Qt6 ...)` and it will pull Qt from your downloaded sour
 There are three variables that CPMUtil defines for each package; these can be overriden by the user or in your CMake. `package` refers either to the `package` value in the JSON, or the package's JSON key if unset (see `package` in [Common Properties](#common-properties)):
 
 - `<package>_FORCE_BUNDLED`: Forcefully bundle the package. This has the same effect as `CPMUTIL_FORCE_BUNDLED`, but only for this package.
-- `<package>_FORCE_BUNDLED`: Forcefully use the system package, failing if it can't be found. This has the same effect as `SYSTEM`, but only for this package.
+- `<package>_FORCE_SYSTEM`: Forcefully use the system package, failing if it can't be found. This has the same effect as `CPMUTIL_FORCE_SYSTEM`, but only for this package.
 - `<package>_CUSTOM_DIR`: Path to an extracted copy of the package. CPMUtil will not attempt to download the package and will instead use the custom directory.
   - For an example, see [CPMUtil's test case](https://git.crueter.xyz/CMake/CPMUtil/src/branch/master/tests/dir/CMakeLists.txt)
 

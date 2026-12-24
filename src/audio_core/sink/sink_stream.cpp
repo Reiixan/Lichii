@@ -285,6 +285,11 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     }
 
     std::memcpy(last_frame.data(), &output_buffer[(frames_written - 1) * frame_size], frame_size_bytes);
+    activity.Add(Callbacks);
+    activity.Add(Frames, num_frames);
+    activity.Add(MissingFrames, num_frames - actual_frames_written);
+    activity.Set(Queued, queued_buffers.load(std::memory_order_relaxed));
+    activity.Touch();
 
     // EDEN_NX2_AUDIO_LEVEL: log the output peak about every two seconds (is a game audible?).
     if (static const bool meter = std::getenv("EDEN_NX2_AUDIO_LEVEL") != nullptr;

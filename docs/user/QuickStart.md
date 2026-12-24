@@ -1,124 +1,61 @@
-# Eden Quick Start
+# Quick Start
 
-Use this guide to get started using the Eden emulator.
-
-This inherited guide describes Eden. For Lichii downloads and profile setup, start with the
-[Lichii README](../../README.md#downloads-and-setup). Use only software and system files you are
-authorized to copy and use. Lichii does not provide games, keys or firmware, or download sources
-for them. Dumping from your own console does not by itself establish permission for every use.
-
-**[See here](https://evilperson1337.notion.site/Eden-Quick-Start-2b057c2edaf6817b9859d8bcdb474017) for an illustrated guide.**
+For downloads and upgrading from earlier installs, start with the [Lichii README](../../README.md#downloads-and-setup). Use only software and system files you are authorized to copy and use. Lichii does not provide games, keys or firmware, or download sources for them. Dumping from your own console does not by itself establish permission for every use.
 
 ## Windows
 
-### Pre-Requisites
+### Prerequisites
 
-- The [*latest C++ Redistributable*](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170#latest-supported-redistributable-version) from Microsoft.
-    - Eden will not even launch without it see [*Eden Fails to Launch*](./Troubleshoot.md) for more information.
-- Firmware dumped from your console
-- Keys extracted from your console
-- Games dumped from your console
-- Internet Connection
+- The [latest Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170#latest-supported-redistributable-version).
+  - Lichii will not launch without it; see [Troubleshooting](./Troubleshoot.md) if it exits with no log.
+- Firmware, keys, and games dumped from your console.
 
 ### Steps
 
-1. Download either the *Stable* or *Nightly* Eden application.
-    <aside>
-    
-    ***TIP***:  If you have questions about the requirements, architectures, or general information surrounding what release you need - see the [*Basics Guide*](./Basics.md) and [*Architectures Guide*](./Architectures.md).
-    
-    </aside>
-2. Extract the contents to wherever you want to store the program on your computer. 
-    <aside>
-    
-    ***TIP***: If you want to run Eden completely portable (everything is stored in the folder you extracted it to) - create a folder called **user** if it is not there by default.
-    
-    </aside> 
-3. Run ***Eden.exe*** to launch the program.  
-    
-    <aside>
-
-    ***INFO***: An unsigned or unfamiliar build may trigger a SmartScreen warning. Verify its source and any published checksum before deciding whether to run it. Do not bypass a warning for an untrusted download.
-    
-    </aside>
-4. Eden will now launch and notify you about missing Decryption keys. Close the dialog box by hitting **OK**.
-5. Navigate to **Tools > Install Decryption Keys**, navigate to the folder containing your key files and select the file, you should only be able to select one.
-6. Navigate to **Tools > Install Firmware**, *Select **From Folder*** or ***From ZIP*** - depending on how your firmware is stored, navigate to where it is stored and select it.    
-7. Double-Click the main window to add the folder containing your games.
-8. Go to *Emulation > Configure > Input* and set up your controller of choice. Click **OK** to close the dialog window.
-9. Double-Click a game to run it.
+1. Download a release from [GitHub Releases](https://github.com/zortos293/Lichii/releases) (see [The Basics](./Basics.md) and [Architectures](./Architectures.md)).
+2. Extract the archive to the folder where you want to keep Lichii.
+   - To run Lichii completely portable (storing all data next to the executable), create a `user` folder alongside `lichii.exe`.
+3. Run `lichii.exe`.
+   - An unsigned build may trigger a Windows SmartScreen prompt. Verify the download came from [GitHub Releases](https://github.com/zortos293/Lichii/releases) before deciding whether to run it.
+4. Close the initial missing decryption keys notice with **OK**.
+5. Go to **Tools > Install Decryption Keys** and select your `prod.keys` file.
+6. Go to **Tools > Install Firmware** (**From Folder** or **From ZIP**) and select your firmware.
+7. Add the folder containing your games to the library.
+8. Configure your controller under **Emulation > Configure > Controls** and click **OK**.
+9. Double-click a game to launch it.
 
 ## Steamdeck
 
-### Pre-Requisites
+### Prerequisites
 
-- Firmware dumped from your console
-- Keys extracted from your console
-- Games dumped from your console
-- Internet Connection
+- Firmware, keys, and games dumped from your console.
 
 ### Steps
 
-1. Access Steam Desktop Mode.
-2. Download either the *Stable* or *Nightly* Eden AppImage onto your Steam Deck and save it somewhere accessible.
-    
-    <aside>
-        
-    ***TIP***:  If you have questions about the requirements, architectures, or general information surrounding what release you need - see the [*Basics Guide*](./Basics.md) and [*Architectures Guide*](./Architectures.md).
-        
-    </aside>
-    
-3. Double-Click the Eden executable to launch the program.
-    <aside>
-
-    ***NOTE***: The first time you run the AppImage you will get a notification asking you to confirm you want to launch the program.  Hit **Continue**.
-
-    </aside>
-    
-4. If you have had a different Switch emulator installed, it will detect and ask if you want to import those settings.  Make your selection to close the screen.
-5. Eden will now launch and notify you about missing Encryption keys. Close the dialog box by hitting **OK**.
-6. Navigate to **Tools > Install Decryption Keys**, navigate to the folder containing your ***prod.keys*** file and select the file and hit **Open**.
-7. Navigate to **Tools > Install Firmware >** *Select **From Folder*** or ***From ZIP*** - depending on how your firmware is stored, navigate to where it is stored and select it.
-8. Double-Click the main window to add the folder containing your games.
-9. Go to *Emulation > Configure > Input* and set up your controller. Click **OK** to close the dialog window.
-10. Double-Click a game to run it.
+1. Switch to SteamOS Desktop Mode.
+2. Download the Linux x86_64 AppImage (or `.tar.gz`) from [GitHub Releases](https://github.com/zortos293/Lichii/releases) and save it somewhere accessible.
+3. Launch the AppImage (confirm execution on first run if prompted), or if using the `.tar.gz` archive, extract it and run `lichii/lichii`.
+4. If Lichii offers to import existing data from another installation, choose whether to import or start fresh.
+5. Go to **Tools > Install Decryption Keys** and select your `prod.keys` file.
+6. Go to **Tools > Install Firmware** (**From Folder** or **From ZIP**) and select your firmware.
+7. Add your games directory, configure your controller, and launch a game.
 
 ## macOS
 
-Current macOS support is still experimental and very reliant on MoltenVK developments, plans have shifted to properly provide support for KosmicKrisp and similar new GPU endeavors, but macOS users still are bound to MoltenVK itself.
+macOS support relies on MoltenVK (macOS 15 or newer on Apple Silicon).
 
-Users of macOS may wish to use [Asahi Linux](https://wiki.gentoo.org/wiki/Project:Asahi/Guide) for the rising KosmicKrisp support.
+Users on Apple Silicon Linux may also look at [Asahi Linux](https://wiki.gentoo.org/wiki/Project:Asahi/Guide) for KosmicKrisp support.
 
 On Apple Silicon, Lichii defaults to Dynarmic (JIT) and offers an experimental
 Hypervisor backend in the CPU settings. See [Architectures](Architectures.md) for its requirements.
 The Linux NCE backend requires 4 KiB host pages, so it is unavailable in a typical Asahi Linux setup.
 
-### Allowing Eden to Run on MacOS
+### Allowing Lichii to Run on macOS
 
-Use this guide when you need to allow Eden to run on a Mac system, but are being blocked by Apple Security policy.
+Release macOS builds are ad-hoc signed rather than notarized, so macOS Gatekeeper blocks them on first launch.
 
-**[See here](https://evilperson1337.notion.site/Allowing-Eden-to-Run-on-MacOS-2b057c2edaf681fea63dc81027efeffd) for an illustrated guide.**
+You can either right-click `lichii.app` and choose **Open**, remove the quarantine attribute (`xattr -dr com.apple.quarantine lichii.app`), or approve it in System Settings:
 
----
-
-##### Pre-Requisites
-
-- Permissions to modify settings in MacOS
-
----
-
-#### Why am I Seeing This?
-
-Recent versions of MacOS (Catalina & newer) introduced the **Gatekeeper** security functionality, requiring software to be signed by Apple or a trusted (aka - paying) developer.  If the signature isn't on the list of trusted ones, it will stop the program from executing and display the message above.
-
----
-
-#### Steps
-
-1. Open the *System Settings* panel.
-2. Navigate to *Privacy & Security*.
-3. Scroll down and observe the following message under the **Security** settings.
-4. Select **Open Anyway** to tell your Mac that you trust the application.
-5. You will now get another window appearing to verify you want to open Eden.  Select **Open Anyway**.
-6. You will be prompted for your password to authorize the request.  Enter the credentials of an account that has permission to modify settings and press **OK**.
-7. Eden will now open and any subsequent launches of the program will not prompt this.
+1. Open **System Settings > Privacy & Security**.
+2. Scroll down to the **Security** section and click **Open Anyway** next to the notice for Lichii.
+3. Confirm **Open Anyway** and enter your administrator password when prompted.

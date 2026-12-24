@@ -7,7 +7,9 @@
 
 #include "common/common_types.h"
 #include "lichii/game/common.h"
+#include "lichii/spotlight/big_picture.h"
 
+class QHBoxLayout;
 class QLabel;
 
 namespace Spotlight {
@@ -27,6 +29,7 @@ public:
     void SetGame(const QString& name, Lichii::LibraryPlatform platform, u64 seconds,
                  u64 program_id, const QString& game_version);
     void SetEmpty(bool has_library, bool filtered);
+    void SetFormFactor(BigPictureFormFactor factor, qreal tv_scale = 1.0);
 
 signals:
     void PlayRequested();
@@ -37,6 +40,7 @@ signals:
     void HeightReset();
 
 protected:
+    void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
 private:
@@ -54,9 +58,13 @@ private:
     CircleButton* menu;
     PillButton* add;
     QWidget* grip;
+    QHBoxLayout* metadata_row = nullptr;
+    QHBoxLayout* buttons_row = nullptr;
     QString title_text;
     bool has_game = false;
     bool compact = false;
+    BigPictureFormFactor form_factor = BigPictureFormFactor::Desktop;
+    qreal tv_scale = 1.0;
 };
 
 } // namespace Spotlight

@@ -42,7 +42,6 @@ import io.github.zortos293.lichii.model.DriverViewModel
 import io.github.zortos293.lichii.model.GamesViewModel
 import io.github.zortos293.lichii.model.HomeViewModel
 import android.os.Build
-import io.github.zortos293.lichii.model.TaskViewModel
 import io.github.zortos293.lichii.utils.*
 import io.github.zortos293.lichii.utils.ViewUtils.setVisible
 import androidx.core.content.edit
@@ -66,7 +65,6 @@ class MainActivity : AppCompatActivity(), ThemeProvider {
 
     private val homeViewModel: HomeViewModel by viewModels()
     private val gamesViewModel: GamesViewModel by viewModels()
-    private val taskViewModel: TaskViewModel by viewModels()
     private val addonViewModel: AddonViewModel by viewModels()
     private val driverViewModel: DriverViewModel by viewModels()
 
@@ -241,7 +239,6 @@ class MainActivity : AppCompatActivity(), ThemeProvider {
 
     private fun downloadAndInstallUpdate(release: NativeLibrary.UpdateResult) {
         CoroutineScope(Dispatchers.IO).launch {
-            val packageId = applicationContext.packageName
             val asset = release.assets[0]
             val artifact = asset.split("/").last()
             val apkFile = File(cacheDir, "update-$artifact.apk")

@@ -673,8 +673,6 @@ u64 System::GenerateCommand(std::span<u8> in_command_buffer,
 
     CommandBuffer command_buffer{
         .command_list{in_command_buffer},
-        .sample_count{sample_count},
-        .sample_rate{sample_rate},
         .size{sizeof(CommandListHeader)},
         .count{0},
         .estimated_process_time{0},

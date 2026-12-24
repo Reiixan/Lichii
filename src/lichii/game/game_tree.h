@@ -5,6 +5,8 @@
 
 #include <QTreeView>
 
+#include "lichii/spotlight/big_picture.h"
+
 class QPainter;
 
 class GameTree : public QTreeView {
@@ -15,6 +17,9 @@ public:
 
     void SetModel(QAbstractItemModel* model);
     void UpdateIconSize();
+    void SetFormFactor(Spotlight::BigPictureFormFactor factor, qreal tv_scale);
+    int SideMargin() const;
+    void SetConsoleBadges(bool shown);
 
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();
@@ -25,4 +30,7 @@ protected:
     void drawRow(QPainter* painter, const QStyleOptionViewItem& option,
                  const QModelIndex& index) const override;
     void resizeEvent(QResizeEvent* event) override;
+
+private:
+    QByteArray desktop_header;
 };

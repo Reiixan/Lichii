@@ -7,4 +7,4 @@
 #define VERSION 2
 #define LICHII_USE_FP16
 
-#include "opengl_present_scaleforce.frag"
+#include "present_scaleforce.frag"

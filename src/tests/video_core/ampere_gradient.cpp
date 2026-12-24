@@ -94,6 +94,67 @@ TEST_CASE("Ampere gradient textures accept uniform array handles", "[video_core]
     REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(std::array{txd, exit})));
 }
 
+TEST_CASE("Bindless TXD reads the handle before overlapping its result with the coordinates",
+          "[video_core][ampere]") {
+    using namespace Shader::Ampere;
+    const Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    // Synthetic TXD.B assembled from the decoder fields. R8 holds the handle, R9:R10
+    // hold XY, and the two results overwrite Y and the next register.
+    constexpr u32 handle = 8, dest = 10, gradients = 16, mask = 0b0101;
+    constexpr u32 bindless = 1U << 27;
+    Instruction txd{{
+        0x36dU | (7U << 12) | (dest << 16) | (handle << 24),
+        gradients | bindless | (1U << 29), // 2D
+        255U | (mask << 8) | (0xfU << 17) | (1U << 26),
+        0,
+    }};
+    const auto lowered = LowerToMaxwell(std::array{txd, exit});
+    REQUIRE(static_cast<bool>(lowered));
+    REQUIRE(lowered.instructions.size() == 4);
+    const auto sample = lowered.instructions[0];
+    CHECK((sample & 0xffc0000000000000ULL) == 0xde40000000000000ULL);
+    CHECK(((sample >> 8) & 255) == handle);
+    CHECK(((sample >> 20) & 255) == gradients);
+    CHECK(((sample >> 28) & 7) == 2);
+    CHECK(((sample >> 31) & 15) == mask);
+    CHECK(((sample >> 49) & 1) == 1);
+    CHECK((lowered.instructions[1] & 255) == dest);
+    CHECK((lowered.instructions[2] & 255) == dest + 1);
+    txd.words[1] &= ~bindless;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{txd, exit})));
+}
+
+TEST_CASE("A uniform cube sample reads its high Z and LOD pair from the shadow bank",
+          "[video_core][ampere]") {
+    using namespace Shader::Ampere;
+    // Synthetic TEX assembled from the decoder fields. Keep XY and both result
+    // pairs low so only the high Z/LOD pair needs shadow registers.
+    constexpr u32 xy = 8, z_lod = 232, uniform = 6, dest = 16, second_dest = 32;
+    constexpr u32 cube = 3, explicit_lod = 3;
+    const Instruction tex{{
+        0xf60U | (7U << 12) | (dest << 16) | (xy << 24),
+        z_lod | (uniform << 8) | (1U << 28) | (cube << 29),
+        second_dest | (0xfU << 8) | (0xfU << 17) | (explicit_lod << 23) | (1U << 27),
+        0,
+    }};
+    const Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    const auto lowered = LowerToMaxwell(std::array{tex, exit});
+    REQUIRE(static_cast<bool>(lowered));
+    const auto& code = lowered.instructions;
+    const auto sample = std::find_if(code.begin(), code.end(), [](u64 word) {
+        return (word & 0xffc0000000000000ULL) == 0xde80000000000000ULL;
+    });
+    REQUIRE(sample != code.end());
+    REQUIRE(sample - code.begin() >= 5);
+    const u32 z = static_cast<u32>((sample[-3] >> 20) & 255);
+    CHECK(z < 216);
+    CHECK(((sample[-1] >> 20) & 255) == z + 1);
+    CHECK(((sample[-2] >> 20) & 255) == 216 + uniform);
+    for (u32 i = 0; i < 2; ++i) {
+        CHECK(std::find(code.begin(), sample, NativeRegisterCopy(0, z + i, 1, z_lod + i)) != sample);
+    }
+}
+
 TEST_CASE("Ampere array gathers preserve the layer and split coordinates", "[video_core][ampere]") {
     using Shader::Ampere::Instruction;
     const std::array<Instruction, 2> code{{

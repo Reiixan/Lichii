@@ -12,6 +12,10 @@ namespace Ui {
 class ClientRoom;
 }
 
+namespace Multiplayer {
+class RoomForm;
+}
+
 class ClientRoomWindow : public Spotlight::Dialog {
     Q_OBJECT
 
@@ -21,6 +25,7 @@ public:
 
     void RetranslateUi();
     void UpdateIconDisplay();
+    void PrepareForShow();
 
 public slots:
     void OnRoomUpdate(const Network::RoomInformation&);
@@ -38,4 +43,5 @@ private:
 
     QStandardItemModel* player_list;
     std::unique_ptr<Ui::ClientRoom> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
 };

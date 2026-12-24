@@ -44,6 +44,33 @@ u64 DecodedHash(u32 block_width, u32 block_height, bool single_partition) {
     return Fnv1a(output, 14695981039346656037ULL);
 }
 
+// FNV-1a of the RGBA output for all 2048 block modes, 16 pseudo-random blocks each, from the same
+// implementation as above. The generator clears the partition bits of alternating groups of 2048
+// blocks (i / 2048 % 2 != 0), so every block in those groups has one partition. This reaches the
+// fast path for LDR blocks with every weight grid, encoding and dual plane layout, and every form
+// it leaves out.
+u64 BlockModesHash(u32 block_width, u32 block_height) {
+    std::mt19937_64 rng(0x4D4F444500ULL + block_width * 16 + block_height);
+    std::vector<u8> blocks(2048 * 16 * 16);
+    for (size_t i = 0; i < blocks.size() / 16; ++i) {
+        u64 low = (rng() & ~u64{0x7FF}) | (i % 2048);
+        if (i / 2048 % 2 != 0) {
+            low &= ~u64{0x1800};
+        }
+        const u64 high = rng();
+        for (size_t byte = 0; byte < 8; ++byte) {
+            blocks[i * 16 + byte] = static_cast<u8>(low >> (byte * 8));
+            blocks[i * 16 + 8 + byte] = static_cast<u8>(high >> (byte * 8));
+        }
+    }
+    // Two layers with a cropped right and bottom edge.
+    const u32 width = 128 * block_width - 1;
+    const u32 height = 128 * block_height - 3;
+    std::vector<u8> output(size_t{width} * height * 2 * 4);
+    Tegra::Texture::ASTC::Decompress(blocks, width, height, 2, block_width, block_height, output);
+    return Fnv1a(output, 14695981039346656037ULL);
+}
+
 } // Anonymous namespace
 
 #ifdef NDEBUG
@@ -65,6 +92,28 @@ TEST_CASE("ASTC decode of random blocks keeps its output", "[astc_decompress]") 
     for (const Expected& e : expected) {
         const u64 hash = DecodedHash(e.width, e.height, e.single_partition);
         INFO(e.width << "x" << e.height << " single_partition=" << e.single_partition);
+        CHECK(hash == e.hash);
+    }
+}
+
+TEST_CASE("ASTC decode of every block mode keeps its output", "[astc_decompress]") {
+    struct Expected {
+        u32 width;
+        u32 height;
+        u64 hash;
+    };
+    const Expected expected[] = {
+        {4, 4, 0xb95bb3f90da5d68fULL},   {5, 4, 0xacee9d96001720f1ULL},
+        {5, 5, 0x456bd9211355cfb3ULL},   {6, 5, 0x6cdac5690d3f07f6ULL},
+        {6, 6, 0xc3bbe3b8eb5a149bULL},   {8, 5, 0xaeda27c36c3bd00bULL},
+        {8, 6, 0xd13b449c9841101aULL},   {8, 8, 0x7b4f4900794245b6ULL},
+        {10, 5, 0x1c05ff168472dc65ULL},  {10, 6, 0xaabd6e4e611ba19cULL},
+        {10, 8, 0xe580646474cfa4adULL},  {10, 10, 0x121d6b447a869517ULL},
+        {12, 10, 0xfd66c3afb32a5ea1ULL}, {12, 12, 0x2b278083767aee72ULL},
+    };
+    for (const Expected& e : expected) {
+        const u64 hash = BlockModesHash(e.width, e.height);
+        INFO(e.width << "x" << e.height);
         CHECK(hash == e.hash);
     }
 }

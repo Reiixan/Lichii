@@ -72,7 +72,7 @@ Mouse::Mouse(std::string input_engine_) : InputEngine(std::move(input_engine_)) 
     last_motion_change = {};
 }
 
-void Mouse::UpdateStickInput(Common::SteadyClock::time_point timestamp) {
+void Mouse::UpdateStickInput() {
     if (IsMousePanningEnabled()) {
         const float length = last_mouse_change.Length();
 
@@ -161,7 +161,7 @@ void Mouse::Move(int x, int y, int center_x, int center_y) {
 
 void Mouse::NotifyChanged() {
     auto const timestamp = Common::SteadyClock::Now();
-    UpdateStickInput(timestamp);
+    UpdateStickInput();
     UpdateMotionInput(timestamp);
     last_notify_timestamp = timestamp;
 }

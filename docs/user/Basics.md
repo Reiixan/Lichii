@@ -8,22 +8,18 @@ This handbook primarily describes such knobs and toggles. Normal configuration o
 
 ## Requirements
 
-The emulator is very demanding on hardware and requires a decent mid-range computer/cellphone.
+The emulator is demanding on hardware and requires a mid-range or better PC/device (Switch 2 titles also need sufficient RAM and swap/pagefile; see [Troubleshooting](Troubleshoot.md)).
 
-See [the requirements page](https://archive.is/sv83h) for recommended and minimum specs.
+The CPU must support FMA for an optimal gameplay experience. The GPU needs to support Vulkan 1.1 ([compatibility list](https://vulkan.gpuinfo.org/)).
 
-The CPU must support FMA for an optimal gameplay experience. The GPU needs to support OpenGL 4.6 ([compatibility list](https://opengl.gpuinfo.org/)), or Vulkan 1.1 ([compatibility list](https://vulkan.gpuinfo.org/)).
-
-If your GPU doesn't support or is just behind by a minor version, see Mesa environment variables below (*nix only).
+If your GPU doesn't support or is just behind by a minor version on Linux/*nix, see Mesa environment variables in [Graphics](Graphics.md#mesa-environment-variable-hacks).
 
 ## Releases and versions
 
-- Stable releases/Versioned releases: Has a version number and it's the versions we expect 3rd party repositories to host (package managers and such), these are, well, stable, have low amount of regressions (wrt. to master and nightlies) and generally focus on "keeping things without regressions", recommended for the average user.
-    - RC releases: Release candidate, generally "less stable but still stable" versions.
-    - Full release: "The stablest possible you could get".
-- Nightly: Builds done around 2PM UTC (if there are any changes), generally stable, but not recommended for the average user. These contain daily updates and may contain critical fixes for some games.
-- Master: Unstable builds, can range from games working exceptionally well to instantly crashing. These contain straight from the oven fixes, don't use them unless you plan to contribute something! They're very experimental! Still 95% of the time they will work just fine.
-- PR builds: Highly experimental builds, testers may grab from these. The average user should treat them the same as master builds.
+Download releases only from Lichii's [GitHub Releases](https://github.com/zortos293/Lichii/releases):
+
+- **Stable releases** (`Lichii YYYY.MM.N`, tagged `build-N`): Recommended for most users.
+- **Nightly pre-releases** (tagged `nightly`): Automated builds from `nx2` containing the latest fixes and changes, with higher risk of regressions.
 
 ## User configuration
 

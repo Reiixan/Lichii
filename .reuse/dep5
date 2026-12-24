@@ -201,14 +201,21 @@ Comment: CPM.cmake has had additional modifications from crueter to better work 
          https://git.crueter.xyz/CMake/Modules
 
 Files: dist/qt_themes/lichii/spotlight/svg/*
+       tools/bug-reports-server/web/js/icons.js
        dist/qt_themes/lichii/spotlight/icons/*
 Copyright: 2023 Phosphor Icons
 License: MIT
 
 Files: dist/qt_themes/lichii/spotlight/fonts/Lexend-*.ttf
+       tools/bug-reports-server/web/fonts/Lexend-*.woff2
 Copyright: 2018 The Lexend Project Authors (https://github.com/googlefonts/lexend)
 License: OFL-1.1
 
 Files: dist/qt_themes/lichii/spotlight/fonts/CalSans-*.ttf
+       tools/bug-reports-server/web/fonts/CalSans-*.woff2
 Copyright: 2021 The Cal Sans Project Authors (https://github.com/calcom/font)
+License: OFL-1.1
+
+Files: tools/bug-reports-server/web/fonts/IBMPlexMono-*.woff2
+Copyright: 2017 IBM Corp. with Reserved Font Name "Plex"
 License: OFL-1.1

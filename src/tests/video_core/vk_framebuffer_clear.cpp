@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/device_memory.h"
+#include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host_shaders/vulkan_color_clear_frag_spv.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
@@ -22,7 +25,35 @@
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/texture_cache/image_view_info.h"
+#include "video_core/texture_cache/samples_helper.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
+
+namespace VideoCommon {
+
+struct FramebufferTestAccess {
+    static void SetDriver(Vulkan::Device& device, VkDriverId driver) {
+        device.properties.driver.driverID = driver;
+    }
+
+    static void Bind(Vulkan::TextureCache& cache, Vulkan::Image& color, Vulkan::Image& depth) {
+        const auto view = [&](Vulkan::Image& image) {
+            const ImageViewInfo info{ImageViewType::e2D, image.info.format, {{0, 0}, {1, 1}}};
+            const auto id = cache.slot_image_views.insert(cache.runtime, info, ImageId{}, image);
+            const auto [x, y] = SamplesLog2(image.info.num_samples);
+            auto& size = cache.slot_image_views[id].size;
+            size.width >>= x;
+            size.height >>= y;
+            return id;
+        };
+        auto& targets = cache.render_targets;
+        targets.color_buffer_ids[3] = view(color);
+        targets.depth_buffer_id = view(depth);
+        const auto& size = cache.GetImageView(targets.color_buffer_ids[3]).size;
+        targets.size = {size.width, size.height};
+    }
+};
+
+} // namespace VideoCommon
 
 namespace {
 
@@ -168,6 +199,62 @@ VideoCommon::RenderTargets TargetsKey() {
 }
 
 } // namespace
+
+TEST_CASE("A clipped colour clear preserves the cached draw's resolve through retirement",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    ClearHarness h;
+    VkDriverId driver = VK_DRIVER_ID_MESA_TURNIP;
+    u32 samples = 4;
+    SECTION("tiler MSAA") {}
+    SECTION("desktop MSAA") { driver = VK_DRIVER_ID_MESA_RADV; }
+    SECTION("single-sample tiler") { samples = 1; }
+    Access::SetDriver(*h.test.device, driver);
+    auto info = TargetInfo();
+    info.num_samples = samples;
+    info.size = {32, 32, 1};
+    Vulkan::Image color(h.runtime, info, 0x100000, 0);
+    info.format = PixelFormat::D32_FLOAT;
+    info.size = {8, 8, 1};
+    Vulkan::Image depth(h.runtime, info, 0x200000, 0);
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager memory{physical};
+    auto cache = std::make_unique<Vulkan::TextureCache>(h.runtime, memory);
+    Access::Bind(*cache, color, depth);
+    const auto* draw = cache->GetFramebuffer();
+    REQUIRE(draw->RenderArea().width < cache->GetRenderTargets().size.width);
+    // Framebuffers move when the cache grows, so compare handles instead of addresses.
+    const VkFramebuffer draw_handle = draw->Handle();
+    if (driver != VK_DRIVER_ID_MESA_TURNIP || samples == 1) {
+        const auto* clear = cache->GetColorClearFramebuffer(3);
+        CHECK(clear->Handle() != draw_handle);
+        CHECK(clear->RenderArea().width == cache->GetRenderTargets().size.width);
+        CHECK(clear->RenderArea().height == cache->GetRenderTargets().size.height);
+        CHECK(cache->GetFramebuffer()->Handle() == draw_handle);
+        CHECK(h.runtime.resolve_shadows.empty());
+        return;
+    }
+
+    const auto view = *h.runtime.resolve_shadows.at(color.Handle()).view;
+    const auto* clear = cache->GetColorClearFramebuffer(3);
+    CHECK(h.runtime.pending_resolve_shadows.empty());
+    h.runtime.TransitionImageLayout(color);
+    h.runtime.TransitionImageLayout(depth);
+    REQUIRE(h.scheduler.DeferColorClear(clear, 3, VkClearValue{}));
+    const auto* cached = cache->GetFramebuffer();
+    CHECK(cached->Handle() == draw_handle);
+    h.scheduler.RequestRenderpass(cached);
+    const auto tick = h.scheduler.CurrentTick();
+    h.scheduler.Finish();
+    REQUIRE(h.scheduler.IsFree(tick));
+    const auto* current = h.runtime.GetValidResolveShadow(color.Handle());
+    REQUIRE(current);
+    CHECK(*current->view == view);
+    h.runtime.TickFrame();
+    const auto* retired = h.runtime.GetValidResolveShadow(color.Handle());
+    REQUIRE(retired);
+    CHECK(*retired->view == view);
+}
 
 // Slot 0 unbound and slots 1 and 2 bound: the framebuffer packs slot 2's view as its second
 // attachment, but the subpass lists colour attachments by guest slot.

@@ -5,23 +5,11 @@
 
 #version 450
 
-#ifdef VULKAN
-
 #define BEGIN_PUSH_CONSTANTS layout(push_constant) uniform PushConstants {
 #define END_PUSH_CONSTANTS };
 #define UNIFORM(n)
 #define BINDING_INPUT_BUFFER 0
 #define BINDING_OUTPUT_IMAGE 1
-
-#else // ^^^ Vulkan ^^^ // vvv OpenGL vvv
-
-#define BEGIN_PUSH_CONSTANTS
-#define END_PUSH_CONSTANTS
-#define UNIFORM(n) layout(location = n) uniform
-#define BINDING_INPUT_BUFFER 0
-#define BINDING_OUTPUT_IMAGE 0
-
-#endif
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -40,15 +28,9 @@ layout(binding = BINDING_INPUT_BUFFER, std430) readonly restrict buffer InputBuf
     uvec4 astc_data[];
 };
 
-#ifdef VULKAN
 layout(binding = BINDING_OUTPUT_IMAGE) uniform writeonly restrict image2DArray dest_image;
-#else
-layout(binding = BINDING_OUTPUT_IMAGE, rgba8) uniform writeonly restrict image2DArray dest_image;
-#endif
 
-#ifdef VULKAN
 #extension GL_GOOGLE_include_directive : require
-#endif
 #include "astc_decode.glsl"
 
 void main() {
@@ -62,7 +44,7 @@ void main() {
         return;
     }
     // A decode image larger than the level (reused for several textures): the dispatch's
-    // rounded-up invocations past the level would read input past its data. 0 = unset (OpenGL).
+    // rounded-up invocations past the level would read input past its data. 0 = unset.
     if (level_extent.x != 0 &&
         (uint(coord.x) >= level_extent.x || uint(coord.y) >= level_extent.y)) {
         return;

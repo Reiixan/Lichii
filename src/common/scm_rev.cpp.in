@@ -39,6 +39,7 @@ constexpr const char g_build_label[] = "@LICHII_BUILD_LABEL@";
 constexpr const char g_build_id[] = BUILD_ID;
 constexpr const char g_build_release_tag[] = "@LICHII_BUILD_TAG@";
 constexpr const char g_build_release_platform[] = "@LICHII_BUILD_PLATFORM@";
+constexpr const char g_build_bug_report_url[] = "@LICHII_BUG_REPORT_URL@";
 constexpr const char g_title_bar_format_idle[] = TITLE_BAR_FORMAT_IDLE;
 constexpr const char g_title_bar_format_running[] = TITLE_BAR_FORMAT_RUNNING;
 constexpr const char g_compiler_id[] = COMPILER_ID;

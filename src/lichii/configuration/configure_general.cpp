@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 #include <QDir>
-#include <QFileDialog>
 #include <QListWidget>
 #include <QMessageBox>
 #include "common/settings.h"
@@ -17,6 +16,7 @@
 #include "lichii/configuration/configure_general.h"
 #include "lichii/configuration/settings_dialog.h"
 #include "lichii/configuration/shared_widget.h"
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/uisettings.h"
 #include "ui_configure_general.h"
 
@@ -139,7 +139,7 @@ void ConfigureGeneral::UpdateExternalContentList() {
 }
 
 void ConfigureGeneral::AddExternalContentDirectory() {
-    const QString dir_path = QFileDialog::getExistingDirectory(
+    const QString dir_path = QtCommon::FilePicker::GetExistingDirectory(
         this, tr("Select External Content Directory..."), QString());
 
     if (dir_path.isEmpty()) {

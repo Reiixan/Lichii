@@ -31,6 +31,7 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScroller>
 #include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -43,7 +44,9 @@
 #include "common/settings.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dither.h"
+#include "lichii/spotlight/settings_metrics.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
@@ -109,7 +112,11 @@ protected:
         painter.setBrush(source ? source() : fill);
         const QColor pen = focus_field && focus_field->hasFocus() ? Color::Accent() : border;
         painter.setPen(pen.alpha() == 0 ? QPen(Qt::NoPen) : QPen(pen));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        const int corner = IsBigPictureActive() && focus_field ? height() / 2
+                           : IsBigPictureActive() && radius == GroupRadius
+                               ? SettingsMetrics(this).Px(30, 20, 18)
+                               : radius;
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), corner, corner);
     }
 
 private:
@@ -121,21 +128,100 @@ private:
 };
 
 class SettingsBackdrop final : public QWidget {
+public:
+    static QLinearGradient Fill(QSize size) {
+        QLinearGradient fill(0, 0, size.width() * 0.3, size.height());
+        fill.setColorAt(0, Color::SettingsTop());
+        fill.setColorAt(1, Color::SettingsBottom());
+        return fill;
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         const QColor top = Color::SettingsTop();
         const QColor bottom = Color::SettingsBottom();
-        backdrop.Draw(painter, {top, bottom}, [&](QPainter& image) {
-            QLinearGradient fill(0, 0, width() * 0.3, height());
-            fill.setColorAt(0, top);
-            fill.setColorAt(1, bottom);
-            image.fillRect(rect(), fill);
-        });
+        backdrop.Draw(painter, {top, bottom},
+                      [&](QPainter& image) { image.fillRect(rect(), Fill(size())); });
     }
 
 private:
     DitheredBackdrop backdrop{this};
+};
+
+/// Fades rows and tabs into the backdrop at an end that scrolls on, instead of cutting them off.
+class ScrollFade final : public QWidget {
+public:
+    static int Depth(const SettingsMetrics& m) {
+        return m.Px(32, 24, 20);
+    }
+
+    ScrollFade(QScrollArea* area, QWidget* backdrop_, Qt::Orientation orientation_)
+        : QWidget(area), viewport{area->viewport()}, backdrop{backdrop_},
+          bar{orientation_ == Qt::Vertical ? area->verticalScrollBar()
+                                           : area->horizontalScrollBar()},
+          orientation{orientation_} {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setProperty("spotlightTransparent", true);
+        connect(bar, &QScrollBar::valueChanged, this, qOverload<>(&QWidget::update));
+        connect(bar, &QScrollBar::rangeChanged, this, qOverload<>(&QWidget::update));
+        viewport->installEventFilter(this);
+        setGeometry(viewport->geometry());
+    }
+
+protected:
+    bool eventFilter(QObject*, QEvent* event) override {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Move) {
+            setGeometry(viewport->geometry());
+            raise();
+        }
+        return false;
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        const int depth = Depth(SettingsMetrics(this));
+        const bool vertical = orientation == Qt::Vertical;
+        QPainter painter(this);
+        for (const bool start : {true, false}) {
+            const int beyond =
+                start ? bar->value() - bar->minimum() : bar->maximum() - bar->value();
+            if (beyond <= 0) {
+                continue;
+            }
+            QRect strip = rect();
+            if (vertical) {
+                strip.setHeight(depth);
+                strip.moveTop(start ? 0 : height() - depth);
+            } else {
+                strip.setWidth(depth);
+                strip.moveLeft(start ? 0 : width() - depth);
+            }
+            const qreal dpr = devicePixelRatioF();
+            QPixmap fade(strip.size() * dpr);
+            fade.setDevicePixelRatio(dpr);
+            fade.fill(Qt::transparent);
+            QPainter image(&fade);
+            const QRect local(QPoint{}, strip.size());
+            const QPoint origin = mapTo(backdrop, strip.topLeft());
+            image.setBrushOrigin(-origin);
+            image.fillRect(local, SettingsBackdrop::Fill(backdrop->size()));
+            QLinearGradient mask(0, 0, vertical ? 0 : depth, vertical ? depth : 0);
+            const auto edge = QColor::fromRgbF(0, 0, 0, std::min(1.f, float(beyond) / depth));
+            mask.setColorAt(start ? 0 : 1, edge);
+            mask.setColorAt(start ? 1 : 0, Qt::transparent);
+            image.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+            image.setBrushOrigin(0, 0);
+            image.fillRect(local, mask);
+            image.end();
+            painter.drawPixmap(strip.topLeft(), fade);
+        }
+    }
+
+private:
+    QWidget* viewport;
+    QWidget* backdrop;
+    QScrollBar* bar;
+    Qt::Orientation orientation;
 };
 
 class IconTile final : public QWidget {
@@ -182,7 +268,42 @@ public:
         setCursor(action != nullptr ? Qt::PointingHandCursor : Qt::ArrowCursor);
     }
 
+    void SetContent(QLabel* title, QLabel* description, QWidget* editor) {
+        name = title;
+        detail = description;
+        control = editor;
+    }
+
+    QSize minimumSizeHint() const override {
+        auto result = QWidget::minimumSizeHint();
+        if (IsBigPictureActive()) {
+            result.setWidth(0);
+        }
+        return result;
+    }
+
 protected:
+    void showEvent(QShowEvent* event) override {
+        QWidget::showEvent(event);
+        if (IsBigPictureActive()) {
+            FitContent();
+        }
+    }
+
+    void resizeEvent(QResizeEvent* event) override {
+        QWidget::resizeEvent(event);
+        if (IsBigPictureActive() && name) {
+            FitContent();
+        }
+    }
+
+    bool event(QEvent* event) override {
+        if (event->type() == QEvent::LayoutRequest && name && IsBigPictureActive() && isVisible()) {
+            WrapControl();
+        }
+        return QWidget::event(event);
+    }
+
     void enterEvent(QEnterEvent*) override { update(); }
     void leaveEvent(QEvent*) override { update(); }
 
@@ -214,17 +335,27 @@ protected:
         const bool focused = KeyboardFocusWithin(this);
         if (focused || underMouse()) {
             painter.setRenderHint(QPainter::Antialiasing);
-            painter.setPen(focused ? QPen(Color::Accent(), 2) : QPen(Qt::NoPen));
+            painter.setPen(focused ? QPen(Color::Accent(), IsBigPictureActive() ? 3 : 2)
+                                   : QPen(Qt::NoPen));
             painter.setBrush(focused ? Color::AccentSoft() : Color::FillFaint());
             painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), Radius::Panel,
                                     Radius::Panel);
         }
         if (!focused && PreviousRow() != nullptr) {
-            painter.fillRect(QRect(0, 0, width(), 1), Color::Divider());
+            const int pad = IsBigPictureActive() ? SettingsMetrics(this).Px(18, 11, 12) : 0;
+            painter.fillRect(QRect(pad, 0, width() - 2 * pad, 1), Color::Divider());
         }
     }
 
 private:
+    void FitContent();
+    void WrapControl();
+
+    QLabel* name = nullptr;
+    QLabel* detail = nullptr;
+    QWidget* control = nullptr;
+    QSize styled_size;
+
     const QWidget* PreviousRow() const {
         const auto* layout = parentWidget()->layout();
         for (int i = layout->indexOf(this) - 1; i >= 0; --i) {
@@ -258,17 +389,48 @@ public:
     }
 
     QSize sizeHint() const override {
+        if (IsBigPictureActive()) {
+            return {std::min(height() * 6, fontMetrics().horizontalAdvance(text()) + 2) +
+                        ChromeWidth(),
+                    height()};
+        }
         return {std::min(200, fontMetrics().horizontalAdvance(text()) + 2) + ChromeWidth(), 40};
     }
 
     QSize minimumSizeHint() const override {
-        return {ChromeWidth(), 40};
+        return {ChromeWidth(), IsBigPictureActive() ? height() : 40};
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        if (IsBigPictureActive()) {
+            const auto dpr = devicePixelRatioF();
+            const int h = height();
+            const int badge = qRound(h * .72);
+            const int inset = (h - badge) / 2;
+            const int arrow = h / 3;
+            painter.setBrush(underMouse() ? Color::ControlHover() : Color::Fill());
+            painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent(), 2)
+                                                  : QPen(Color::Stroke()));
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), h / 2, h / 2);
+            if (icon().isNull()) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(Color::Control());
+                painter.drawEllipse(QRect(inset, inset, badge, badge));
+                painter.drawPixmap(h / 4, h / 4, IconPixmap(u"globe", h / 2, Color::Text(), dpr));
+            } else {
+                icon().paint(&painter, inset, inset, badge, badge);
+            }
+            painter.setPen(Color::Text());
+            const QRect label(h + 2, 0, width() - ChromeWidth(), h);
+            painter.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
+                             fontMetrics().elidedText(text(), Qt::ElideRight, label.width()));
+            painter.drawPixmap(width() - 2 * arrow, (h - arrow) / 2,
+                               IconPixmap(u"caret-down", arrow, Color::TextSoft(), dpr));
+            return;
+        }
         painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent()) : QPen(Qt::NoPen));
         painter.setBrush(underMouse() ? Color::ControlHover() : Color::Control());
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 20, 20);
@@ -289,6 +451,9 @@ protected:
 
 private:
     int ChromeWidth() const {
+        if (IsBigPictureActive()) {
+            return height() * 2;
+        }
         return 12 + (icon().isNull() ? 18 : 32) + 9 + 9 + 14 + 12;
     }
 };
@@ -308,6 +473,16 @@ public:
     }
 
     QSize sizeHint() const override {
+        if (IsBigPictureActive()) {
+            const SettingsMetrics m(this);
+            const int h = kind == Kind::Reset  ? m.Px(54, 36, 36)
+                          : kind == Kind::Link ? m.Px(28, 22, 24)
+                                               : m.Px(34, 24, 40);
+            const int extra = kind == Kind::Reset  ? h + h / 2
+                              : kind == Kind::Link ? m.Px(29, 23, 23) + RingPad(m) * 4 / 3
+                                                   : m.Px(34, 23, 27) + RingPad(m);
+            return {fontMetrics().horizontalAdvance(text()) + extra, h};
+        }
         const int glyph = kind == Kind::Library ? 41 : kind == Kind::Link ? 21 : 25;
         return {fontMetrics().horizontalAdvance(text()) + glyph + 2, kind == Kind::Link ? 22 : 32};
     }
@@ -326,6 +501,37 @@ protected:
                          : link         ? Color::Accent()
                                         : Color::TextSecondary();
         const auto dpr = devicePixelRatioF();
+        if (IsBigPictureActive()) {
+            const bool reset = kind == Kind::Reset;
+            const int glyph =
+                SettingsMetrics(this).Px(link ? 16 : 23, link ? 12 : 16, link ? 12 : 18);
+            const bool icon_only = reset && width() <= height();
+            const int pad = RingPad(SettingsMetrics(this));
+            const int x = link ? width() - glyph - pad / 3 : !reset ? 0 : (height() - glyph) / 2;
+            painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent(), 2)
+                           : reset                ? QPen(Color::Stroke())
+                                                  : QPen(Qt::NoPen));
+            if (reset) {
+                painter.setBrush(underMouse() ? Color::ControlHover() : Color::Control());
+            }
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), height() / 2, height() / 2);
+            const auto tint = !isEnabled() ? Color::TextFaint()
+                              : reset      ? Color::Text()
+                              : link       ? Color::AccentLight()
+                                           : Color::TextSoft();
+            const auto icon = link    ? u"caret-right"
+                              : reset ? u"arrow-counter-clockwise"
+                                      : u"caret-left";
+            painter.drawPixmap(x, (height() - glyph) / 2, IconPixmap(icon, glyph, tint, dpr));
+            if (!icon_only) {
+                painter.setPen(tint);
+                const QRect label = rect().adjusted(link ? pad : x + glyph + glyph / 3, 0,
+                                                    link ? x - 3 - width() : 0, 0);
+                painter.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
+                                 fontMetrics().elidedText(text(), Qt::ElideRight, label.width()));
+            }
+            return;
+        }
         painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent()) : QPen(Qt::NoPen));
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
         auto label = rect();
@@ -349,6 +555,11 @@ protected:
     }
 
 private:
+    /// Keeps the focus ring clear of the text where the button has no fill of its own.
+    static int RingPad(const SettingsMetrics& m) {
+        return m.Px(15, 10, 10);
+    }
+
     Kind kind;
 };
 
@@ -380,6 +591,31 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const bool outlined = hasFocus() && keyboard_focus;
+        if (IsBigPictureActive()) {
+            const SettingsMetrics m(this);
+            const int inset = m.Px(14, 9, 9);
+            const int tile = m.Px(39, 25, 25);
+            const int glyph = m.Px(28, 18, 18);
+            const int radius = m.Px(14, 9, 9);
+            painter.setPen(outlined ? QPen(Color::Accent(), 2) : QPen(Qt::NoPen));
+            painter.setBrush(isChecked()    ? Color::Control()
+                             : underMouse() ? Color::Fill()
+                                            : QColor(Qt::transparent));
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), radius, radius);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(Color::Fill());
+            painter.drawRoundedRect(QRect(inset, (height() - tile) / 2, tile, tile), tile / 4,
+                                    tile / 4);
+            painter.drawPixmap(inset + (tile - glyph) / 2, (height() - glyph) / 2,
+                               IconPixmap(icon, glyph, icon_color, devicePixelRatioF()));
+            painter.setFont(Font(m.Px(23, 15, 15), isChecked() ? 600 : 500));
+            painter.setPen(isChecked() ? Color::Text() : Color::TextSoft());
+            const QRect label = rect().adjusted(inset * 2 + tile, 0, -inset, 0);
+            painter.drawText(
+                label, Qt::AlignLeft | Qt::AlignVCenter,
+                painter.fontMetrics().elidedText(text(), Qt::ElideRight, label.width()));
+            return;
+        }
         painter.setPen(outlined ? QPen(Color::Accent()) : QPen(Qt::NoPen));
         if (isChecked() || underMouse() || outlined) {
             painter.setBrush(isChecked()    ? Color::AccentSoft()
@@ -448,10 +684,26 @@ public:
 
     void Refresh() {
         const auto display = ClosedText();
-        const QFontMetrics metrics(Font(13, 600));
-        setFixedWidth(qBound(64, metrics.horizontalAdvance(display) + 50, 260));
+        if (IsBigPictureActive()) {
+            const int wanted = sizeHint().width();
+            setMinimumWidth(qMin(wanted - 4, SettingsMetrics(this).Px(525, 318, 200)));
+            setMaximumWidth(wanted);
+            updateGeometry();
+        } else {
+            const QFontMetrics metrics(Font(13, 600));
+            setFixedWidth(qBound(64, metrics.horizontalAdvance(display) + 50, 260));
+        }
         setToolTip(currentText().isEmpty() ? display : currentText());
         update();
+    }
+
+    QSize sizeHint() const override {
+        if (!IsBigPictureActive()) {
+            return QComboBox::sizeHint();
+        }
+        const SettingsMetrics m(this);
+        const int w = fontMetrics().horizontalAdvance(ClosedText()) + m.Px(64, 48, 44);
+        return {qBound(64, w, m.Px(525, 318, 282)), m.Px(54, 36, 34)};
     }
 
     void showPopup() override {
@@ -468,9 +720,33 @@ public:
     }
 
 protected:
+    void changeEvent(QEvent* event) override {
+        QComboBox::changeEvent(event);
+        if (event->type() == QEvent::FontChange && IsBigPictureActive()) {
+            Refresh();
+        }
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        if (IsBigPictureActive()) {
+            const auto ink = isEnabled() ? Color::Text() : Color::TextFaint();
+            painter.setPen(hasFocus() ? QPen(Color::Accent(), 2) : QPen(Color::Stroke()));
+            painter.setBrush(underMouse() && isEnabled() ? Color::ControlHover()
+                                                         : Color::Control());
+            painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), height() / 2,
+                                    height() / 2);
+            const int pad = SettingsMetrics(this).Px(20, 15, 13);
+            const QRect label_rect = rect().adjusted(pad, 0, -pad * 2, 0);
+            painter.setPen(ink);
+            painter.drawText(
+                label_rect, Qt::AlignVCenter | Qt::AlignLeft,
+                fontMetrics().elidedText(ClosedText(), Qt::ElideRight, label_rect.width()));
+            painter.drawPixmap(width() - pad * 2, (height() - pad) / 2,
+                               IconPixmap(u"caret-down", pad, ink, devicePixelRatioF()));
+            return;
+        }
         painter.setPen(hasFocus() ? QPen(Color::Accent()) : QPen(Qt::NoPen));
         painter.setBrush(underMouse() && isEnabled() ? Color::Control() : Color::Fill());
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
@@ -504,6 +780,7 @@ class FieldPill final : public QWidget {
 public:
     explicit FieldPill(QWidget* focus_target_) : focus_target{focus_target_} {
         setProperty("spotlightTransparent", true);
+        setProperty("settingsField", true);
         setFixedHeight(34);
         setAttribute(Qt::WA_Hover);
         focus_target->installEventFilter(this);
@@ -523,7 +800,8 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(focus_target->hasFocus() ? QPen(Color::Accent()) : QPen(Qt::NoPen));
         painter.setBrush(underMouse() && isEnabled() ? Color::Control() : Color::Fill());
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
+        const int radius = IsBigPictureActive() ? height() / 2 : 12;
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
     }
 
 private:
@@ -536,6 +814,18 @@ QString FieldStyle(const QString& type) {
                           "%1:disabled { color: %5; }")
         .arg(type, CssColor(Color::Text()), CssColor(Color::Accent()),
              CssColor(Color::OnAccent()), CssColor(Color::TextFaint()));
+}
+
+void FitNumberField(QWidget* field, QAbstractSpinBox* editor) {
+    const int text = editor->fontMetrics().horizontalAdvance(editor->text());
+    if (IsBigPictureActive()) {
+        const SettingsMetrics m(field);
+        const int extra = m.Px(142, 100, 96);
+        field->setFixedWidth(qBound(extra + 48, text + extra, m.Px(425, 300, 250)));
+        return;
+    }
+    const int extra = qobject_cast<QDateTimeEdit*>(editor) != nullptr ? 124 : 96;
+    field->setFixedWidth(qBound(132, text + extra, 300));
 }
 
 QWidget* NumberField(QAbstractSpinBox* editor) {
@@ -568,11 +858,7 @@ QWidget* NumberField(QAbstractSpinBox* editor) {
     layout->addWidget(minus);
     layout->addWidget(editor, 1);
     layout->addWidget(plus);
-    const auto sync_width = [field, editor] {
-        const int text = editor->fontMetrics().horizontalAdvance(editor->text());
-        const int extra = qobject_cast<QDateTimeEdit*>(editor) != nullptr ? 124 : 96;
-        field->setFixedWidth(qBound(132, text + extra, 300));
-    };
+    const auto sync_width = [field, editor] { FitNumberField(field, editor); };
     sync_width();
     if (auto* spin = qobject_cast<QSpinBox*>(editor)) {
         QObject::connect(spin, &QSpinBox::textChanged, field, sync_width);
@@ -614,24 +900,37 @@ protected:
         if (invertedAppearance()) {
             ratio = 1 - ratio;
         }
-        const QRectF track(8, height() / 2.0 - 3, width() - 16, 6);
+        const int radius = KnobRadius();
+        const QRectF track(radius, height() / 2.0 - 3, width() - radius * 2, 6);
         painter.setPen(Qt::NoPen);
         painter.setBrush(Color::Stroke());
         painter.drawRoundedRect(track, 3, 3);
+        if (property("controllerAdjusting").toBool()) {
+            painter.setPen(QPen(Color::Accent(), 2));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), height() / 2.0,
+                                    height() / 2.0);
+            painter.setPen(Qt::NoPen);
+        }
         const QColor fill = isEnabled() ? Color::Accent() : Color::TextFaint();
         painter.setBrush(fill);
         painter.drawRoundedRect(QRectF(track.left(), track.top(), track.width() * ratio, 6), 3, 3);
         const QPointF knob(track.left() + track.width() * ratio, height() / 2.0);
         painter.setBrush(Color::WithAlpha(Color::Shadow(), IsLight() ? 0x32 : 0x4d));
-        painter.drawEllipse(knob + QPointF(0, 1), 8.5, 8.5);
+        painter.drawEllipse(knob + QPointF(0, 1), radius + 0.5, radius + 0.5);
         painter.setBrush(Color::Text());
         painter.setPen(hasFocus() ? QPen(Color::Accent(), 2) : QPen(Qt::NoPen));
-        painter.drawEllipse(knob, 8, 8);
+        painter.drawEllipse(knob, radius, radius);
     }
 
 private:
+    int KnobRadius() const {
+        return IsBigPictureActive() ? SettingsMetrics(this).Px(15, 10, 11) : 8;
+    }
+
     void MoveTo(qreal x) {
-        qreal ratio = qBound(0.0, (x - 8) / (width() - 16), 1.0);
+        const int radius = KnobRadius();
+        qreal ratio = qBound(0.0, (x - radius) / (width() - 2 * radius), 1.0);
         if (invertedAppearance()) {
             ratio = 1 - ratio;
         }
@@ -1046,6 +1345,21 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const bool active = isChecked();
+        if (IsBigPictureActive()) {
+            const bool phone = SettingsMetrics(this).Phone();
+            const auto fill = active         ? (phone ? Color::Accent() : Color::Text())
+                              : underMouse() ? Color::ControlHover()
+                              : phone        ? Color::Fill()
+                                             : QColor(Qt::transparent);
+            painter.setBrush(fill);
+            painter.setPen(HasKeyboardFocus(this) ? QPen(phone ? Color::Text() : Color::Accent(), 2)
+                                                  : QPen(Qt::NoPen));
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), height() / 2, height() / 2);
+            painter.setPen(active ? (phone ? Color::OnAccent() : Color::InverseInk())
+                                  : Color::Text());
+            painter.drawText(rect(), Qt::AlignCenter, text());
+            return;
+        }
         painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent()) : QPen(Qt::NoPen));
         painter.setBrush(active         ? Color::AccentSoft()
                          : underMouse() ? Color::Fill()
@@ -1093,10 +1407,50 @@ public:
         updateGeometry();
     }
 
+    void FitTabs(QScrollArea* area, const SettingsMetrics& m) {
+        const int pad = m.Px(4, 4, 0);
+        const int gap = m.Px(2, 2, 6);
+        const int height = m.Px(54, 36, 26);
+        int x = pad;
+        Chip* active = nullptr;
+        for (auto* chip : chips) {
+            if (chip->isHidden()) {
+                continue;
+            }
+            chip->setFont(Font(m.Px(20, 14, 12), chip->isChecked() ? 600 : 500));
+            const int w = chip->fontMetrics().horizontalAdvance(chip->text()) + m.Px(38, 28, 20);
+            chip->setFixedSize(w, height - pad * 2);
+            chip->move(x, pad);
+            x += w + gap;
+            if (chip->isChecked()) {
+                active = chip;
+            }
+        }
+        setFixedSize(std::max(0, x + pad - gap), height);
+        area->setFixedHeight(height);
+        if (active) {
+            area->ensureWidgetVisible(active, ScrollFade::Depth(m), 0);
+        }
+        update();
+    }
+
 protected:
+    void paintEvent(QPaintEvent*) override {
+        if (IsBigPictureActive() && !SettingsMetrics(this).Phone()) {
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setBrush(Color::Fill());
+            painter.setPen(Color::Stroke());
+            painter.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), height() / 2,
+                                    height() / 2);
+        }
+    }
+
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
-        Arrange(width(), true);
+        if (!IsBigPictureActive()) {
+            Arrange(width(), true);
+        }
     }
 
 private:
@@ -1144,7 +1498,8 @@ public:
     QSize sizeHint() const override {
         const QFontMetrics metrics(font());
         const QMargins margins = contentsMargins();
-        return {metrics.horizontalAdvance(text()) + margins.left() + margins.right(),
+        return {metrics.horizontalAdvance(text()) + margins.left() + margins.right() +
+                    (IsBigPictureActive() ? 2 : 0),
                 metrics.height() + margins.top() + margins.bottom()};
     }
 
@@ -1300,10 +1655,145 @@ private:
     QList<QLayoutItem*> items;
 };
 
+void SettingsRow::FitContent() {
+    const QSize viewport = window()->size();
+    if (styled_size == viewport) {
+        WrapControl();
+        return;
+    }
+    styled_size = viewport;
+    const SettingsMetrics m(viewport);
+    const int pad = m.Px(18, 11, 12);
+    const int indent = property("nested").toBool() ? m.Px(36, 24, 14) : 0;
+    layout()->setContentsMargins(pad + indent, pad + 1, m.Px(9, 4, 4), pad + 1);
+    layout()->setSpacing(m.Px(14, 10, 10));
+    setMinimumHeight(m.Px(66, 44, 48));
+    name->setFont(Font(m.Px(23, 15, 15), 500));
+    detail->setFont(Font(m.Px(17, 12, 12), 400));
+    SetTextColor(detail, Color::TextSoft());
+    const int h = m.Px(54, 36, 34);
+    const auto control_font = Font(m.Px(20, 14, 14), 500);
+    if (auto* status = findChild<QLabel*>(QStringLiteral("overrideStatus"))) {
+        auto* reset = findChild<QWidget*>(QStringLiteral("overrideReset"));
+        if (reset) {
+            auto* pair = static_cast<QHBoxLayout*>(reset->parentWidget()->layout());
+            pair->setSpacing(m.Px(15, 10, 8));
+            if (m.Phone() && pair->indexOf(status) != -1) {
+                detail->parentWidget()->layout()->addWidget(status);
+            } else if (!m.Phone() && pair->indexOf(status) == -1) {
+                pair->insertWidget(0, status);
+            }
+        }
+    }
+    for (auto* child : findChildren<QWidget*>()) {
+        if (child->window() != window()) {
+            continue;
+        }
+        if (auto* toggle = qobject_cast<ToggleSwitch*>(child)) {
+            toggle->setFixedSize(m.Px(63, 49, 52), m.Px(36, 28, 30));
+        } else if (child->property("quickChoice").toBool()) {
+            child->setFixedHeight(child->sizeHint().height());
+            child->updateGeometry();
+        } else if (auto* segments = qobject_cast<SegmentedControl*>(child)) {
+            segments->SetControlHeight(h);
+            segments->setFont(control_font);
+            segments->setFixedWidth(segments->sizeHint().width());
+        } else if (auto* button = qobject_cast<PillButton*>(child)) {
+            button->SetButtonHeight(m.Px(54, 34, 34), m.Px(21, 15, 14));
+            if (button->property("spotlightManageRow").toBool()) {
+                button->SetKind(PillButton::Kind::Control);
+            }
+        } else if (auto* circle = qobject_cast<CircleButton*>(child)) {
+            circle->SetDiameter(m.Px(43, 28, 26));
+        } else if (child->property("settingsBadge").toBool()) {
+            child->findChild<QLabel*>()->setFont(Font(m.Px(18, 12, 12), 600));
+            child->setFixedHeight(m.Px(36, 24, 24));
+        } else if (child->property("bindingButton").toBool()) {
+            child->setFont(Font(m.Px(18, 13, 12), 600));
+            child->setFixedSize(child->sizeHint());
+        } else if (child->property("spotlightComboPill").toBool()) {
+            auto* combo = static_cast<ComboPill*>(child);
+            combo->setAccessibleName(name->text());
+            combo->setStyleSheet(QStringLiteral("QComboBox { font-size: %1px; padding: 0; }")
+                                     .arg(control_font.pixelSize()));
+            combo->setFixedHeight(h);
+            combo->Refresh();
+        } else if (child->property("settingsField").toBool()) {
+            child->setFixedHeight(m.Px(54, 36, 38));
+            const auto style = QStringLiteral("QAbstractSpinBox, QLineEdit { font-size: %1px; "
+                                              "font-weight: 500; padding: 0; }")
+                                   .arg(control_font.pixelSize());
+            if (child->styleSheet() != style) {
+                child->setStyleSheet(style);
+            }
+            if (auto* spin = child->findChild<QAbstractSpinBox*>()) {
+                spin->setFont(control_font);
+                FitNumberField(child, spin);
+            } else if (auto* edit = child->findChild<QLineEdit*>()) {
+                edit->setFont(control_font);
+                const int widest = m.Px(520, 330, 264);
+                const int text = edit->fontMetrics().horizontalAdvance(edit->text());
+                child->setMinimumWidth(
+                    qBound(m.Px(200, 132, 110), text + m.Px(44, 34, 34), widest));
+                child->setMaximumWidth(widest);
+            }
+        } else if (auto* slider = qobject_cast<QSlider*>(child)) {
+            slider->setFixedSize(m.Px(307, 180, 146), m.Px(34, 24, 26));
+        } else if (child->property("sliderValue").toBool()) {
+            child->setFont(control_font);
+            child->setMinimumWidth(m.Px(64, 44, 44));
+        } else if (child->objectName() == QStringLiteral("overrideStatus") ||
+                   child->objectName() == QStringLiteral("searchPath")) {
+            child->setFont(Font(m.Px(18, 13, 12), 500));
+        } else if (child->property("spotlightManageRow").toBool()) {
+            child->setFont(control_font);
+            if (auto* action = qobject_cast<QAbstractButton*>(child)) {
+                action->setFixedSize(
+                    action->fontMetrics().horizontalAdvance(action->text()) + m.Px(52, 36, 32), h);
+            }
+        }
+    }
+    WrapControl();
+}
+
+void SettingsRow::WrapControl() {
+    if (!control || width() <= 0) {
+        return;
+    }
+    const auto margins = layout()->contentsMargins();
+    const int available = width() - margins.left() - margins.right();
+    auto* row = static_cast<QHBoxLayout*>(layout());
+    const int copy_width = SettingsMetrics(this).Px(350, 200, 152);
+    const int wanted = std::max(control->minimumWidth(), control->sizeHint().width());
+    const bool stacked = control->property("stackBelowLabel").toBool() ||
+                         available < wanted + row->spacing() + copy_width;
+    const auto direction = stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight;
+    if (row->direction() != direction) {
+        row->setDirection(direction);
+        row->setAlignment(control, stacked ? Qt::AlignLeft : Qt::Alignment{});
+    }
+    if (auto* group = qobject_cast<QHBoxLayout*>(control->layout());
+        group && !control->property("settingsField").toBool() &&
+        !control->property("quickPresets").toBool()) {
+        int needed = 0;
+        for (int i = 0; i < group->count(); ++i) {
+            const auto* item = group->itemAt(i);
+            if (!item->isEmpty()) {
+                needed += item->minimumSize().width() + (needed ? group->spacing() : 0);
+            }
+        }
+        const auto inner = needed > available ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight;
+        if (group->direction() != inner) {
+            group->setDirection(inner);
+        }
+    }
+}
+
 class SectionHeader final : public QWidget {
 public:
     SectionHeader(const QString& title, const QString& hint, QWidget* action_) : action{action_} {
         setProperty("spotlightTransparent", true);
+        setProperty("titleOnly", hint.isEmpty() && !action);
         QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Preferred);
         policy.setHeightForWidth(true);
         setSizePolicy(policy);
@@ -1321,6 +1811,24 @@ public:
             action->setParent(this);
             action->installEventFilter(this);
         }
+    }
+
+    void Fit(const SettingsMetrics& m) {
+        if (title_label) {
+            auto font = Font(m.Px(19, 13, 12), 600);
+            font.setCapitalization(QFont::AllUppercase);
+            font.setLetterSpacing(QFont::AbsoluteSpacing, m.Px(2, 1, 1));
+            title_label->setFont(font);
+            title_label->setContentsMargins(m.Px(18, 11, 12), 0, 0, 0);
+            SetTextColor(title_label, Color::TextSecondary());
+        }
+        if (action) {
+            action->setFont(Font(m.Px(18, 13, 13), 600));
+        }
+        if (hint_label) {
+            hint_label->setFont(Font(m.Px(17, 12, 12), 400));
+        }
+        updateGeometry();
     }
 
     bool hasHeightForWidth() const override {
@@ -1663,6 +2171,7 @@ void PresetCard::paintEvent(QPaintEvent*) {
 }
 
 SettingsPage::SettingsPage(QWidget* parent, bool per_game_) : QWidget(parent), per_game{per_game_} {
+    setObjectName(QStringLiteral("spotlightSettingsPage"));
     setStyleSheet(
         QStringLiteral("QWidget[spotlightTransparent=true] { background: transparent; }"));
     setProperty("spotlightTransparent", true);
@@ -1676,18 +2185,21 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game_) : QWidget(parent), p
     rail->setSpacing(12);
     shell->addWidget(navigation);
 
-    auto* sidebar_header = new WindowDragBar(navigation);
-    sidebar_header->setProperty("spotlightTransparent", true);
-    auto* header = new QVBoxLayout(sidebar_header);
+    auto* header_bar_left = new WindowDragBar(navigation);
+    header_bar_left->setProperty("spotlightTransparent", true);
+    auto* header = new QVBoxLayout(header_bar_left);
+    sidebar_header = header;
     header->setContentsMargins(3, 0, 3, 0);
     header->setSpacing(13);
     auto* back = new HeaderAction(tr("Library"), HeaderAction::Kind::Library);
     back->setToolTip(tr("Apply the changes and return to the library"));
     connect(back, &QAbstractButton::clicked, this, &SettingsPage::BackRequested);
     header->addWidget(back);
-    header->addWidget(DisplayText(tr("Settings"), 23));
+    settings_title = DisplayText(tr("Settings"), 23);
+    header->addWidget(settings_title);
 
     search = new QLineEdit;
+    search->setObjectName(QStringLiteral("spotlightSettingsSearch"));
     search->setFont(Font(13, 400));
     search->setClearButtonEnabled(true);
     search->setPlaceholderText(tr("Search settings"));
@@ -1700,15 +2212,15 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game_) : QWidget(parent), p
     auto* search_layout = new QHBoxLayout(search_pill);
     search_layout->setContentsMargins(8, 0, 10, 0);
     search_layout->setSpacing(6);
-    auto* magnifier = new QLabel;
+    magnifier = new QLabel;
     magnifier->setPixmap(
         IconPixmap(u"magnifying-glass", 20, Color::TextSecondary(), devicePixelRatioF()));
     search_layout->addWidget(magnifier);
     search_layout->addWidget(search, 1);
-    search_shortcut = new KeyCap(KeyText(QKeySequence::Find));
+    search_shortcut = new KeyCap(KeyText(QKeySequence::Find), nullptr, ControllerGlyph::Y);
     search_layout->addWidget(search_shortcut);
     header->addWidget(search_pill);
-    rail->addWidget(sidebar_header);
+    rail->addWidget(header_bar_left);
 
     rail_scroll = new QScrollArea;
     rail_scroll->setWidgetResizable(true);
@@ -1756,18 +2268,14 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game_) : QWidget(parent), p
     parent_row->addWidget(up);
     parent_row->addWidget(parent_name);
     parent_row->addStretch();
-    connect(up, &QAbstractButton::clicked, this, [this] {
-        if (current_category != -1 && categories[current_category].parent != -1) {
-            SetCategory(categories[current_category].parent);
-        }
-    });
+    connect(up, &QAbstractButton::clicked, this, &SettingsPage::NavigateBack);
     parent_link->hide();
     content->addWidget(parent_link);
     auto* header_bar = new WindowDragBar(background);
     header_bar->setProperty("spotlightTransparent", true);
     header_bar->setFixedHeight(80);
     header_row = new QHBoxLayout(header_bar);
-    heading = DisplayText({}, 29);
+    heading = IsBigPictureActive() ? ElidingText({}, 29) : DisplayText({}, 29);
     heading->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
     header_row->addWidget(heading);
     scope_button = new SettingsScope(per_game ? tr("Game settings") : tr("Global settings"));
@@ -1776,11 +2284,60 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game_) : QWidget(parent), p
     reset_button = new HeaderAction(per_game ? tr("Reset game") : tr("Reset settings"),
                                     HeaderAction::Kind::Reset);
     header_row->addWidget(reset_button);
-    if (ClientFrame()) {
+    if (ClientFrame() && !IsBigPictureActive()) {
         header_bar->AddWindowControls(header_row);
         edges = new FrameEdges(this);
     }
     main_column->insertWidget(0, header_bar);
+
+    phone_strip = new QWidget(background);
+    phone_strip->setProperty("spotlightTransparent", true);
+    auto* phone_strip_layout = new QVBoxLayout(phone_strip);
+    phone_strip_layout->setContentsMargins(16, 12, 16, 14);
+    phone_strip_layout->setSpacing(14);
+    phone_top = new QHBoxLayout;
+    phone_top->setContentsMargins(0, 0, 0, 0);
+    phone_back = new HeaderAction(tr("Library"), HeaderAction::Kind::Library);
+    connect(phone_back, &QAbstractButton::clicked, this, &SettingsPage::BackRequested);
+    phone_top->addWidget(phone_back);
+    phone_top->addStretch();
+    phone_strip_layout->addLayout(phone_top);
+    auto* pill_scroll = new QScrollArea(phone_strip);
+    phone_pill_scroll = pill_scroll;
+    pill_scroll->setWidgetResizable(true);
+    pill_scroll->setFrameShape(QFrame::NoFrame);
+    pill_scroll->setFixedHeight(28);
+    pill_scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    pill_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    pill_scroll->setStyleSheet(
+        QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    auto* pill_host = new QWidget;
+    pill_host->setProperty("spotlightTransparent", true);
+    phone_pills = new QHBoxLayout(pill_host);
+    phone_pills->setContentsMargins(0, 2, 0, 2);
+    phone_pills->setSpacing(6);
+    phone_pills->addStretch();
+    pill_scroll->setWidget(pill_host);
+    QScroller::grabGesture(pill_scroll->viewport(), QScroller::LeftMouseButtonGesture);
+    pill_scroll->viewport()->setAutoFillBackground(false);
+    pill_scroll->viewport()->setProperty("spotlightTransparent", true);
+    phone_strip_layout->addWidget(pill_scroll);
+    phone_strip->hide();
+    main_column->insertWidget(0, phone_strip);
+
+    cue_bar = new BigPictureCueBar(background);
+    cue_bar->SetCues({
+        {ControllerGlyph::Dpad, tr("Navigate")},
+        {ControllerGlyph::A, tr("Select")},
+        {ControllerGlyph::L, tr("Prev")},
+        {ControllerGlyph::R, tr("Next")},
+        {ControllerGlyph::B, tr("Back")},
+    });
+    main_column->addWidget(cue_bar);
+    if (IsBigPictureActive()) {
+        new ScrollFade(scroll, background, Qt::Vertical);
+        new ScrollFade(phone_pill_scroll, background, Qt::Horizontal);
+    }
     UpdateInsets();
 
     empty = new QWidget;
@@ -1840,12 +2397,21 @@ int SettingsPage::AddCategory(const QString& title, const QString& subtitle_, co
                               const QColor& color) {
     const int index = static_cast<int>(categories.size());
     auto* button = new NavigationButton(title, icon, color);
+    button->setProperty("bigPictureCategoryButton", true);
     button->setToolTip(subtitle_.isEmpty() ? title : subtitle_);
     button->setFixedHeight(per_game ? 37 : 40);
     sidebar->addWidget(button);
     QWidget::setTabOrder(
         categories.isEmpty() ? static_cast<QWidget*>(search) : categories.back().button, button);
     connect(button, &QAbstractButton::clicked, this, [this, index] { SetCategory(index); });
+
+    auto* phone_pill = new PillButton(title, {}, PillButton::Kind::Control, 24, phone_strip);
+    phone_pill->setFont(Font(12, 600));
+    phone_pill->setProperty("bigPictureCategoryButton", true);
+    phone_pill->setCheckable(true);
+    phone_pill->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    connect(phone_pill, &QAbstractButton::clicked, this, [this, index] { SetCategory(index); });
+    phone_pills->insertWidget(phone_pills->count() - 1, phone_pill);
 
     auto* panel = new QWidget;
     panel->setProperty("spotlightTransparent", true);
@@ -1859,6 +2425,7 @@ int SettingsPage::AddCategory(const QString& title, const QString& subtitle_, co
     entry.icon = icon;
     entry.color = color;
     entry.button = button;
+    entry.phone_button = phone_pill;
     entry.panel = panel;
     categories.push_back(std::move(entry));
     return index;
@@ -1871,6 +2438,9 @@ int SettingsPage::AddSubPage(int parent, const QString& title, const QString& su
     categories[index].parent = parent;
     categories[index].wide = wide;
     categories[index].button->hide();
+    if (categories[index].phone_button != nullptr) {
+        categories[index].phone_button->hide();
+    }
     return index;
 }
 
@@ -1885,6 +2455,19 @@ void SettingsPage::SyncFrameEdges() {
 
 void SettingsPage::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
+    if (IsBigPictureActive()) {
+        if (auto* panel = CurrentPanel()) {
+            const auto buttons = panel->findChildren<QAbstractButton*>();
+            for (auto* button : buttons) {
+                if (button->isVisibleTo(panel) && button->isEnabled() &&
+                    (button->focusPolicy() & Qt::TabFocus)) {
+                    window()->setAttribute(Qt::WA_KeyboardFocusChange);
+                    button->setFocus(Qt::TabFocusReason);
+                    break;
+                }
+            }
+        }
+    }
     if (edges != nullptr) {
         QWidget* top = window();
         if (top != nullptr && top != watched_window) {
@@ -1898,6 +2481,13 @@ void SettingsPage::showEvent(QShowEvent* event) {
     }
 }
 
+QSize SettingsPage::minimumSizeHint() const {
+    if (IsBigPictureActive()) {
+        return {320, 480};
+    }
+    return QWidget::minimumSizeHint();
+}
+
 void SettingsPage::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     UpdateInsets();
@@ -1906,16 +2496,148 @@ void SettingsPage::resizeEvent(QResizeEvent* event) {
 
 void SettingsPage::UpdateInsets() {
     const bool compact = width() < 1000;
+    const bool wide_subpage = current_category >= 0 && current_category < categories.size() &&
+                              categories[current_category].wide &&
+                              (!IsBigPictureActive() || !filtering);
+    const auto factor = FormFactorForSize(size());
+    navigation->setVisible(!wide_subpage && factor != BigPictureFormFactor::Phone);
+    phone_strip->setVisible(!wide_subpage && factor == BigPictureFormFactor::Phone);
+    cue_bar->SetFormFactor(factor);
+    if (IsBigPictureActive()) {
+        UpdateBigPictureLayout();
+        return;
+    }
+    navigation->setFixedWidth(compact ? 216 : 258);
     search_shortcut->setVisible(!compact && search->text().isEmpty());
     reset_button->setMaximumWidth(width() < 920 ? 32 : QWIDGETSIZE_MAX);
-    navigation->setFixedWidth(compact ? 216 : 258);
     const int inset = navigation->isHidden() ? 24 : compact ? 16 : 40;
     content->setContentsMargins(inset, 8, inset + 4, 28);
     header_row->setContentsMargins(inset, 0, ClientFrame() ? 12 : inset, 0);
     header_row->setSpacing(compact ? 10 : 20);
 }
 
+void SettingsPage::UpdateBigPictureLayout() {
+    const SettingsMetrics m(size());
+    const bool phone = m.Phone();
+    const bool narrow = width() < 960;
+    auto* field = search->parentWidget();
+    auto* strip = static_cast<QVBoxLayout*>(phone_strip->layout());
+    if (phone != (settings_title->parentWidget() == phone_strip)) {
+        if (phone) {
+            strip->insertWidget(1, settings_title);
+            strip->insertWidget(2, field);
+            phone_top->addWidget(reset_button);
+        } else {
+            sidebar_header->addWidget(settings_title);
+            sidebar_header->addWidget(field);
+            header_row->addWidget(reset_button);
+        }
+    }
+    if (profile_button) {
+        auto* rail = navigation->layout();
+        if (phone && profile_button->parentWidget() != phone_strip) {
+            phone_top->addWidget(profile_button);
+        } else if (!phone && profile_button->parentWidget() != navigation) {
+            rail->addWidget(profile_button);
+        }
+        profile_button->setFixedHeight(m.Px(61, 40, 36));
+        profile_button->setMaximumWidth(phone ? 36 : QWIDGETSIZE_MAX);
+        profile_button->setFont(Font(m.Px(21, 14, 14), 600));
+    }
+    const int rail_inset = m.Px(24, 16, 16);
+    navigation->setFixedWidth(m.Px(420, narrow ? 206 : 250, 0));
+    navigation->layout()->setContentsMargins(rail_inset, m.Px(36, 23, 0), rail_inset,
+                                             m.Px(36, 24, 0));
+    navigation->layout()->setSpacing(m.Px(25, 16, 0));
+    sidebar_header->setContentsMargins(0, 0, 0, 0);
+    sidebar_header->setSpacing(m.Px(20, 13, 14));
+    sidebar_header->itemAt(0)->widget()->setFont(Font(m.Px(21, 14, 15), 500));
+    settings_title->setFont(DisplayFont(m.Px(30, 20, 27)));
+    phone_back->setFont(Font(15, 500));
+    sidebar->setSpacing(m.Px(7, 4, 4));
+    for (const auto& category : categories) {
+        category.button->setFixedHeight(m.Px(53, 34, 34));
+        category.panel->layout()->setSpacing(m.Px(24, 16, 14));
+        if (category.sections_area) {
+            category.sections_area->layout()->setSpacing(m.Px(24, 16, 14));
+        }
+        if (category.tab_scroll && !category.panel->isHidden()) {
+            static_cast<ChipBar*>(category.chips)->FitTabs(category.tab_scroll, m);
+        }
+        if (!category.panel->isHidden()) {
+            for (const auto& block : category.blocks) {
+                if (auto* header = block.widget->property("sectionHeader").value<QObject*>()) {
+                    static_cast<SectionHeader*>(header)->Fit(m);
+                    block.widget->layout()->setSpacing(m.Px(14, 10, 10));
+                }
+            }
+        }
+    }
+    field->setFixedHeight(m.Px(54, 38, 40));
+    const bool with_key =
+        m.factor == BigPictureFormFactor::Tablet && !narrow && search->text().isEmpty();
+    const int inset_search = m.Px(16, 12, 12);
+    const int balance = phone || with_key ? 0 : m.Px(24, 16, 17) + field->layout()->spacing();
+    field->layout()->setContentsMargins(inset_search, 0, inset_search + balance, 0);
+    search->setStyleSheet(
+        FieldStyle(QStringLiteral("QLineEdit")) +
+        QStringLiteral("QLineEdit { padding: 0; font-size: %1px; }").arg(m.Px(20, 13, 14)));
+    magnifier->setPixmap(
+        IconPixmap(u"magnifying-glass", m.Px(24, 16, 17), Color::TextSoft(), devicePixelRatioF()));
+    search_shortcut->setVisible(with_key);
+    const int inset = m.Px(72, narrow ? 18 : 48, 16);
+    const int gap = m.Px(24, 16, 14);
+    heading->setFont(DisplayFont(m.Px(46, 29, 24)));
+    heading->setSizePolicy(phone ? QSizePolicy::Expanding : QSizePolicy::Maximum,
+                           QSizePolicy::Preferred);
+    scope_button->setFont(Font(m.Px(20, 13, 13), 600));
+    scope_button->setFixedHeight(m.Px(48, 34, 32));
+    reset_button->setFont(Font(m.Px(21, 15, 14), 600));
+    reset_button->setMaximumWidth(narrow ? 36 : QWIDGETSIZE_MAX);
+    header_row->setStretch(0, phone ? 1 : 0);
+    header_row->setStretch(2, phone ? 0 : 1);
+    header_row->setContentsMargins(inset, m.Px(39, 26, 0), inset, 0);
+    header_row->setSpacing(m.Px(24, 16, 8));
+    header_row->parentWidget()->setFixedHeight(m.Px(159, 106, 32));
+    content->setContentsMargins(inset, gap, inset + 8, m.Px(56, 36, 24));
+    content->setSpacing(gap);
+    cue_bar->SetScale(m.scale);
+}
+
+void SettingsPage::PaintProfile() {
+    QPainter painter(profile_button);
+    painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    const QRect rect = profile_button->rect();
+    const bool phone = rect.width() == rect.height();
+    const int size = phone ? rect.height() : qRound(rect.height() * .6);
+    const int inset = (rect.height() - size) / 2;
+    painter.setPen(HasKeyboardFocus(profile_button) ? QPen(Color::Accent(), 2) : QPen(Qt::NoPen));
+    painter.setBrush(profile_button->underMouse() ? Color::ControlHover() : Color::Fill());
+    painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), rect.height() / 2, rect.height() / 2);
+    const QRect avatar(inset, inset, size, size);
+    QPainterPath crop;
+    crop.addEllipse(avatar);
+    painter.setClipPath(crop);
+    painter.drawPixmap(avatar, profile_button->icon().pixmap(avatar.size(), devicePixelRatioF()));
+    painter.setClipping(false);
+    if (!phone) {
+        const auto label = rect.adjusted(rect.height(), 0, -rect.height(), 0);
+        painter.setPen(Color::Text());
+        painter.drawText(label, Qt::AlignVCenter | Qt::AlignLeft,
+                         painter.fontMetrics().elidedText(profile_button->text(), Qt::ElideRight,
+                                                          label.width()));
+        const int arrow = rect.height() / 3;
+        painter.drawPixmap(
+            rect.width() - 2 * arrow, arrow,
+            IconPixmap(u"caret-down", arrow, Color::TextSoft(), devicePixelRatioF()));
+    }
+}
+
 bool SettingsPage::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == profile_button && event->type() == QEvent::Paint && IsBigPictureActive()) {
+        PaintProfile();
+        return true;
+    }
     if (watched == search && event->type() == QEvent::KeyPress &&
         static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape && !search->text().isEmpty()) {
         search->clear();
@@ -1993,14 +2715,21 @@ QVBoxLayout* SettingsPage::NewSection(int category, const QString& title, const 
         section->setProperty("sectionHeader", QVariant::fromValue<QObject*>(header));
         layout->addWidget(header);
     }
-    auto* surface = new Surface(Color::FillFaint(), GroupRadius);
+    auto* surface =
+        new Surface(Color::FillFaint(), GroupRadius,
+                    IsBigPictureActive() ? Color::StrokeSubtle() : QColor(Qt::transparent));
     surface->setObjectName(QStringLiteral("settingsGroup"));
     auto* rows = new QVBoxLayout(surface);
-    rows->setContentsMargins(0, 0, 0, 0);
+    const int padding = IsBigPictureActive() ? 4 : 0;
+    rows->setContentsMargins(padding, padding, padding, padding);
     rows->setSpacing(0);
     layout->addWidget(surface);
     section->setProperty("sectionTitle", title);
     if (!advanced) {
+        if (IsBigPictureActive()) {
+            section->setProperty("spotlightBreadcrumb",
+                                 SearchContext(categories[category], section));
+        }
         AddBlock(category, section, title);
         return rows;
     }
@@ -2013,7 +2742,23 @@ QVBoxLayout* SettingsPage::NewSection(int category, const QString& title, const 
         area->setContentsMargins(0, 0, 0, 0);
         area->setSpacing(17);
         entry.chips = new ChipBar;
-        area->addWidget(entry.chips);
+        if (IsBigPictureActive()) {
+            auto* tabs = new QScrollArea;
+            tabs->setWidget(entry.chips);
+            tabs->setFrameShape(QFrame::NoFrame);
+            tabs->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            tabs->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            tabs->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            tabs->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; }"));
+            tabs->viewport()->setAutoFillBackground(false);
+            tabs->viewport()->setProperty("spotlightTransparent", true);
+            QScroller::grabGesture(tabs->viewport(), QScroller::LeftMouseButtonGesture);
+            area->addWidget(tabs);
+            new ScrollFade(tabs, cue_bar->parentWidget(), Qt::Horizontal);
+            entry.tab_scroll = tabs;
+        } else {
+            area->addWidget(entry.chips);
+        }
         entry.panel->layout()->addWidget(entry.sections_area);
     }
     auto* chips = static_cast<ChipBar*>(entry.chips);
@@ -2029,6 +2774,9 @@ QVBoxLayout* SettingsPage::NewSection(int category, const QString& title, const 
         });
     }
     section->setProperty("chipGroup", chip_label);
+    if (IsBigPictureActive()) {
+        section->setProperty("spotlightBreadcrumb", SearchContext(entry, section));
+    }
     section->setProperty("sectionTitle", title);
     entry.section_widgets.append(section);
     entry.section_rows.append(rows);
@@ -2671,6 +3419,34 @@ void SettingsPage::BuildPage(int category, Page& page) {
     }
 }
 
+QWidget* SettingsPage::CurrentPanel() const {
+    return current_category < 0 ? nullptr : categories[current_category].panel;
+}
+
+QWidget* SettingsPage::Rows() const {
+    return scroll->widget();
+}
+
+QWidget* SettingsPage::PaneOf(const QWidget* control) const {
+    return navigation->isAncestorOf(control) ? navigation : cue_bar->parentWidget();
+}
+
+void SettingsPage::SetCues(const QList<ControllerCue>& cues) {
+    cue_bar->SetCues(cues);
+}
+
+bool SettingsPage::NavigateBack() {
+    if (IsBigPictureActive() && !search->text().isEmpty()) {
+        search->clear();
+        return true;
+    }
+    if (current_category == -1 || categories[current_category].parent == -1) {
+        return false;
+    }
+    SetCategory(categories[current_category].parent);
+    return true;
+}
+
 void SettingsPage::SetCategory(int category) {
     if (category < 0 || category >= categories.size()) {
         return;
@@ -2684,16 +3460,27 @@ void SettingsPage::SetCategory(int category) {
     if (current_category != -1 && current_category != category) {
         categories[current_category].panel->hide();
         const int previous_parent = categories[current_category].parent;
-        categories[previous_parent == -1 ? current_category : previous_parent].button->setChecked(
-            false);
+        const int prev_top = previous_parent == -1 ? current_category : previous_parent;
+        categories[prev_top].button->setChecked(false);
+        if (auto* pill = qobject_cast<PillButton*>(categories[prev_top].phone_button)) {
+            pill->setChecked(false);
+            pill->SetKind(PillButton::Kind::Control);
+        }
     }
     current_category = category;
     const auto& entry = categories[category];
     entry.panel->show();
-    auto* button = categories[entry.parent == -1 ? category : entry.parent].button;
+    const int active_top = entry.parent == -1 ? category : entry.parent;
+    auto* button = categories[active_top].button;
     button->setChecked(true);
+    if (auto* pill = qobject_cast<PillButton*>(categories[active_top].phone_button)) {
+        pill->setChecked(true);
+        pill->SetKind(PillButton::Kind::Accent);
+        if (phone_pill_scroll != nullptr) {
+            phone_pill_scroll->ensureWidgetVisible(pill, 24, 0);
+        }
+    }
     parent_link->setVisible(entry.parent != -1);
-    navigation->setVisible(!entry.wide);
     UpdateInsets();
     rail_scroll->ensureWidgetVisible(button, 0, 0);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -2703,6 +3490,12 @@ void SettingsPage::SetCategory(int category) {
     heading->setText(entry.title);
     empty->hide();
     RefreshCategory(category);
+    if (IsBigPictureActive() && entry.parent != -1) {
+        if (auto* selector = entry.panel->findChild<SegmentedControl*>()) {
+            window()->setAttribute(Qt::WA_KeyboardFocusChange);
+            selector->setFocus(Qt::TabFocusReason);
+        }
+    }
     scroll->verticalScrollBar()->setValue(0);
 }
 
@@ -2716,6 +3509,12 @@ void SettingsPage::SetSearchAliases(const QString& key, const QStringList& alias
 }
 
 void SettingsPage::SetProfileWidget(QWidget* widget) {
+    if (IsBigPictureActive()) {
+        profile_button = qobject_cast<QAbstractButton*>(widget);
+        navigation->layout()->addWidget(widget);
+        UpdateInsets();
+        return;
+    }
     auto* footer = new QWidget;
     footer->setProperty("spotlightTransparent", true);
     auto* layout = new QVBoxLayout(footer);
@@ -2730,6 +3529,11 @@ void SettingsPage::SetProfileWidget(QWidget* widget) {
 
 void SettingsPage::SetFooter(QWidget* widget) {
     widget->setProperty("spotlightTransparent", true);
+    if (IsBigPictureActive()) {
+        for (auto* label : widget->findChildren<QLabel*>()) {
+            label->setWordWrap(true);
+        }
+    }
     main_column->addWidget(widget);
 }
 
@@ -2802,7 +3606,11 @@ bool SettingsPage::RefreshCategory(int index) {
         block.widget->setVisible(visible);
         if (auto* header =
                 qobject_cast<QWidget*>(block.widget->property("sectionHeader").value<QObject*>())) {
-            header->setVisible(!filtering);
+            const bool redundant = IsBigPictureActive() &&
+                                   block.widget->property("sectionTitle").toString() ==
+                                       block.widget->property("chipGroup").toString() &&
+                                   header->property("titleOnly").toBool();
+            header->setVisible(!filtering && !redundant);
         }
         any |= visible;
     }
@@ -2837,8 +3645,14 @@ bool SettingsPage::RefreshCategory(int index) {
                 }
             }
         }
-        chips->setVisible(!filtering && shown_groups.size() > 1);
-        chips->Relayout();
+        const bool show_tabs = !filtering && shown_groups.size() > 1;
+        if (entry.tab_scroll) {
+            entry.tab_scroll->setVisible(show_tabs);
+            chips->FitTabs(entry.tab_scroll, SettingsMetrics(size()));
+        } else {
+            chips->setVisible(show_tabs);
+            chips->Relayout();
+        }
         entry.sections_area->setVisible(sections);
     }
     return any;
@@ -2876,6 +3690,11 @@ void SettingsPage::UpdateSearch() {
         const bool shown = RefreshCategory(i) && filtering;
         entry.panel->setVisible(shown);
         entry.button->setChecked(false);
+        if (IsBigPictureActive()) {
+            auto* pill = static_cast<PillButton*>(entry.phone_button);
+            pill->setChecked(false);
+            pill->SetKind(PillButton::Kind::Control);
+        }
         any |= shown;
     }
     if (!filtering) {
@@ -2985,6 +3804,10 @@ QWidget* SettingsPage::RowOf(QLabel* detail) {
 }
 
 void SettingsPage::NestRow(QLabel* detail) {
+    if (IsBigPictureActive()) {
+        RowOf(detail)->setProperty("nested", true);
+        return;
+    }
     auto* layout = static_cast<QHBoxLayout*>(RowOf(detail)->layout());
     const auto margins = layout->contentsMargins();
     layout->setContentsMargins(46, margins.top(), margins.right(), margins.bottom());
@@ -3048,7 +3871,8 @@ QColor StatusBanner::Ink() const {
 }
 
 QWidget* SettingsPage::Badge(const QString& text, const QColor& fill, const QColor& ink) {
-    auto* badge = new Surface(fill, 12);
+    auto* badge = new Surface(fill, IsBigPictureActive() ? 18 : 12);
+    badge->setProperty("settingsBadge", true);
     auto* layout = new QHBoxLayout(badge);
     layout->setContentsMargins(10, 0, 10, 0);
     auto* label = Text(text, 12, 600);
@@ -3084,7 +3908,7 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
         picture->setFixedSize(size);
         picture->setPixmap(WholeIcon(image, size, row->devicePixelRatioF()));
         layout->addWidget(picture, 0, Qt::AlignVCenter);
-    } else if (!icon.isEmpty() && !dense &&
+    } else if (!IsBigPictureActive() && !icon.isEmpty() && !dense &&
                !group->parentWidget()->property("compactRows").toBool()) {
         layout->addWidget(new IconTile(icon, color), 0, Qt::AlignVCenter);
     }
@@ -3136,7 +3960,9 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
     }
     auto* status =
         control ? control->findChild<QLabel*>(QStringLiteral("overrideStatus")) : nullptr;
-    if (status && !description.isEmpty()) {
+    if (status && IsBigPictureActive()) {
+        copy->addWidget(detail);
+    } else if (status && !description.isEmpty()) {
         auto* line = new QHBoxLayout;
         line->setSpacing(4);
         line->addWidget(status);
@@ -3149,12 +3975,18 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
         }
         copy->addWidget(detail);
     }
+    row->SetContent(name, detail, control);
     group->addWidget(row);
     detail->setVisible(!description.isEmpty());
     return detail;
 }
 
 QAbstractButton* SettingsPage::Manage(const QString& text) {
+    if (IsBigPictureActive() && !text.isEmpty()) {
+        auto* button = new PillButton(text);
+        button->setProperty("spotlightManageRow", true);
+        return button;
+    }
     return new ManageButton(text);
 }
 
@@ -3275,6 +4107,7 @@ QWidget* SettingsPage::BindSetting(ConfigurationShared::Widget* source) {
         const auto labels = source->findChildren<QLabel*>();
         QLabel* feedback = labels.size() >= 2 ? labels.back() : nullptr;
         auto* value = Text(feedback ? feedback->text() : QString::number(slider->value()), 13, 600);
+        value->setProperty("sliderValue", true);
         value->setMinimumWidth(44);
         value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         connect(slider, &QSlider::valueChanged, value, [slider, value, feedback] {
@@ -3440,6 +4273,10 @@ QWidget* SettingsPage::BindSlider(QSlider* source) {
             emit source->actionTriggered(QAbstractSlider::SliderMove);
         }
     });
+    if (IsBigPictureActive()) {
+        MirrorEnabled(source, proxy);
+        return proxy;
+    }
     auto* minus = new GlyphButton(QStringLiteral("\u2212"));
     auto* plus = new GlyphButton(QStringLiteral("+"));
     const bool inverted = source->invertedAppearance();

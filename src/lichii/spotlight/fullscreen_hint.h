@@ -36,6 +36,7 @@ protected:
 private:
     void ShowAt(QWidget* anchor);
     void Position();
+    QRect ButtonRect() const;
 
     Kind kind;
     QWidget* anchor = nullptr;
@@ -44,6 +45,7 @@ private:
     QString controller_key;
     QString exit_key;
     bool dismiss_hovered = false;
+    qreal scale = 1.0;
     QTimer* timer;
     QPropertyAnimation* fade;
 };

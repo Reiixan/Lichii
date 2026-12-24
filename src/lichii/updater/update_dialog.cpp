@@ -37,6 +37,7 @@
 #include "update_dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "lichii/tools_dialog_layout.h"
 
 #include "common/httplib.h"
 
@@ -122,8 +123,24 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
     : Spotlight::Dialog(parent), ui(new Ui::UpdateDialog), m_tag(release.tag) {
     ui->setupUi(this);
     SetIcon(u"cloud-arrow-down", Spotlight::Color::Accent());
-    setFixedWidth(702);
-    resize(width(), 0);
+    const Spotlight::ToolsDialogLayout look(this);
+    if (look.active) {
+        SetCardWidth(look.CardWidth(702, 1100, 702));
+        ui->mainLayout->setSpacing(look.Px(22, 14, 14));
+        ui->buttonGap->changeSize(0, 0);
+        ui->url->setTextInteractionFlags(Qt::TextBrowserInteraction);
+        ui->notesLayout->removeWidget(ui->notesTitle);
+        ui->mainLayout->insertWidget(1, ui->notesTitle);
+        ui->notesTitle->setText(ui->notesTitle->text().toUpper());
+        if (look.phone) {
+            ui->buttonRow->setDirection(QBoxLayout::TopToBottom);
+            ui->radioButtons->setDirection(QBoxLayout::TopToBottom);
+            ui->radioButtons->setSpacing(10);
+        }
+    } else {
+        setFixedWidth(702);
+        resize(width(), 0);
+    }
 
     const auto title = QString::fromStdString(release.title);
     const bool to_nightly = release.tag == UpdateChecker::NightlyTag;
@@ -148,7 +165,7 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
     ui->url->setText(
         tr("<a href=\"%1\" style=\"color: #8fb5ff; text-decoration: none\">View on GitHub</a>")
             .arg(QString::fromStdString(release.html_url)));
-    ui->url->setFont(Spotlight::Font(13, 600));
+    ui->url->setFont(Spotlight::Font(look.active ? look.Px(21, 14, 15) : 13, 600));
     ui->urlIcon->setPixmap(
         Spotlight::IconPixmap(u"github-logo", 14, Spotlight::Color::Info(), devicePixelRatioF()));
 
@@ -158,10 +175,10 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
                                            "border-radius: 16px; }")
                                 .arg(card->objectName()));
     }
-    ui->notesTitle->setFont(Spotlight::Font(12, 600));
+    ui->notesTitle->setFont(Spotlight::Font(look.active ? look.Px(18, 12, 13) : 12, 600));
     Spotlight::SetTextColor(ui->notesTitle, Spotlight::Color::TextSecondary());
     ui->versionsTitle->setFont(Spotlight::Font(13, 600));
-    ui->question->setFont(Spotlight::Font(14, 600));
+    ui->question->setFont(Spotlight::Font(look.active ? look.Px(21, 14, 15) : 14, 600));
     ui->question->setWordWrap(true);
 
     std::string text{release.body};
@@ -174,10 +191,11 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
         "color: rgba(255, 255, 255, 158); }"));
     ui->body->viewport()->setAutoFillBackground(false);
     ui->body->document()->setDocumentMargin(0);
-    ui->body->document()->setDefaultFont(Spotlight::Font(13, 400));
+    ui->body->document()->setDefaultFont(Spotlight::Font(look.active ? look.Px(19, 13, 14) : 13, 400));
     ui->body->setMarkdown(QString::fromStdString(text));
     QTextCharFormat heading;
-    heading.setFont(Spotlight::DisplayFont(23));
+    heading.setFont(look.active ? Spotlight::Font(look.Px(20, 14, 15), 600)
+                                : Spotlight::DisplayFont(23));
     heading.setForeground(Spotlight::Color::Text());
     for (auto block = ui->body->document()->begin(); block.isValid(); block = block.next()) {
         if (block.blockFormat().headingLevel() > 0) {
@@ -187,8 +205,9 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, bool channel_swi
         }
     }
     connect(ui->body->document()->documentLayout(),
-            &QAbstractTextDocumentLayout::documentSizeChanged, ui->body, [this](QSizeF size) {
-                ui->body->setFixedHeight(qMin(qCeil(size.height()), 280));
+            &QAbstractTextDocumentLayout::documentSizeChanged, ui->body,
+            [this, max_height = look.active ? look.Px(300, 220, 190) : 280](QSizeF size) {
+                ui->body->setFixedHeight(qMin(qCeil(size.height()), max_height));
             });
 
     ui->buttonBox->button(QDialogButtonBox::No)

@@ -20,9 +20,7 @@ namespace Service::Audio {
 class IAudioOut : public ServiceFramework<IAudioOut> {
 public:
     explicit IAudioOut(Core::System& system_, AudioCore::AudioOut::Manager& manager,
-                       size_t session_id, const std::string& device_name,
-                       const AudioCore::AudioOut::AudioOutParameter& in_params,
-                       Kernel::KProcess* handle, u64 applet_resource_user_id);
+                       size_t session_id, Kernel::KProcess* handle);
     ~IAudioOut() override;
 
     std::shared_ptr<AudioCore::AudioOut::Out> GetImpl() {

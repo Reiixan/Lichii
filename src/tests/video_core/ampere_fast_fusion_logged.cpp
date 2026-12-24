@@ -1686,9 +1686,9 @@ TEST_CASE("Fast Fusion bounded callees reject branch and fallthrough entry",
     CHECK(accepted);
 }
 
-TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept reachable WARPSYNC",
+TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept reachable unsupported barriers",
           "[video_core][ampere][fast_fusion_logged]") {
-    const Instruction warp_sync{{0x00007348, 7, 0x03800000, 0}};
+    const Instruction unsupported_bar{{0x00007b1d, 7, 0x03800000, 0}};
     const std::array<Instruction, 13> original{{
         {{0x00097802, 0x30, 0xf00, 0}},
         {{0x08087227, 3, 0x078e00ff, 0}},
@@ -1701,7 +1701,7 @@ TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept 
         CapturedImmediatePackedFloatTrunc,
         {{0x00047202, 9, 0xf00, 0}},
         {{0x04007950, 0xffffff50, 0x03c3ffff, 0}},
-        warp_sync,
+        unsupported_bar,
         {{0x04007950, 0xffffff30, 0x03c3ffff, 0}},
     }};
     const auto lowered = LowerToMaxwell(original);
@@ -1732,9 +1732,9 @@ TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept 
         code.push_back(Instruction{{0x7000U | opcode, 0xffffff60, 0x0383ffff, 0}});
         CHECK_FALSE(LowerToMaxwell(code));
     }
-    const auto reachable = LowerToMaxwell(std::array{warp_sync, Exit});
+    const auto reachable = LowerToMaxwell(std::array{unsupported_bar, Exit});
     CHECK_FALSE(reachable);
-    CHECK(reachable.error == "unsupported native opcode");
+    CHECK(reachable.error == "native workgroup barrier mode");
 }
 
 TEST_CASE("Fast Fusion captured register-lane shuffle preserves modes masks and predicates",

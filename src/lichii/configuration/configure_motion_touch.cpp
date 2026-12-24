@@ -26,6 +26,7 @@
 #include "ui_configure_motion_touch.h"
 #include "lichii/configuration/configure_motion_touch.h"
 #include "lichii/configuration/configure_touch_from_button.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 
 namespace {
@@ -51,12 +52,18 @@ CalibrationConfigurationDialog::CalibrationConfigurationDialog(QWidget* parent,
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(14);
-    layout->setSizeConstraint(QLayout::SetFixedSize);
+    if (!Spotlight::IsBigPictureActive()) {
+        layout->setSizeConstraint(QLayout::SetFixedSize);
+    }
     status_icon = new QLabel;
     status_icon->setFixedSize(StatusIconSize, StatusIconSize);
     status_label = new QLabel(tr("Communicating with the server..."));
     status_label->setFont(Spotlight::Font(14, 400));
-    status_label->setMinimumWidth(240);
+    if (Spotlight::IsBigPictureActive()) {
+        status_label->setWordWrap(true);
+    } else {
+        status_label->setMinimumWidth(240);
+    }
     cancel_button = new QPushButton(tr("Cancel"));
     cancel_button->setAutoDefault(false);
     spinner = new QTimer(this);
@@ -170,7 +177,9 @@ ConfigureMotionTouch::ConfigureMotionTouch(QWidget* parent,
     : Spotlight::Dialog(parent), input_subsystem{input_subsystem_},
       ui(std::make_unique<Ui::ConfigureMotionTouch>()) {
     ui->setupUi(this);
-    layout()->setSizeConstraint(QLayout::SetFixedSize);
+    if (!Spotlight::IsBigPictureActive()) {
+        layout()->setSizeConstraint(QLayout::SetFixedSize);
+    }
     SetIcon(QStringLiteral("hand-tap"), Spotlight::Color::Info());
     for (auto* section : {ui->labelTouchSection, ui->labelUdpSection}) {
         QFont font = section->font();
@@ -186,8 +195,26 @@ ConfigureMotionTouch::ConfigureMotionTouch(QWidget* parent,
         font.setPixelSize(widget == ui->touch_calibration ? 13 : 14);
         widget->setFont(font);
     }
-    ui->udp_help->setMinimumHeight(
-        ui->udp_help->heightForWidth(ui->touch_group_box->minimumWidth() - 26));
+    if (Spotlight::IsBigPictureActive()) {
+        ui->touch_group_box->setMinimumWidth(0);
+        ui->touch_from_button_map->setMinimumWidth(0);
+        ui->touch_from_button_map->setMaximumWidth(QWIDGETSIZE_MAX);
+        ui->touch_from_button_map->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        ui->touch_from_button_map->setAccessibleName(ui->touch_from_button_label->text());
+        ui->udp_server->setAccessibleName(ui->udp_server_label->text());
+        ui->udp_port->setAccessibleName(ui->udp_port_label->text());
+        if (Spotlight::FormFactorForSize(parent->window()->size()) ==
+            Spotlight::BigPictureFormFactor::Phone) {
+            ui->calibrationRow->setDirection(QBoxLayout::TopToBottom);
+            ui->touchFromButtonRow->setDirection(QBoxLayout::TopToBottom);
+            ui->udpLayout->insertWidget(1, ui->udp_server_list);
+            ui->udpButtonsRow->insertWidget(0, ui->udp_test);
+            ui->udpLayout->addWidget(ui->udp_remove, 0, Qt::AlignLeft);
+        }
+    } else {
+        ui->udp_help->setMinimumHeight(
+            ui->udp_help->heightForWidth(ui->touch_group_box->minimumWidth() - 26));
+    }
     ui->udp_add->setIcon(Spotlight::Icon(QStringLiteral("plus"), Spotlight::Color::Text(), 15));
     ui->udp_remove->setIcon(Spotlight::Icon(QStringLiteral("minus"), Spotlight::Color::Text(), 15));
     SetConfiguration();

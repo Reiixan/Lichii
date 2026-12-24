@@ -124,7 +124,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     }
 
     Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
-    const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm(code).getIdx() : ctx.reg_alloc.ScratchGpr(code).getIdx();
+    const bool value_in_xmm = bitsize == 128 || LoadsScalarFP<bitsize>(code, ctx, inst);
+    const int value_idx = value_in_xmm ? ctx.reg_alloc.ScratchXmm(code).getIdx() : ctx.reg_alloc.ScratchGpr(code).getIdx();
     if (disp && !fastmem_marker) {
         const Xbyak::Reg64 real_vaddr = ctx.reg_alloc.ScratchGpr(code);
         code.lea(real_vaddr, code.ptr[vaddr + FoldedDisp(*disp)]);
@@ -132,8 +133,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         disp.reset();
     }
 
-    const auto wrapped_fn =
-        read_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr.getIdx()][value_idx];
+    const size_t fallback_idx = bitsize != 128 && value_in_xmm ? FallbackXmmIndex(bitsize) : FallbackBitsizeIndex(bitsize);
+    const auto wrapped_fn = read_fallbacks[ordered][fallback_idx][vaddr.getIdx()][value_idx];
 
     if (fastmem_marker) {
         // Use fastmem
@@ -146,7 +147,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
             src_ptr = src_ptr + FoldedDisp(*disp);
         }
 
-        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered, value_in_xmm);
         const void* const end_ptr = code.getCurr();
         if (end) {
             code.L(*end);
@@ -194,7 +195,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         ASSERT(conf.page_table);
         SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
-        EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered, value_in_xmm);
         code.L(*end);
 
         ColdEmits(code, ctx).emplace_back([=, this, &ctx] {
@@ -205,7 +206,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         });
     }
 
-    if constexpr (bitsize == 128) {
+    if (value_in_xmm) {
         ctx.reg_alloc.DefineValue(code, inst, Xbyak::Xmm{value_idx});
     } else {
         ctx.reg_alloc.DefineValue(code, inst, Xbyak::Reg64{value_idx});
@@ -250,19 +251,21 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     }
 
     Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
-    const int value_idx = bitsize == 128
+    // Store a scalar that is already in an XMM register from there.
+    const bool value_in_xmm = bitsize == 128 || (bitsize >= 32 && code.fp_memory_in_xmm && !ordered && args[2].IsInXmm(ctx.reg_alloc));
+    const int value_idx = value_in_xmm
                             ? ctx.reg_alloc.UseXmm(code, args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(code, args[2]).getIdx() : ctx.reg_alloc.UseGpr(code, args[2]).getIdx());
     // The fault path below adjusts vaddr in place, which needs it apart from the value.
-    if (disp && (!fastmem_marker || (bitsize != 128 && value_idx == vaddr.getIdx()))) {
+    if (disp && (!fastmem_marker || (!value_in_xmm && value_idx == vaddr.getIdx()))) {
         const Xbyak::Reg64 real_vaddr = ctx.reg_alloc.ScratchGpr(code);
         code.lea(real_vaddr, code.ptr[vaddr + FoldedDisp(*disp)]);
         vaddr = real_vaddr;
         disp.reset();
     }
 
-    const auto wrapped_fn =
-        write_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr.getIdx()][value_idx];
+    const size_t fallback_idx = bitsize != 128 && value_in_xmm ? FallbackXmmIndex(bitsize) : FallbackBitsizeIndex(bitsize);
+    const auto wrapped_fn = write_fallbacks[ordered][fallback_idx][vaddr.getIdx()][value_idx];
 
     if (fastmem_marker) {
         // Use fastmem
@@ -275,7 +278,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             dest_ptr = dest_ptr + FoldedDisp(*disp);
         }
 
-        const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered, value_in_xmm);
         const void* const end_ptr = code.getCurr();
         if (end) {
             code.L(*end);
@@ -323,7 +326,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         ASSERT(conf.page_table);
         SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
-        EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered, value_in_xmm);
         code.L(*end);
 
         ColdEmits(code, ctx).emplace_back([=, this, &ctx] {

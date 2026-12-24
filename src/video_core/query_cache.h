@@ -339,7 +339,6 @@ private:
         rasterizer.SyncOperation(std::move(operation));
     }
 
-    static constexpr std::uintptr_t LICHII_PAGESIZE = 4096;
     static constexpr unsigned LICHII_PAGEBITS = 12;
 
     Common::SlotVector<AsyncJob> slot_async_jobs;

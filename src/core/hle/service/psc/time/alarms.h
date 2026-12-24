@@ -90,11 +90,10 @@ public:
     bool GetClosestAlarm(Alarm** out_alarm);
 
 private:
-    void Insert(Kernel::KernelCore& kernel, Alarm& alarm);
-    void Erase(Kernel::KernelCore& kernel, Alarm& alarm);
+    void Insert(Alarm& alarm);
+    void Erase(Alarm& alarm);
     Result UpdateClosestAndSignal(Kernel::KernelCore& kernel);
 
-    Core::System& m_system;
     KernelHelpers::ServiceContext m_ctx;
 
     StandardSteadyClockCore& m_steady_clock;

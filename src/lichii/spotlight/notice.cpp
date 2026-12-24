@@ -3,8 +3,10 @@
 
 #include "lichii/spotlight/notice.h"
 
+#include <QEvent>
 #include <QPainter>
 
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
@@ -64,18 +66,34 @@ void Notice::SetTone(Tone tone_) {
     update();
 }
 
+void Notice::changeEvent(QEvent* event) {
+    QLabel::changeEvent(event);
+    if (event->type() == QEvent::FontChange) {
+        const bool next = IsBigPictureActive() && font().pixelSize() >= 17;
+        if (large != next) {
+            large = next;
+            setContentsMargins(
+                large ? QMargins(51, 13, 17, 13)
+                      : QMargins(PaddingX + IconSize + IconGap, PaddingY, PaddingX, PaddingY));
+        }
+    }
+}
+
 void Notice::paintEvent(QPaintEvent* event) {
     const auto colors = ToneColors(tone);
     {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(colors.stroke, 1));
-        painter.setBrush(colors.fill);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14);
+        painter.setPen(large ? Qt::NoPen : QPen(colors.stroke, 1));
+        painter.setBrush(large ? Tinted(tone == Tone::Neutral ? Color::Info() : colors.tint, 0x1a)
+                               : colors.fill);
+        const int radius = large ? 15 : 14;
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
         const int line = fontMetrics().height();
-        painter.drawPixmap(PaddingX, PaddingY + (line - IconSize) / 2,
-                           IconPixmap(QStringView{colors.icon}, IconSize, colors.tint,
-                                      devicePixelRatioF()));
+        const int icon = large ? 23 : IconSize;
+        painter.drawPixmap(
+            large ? 17 : PaddingX, contentsMargins().top() + (line - icon) / 2,
+            IconPixmap(QStringView{colors.icon}, icon, colors.tint, devicePixelRatioF()));
     }
     QLabel::paintEvent(event);
 }

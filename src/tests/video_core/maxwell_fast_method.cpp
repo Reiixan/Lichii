@@ -4,13 +4,16 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -71,6 +74,10 @@ struct GpuSplitTestAccess {
 
     static u64 Published(const GpuSplit& split) {
         return split.published.load(std::memory_order_acquire);
+    }
+
+    static u64 Consumed(const GpuSplit& split) {
+        return split.consumed.load(std::memory_order_acquire);
     }
 
     static u64 BackIdleAt(const GpuSplit& split) {
@@ -1366,6 +1373,148 @@ TEST_CASE("Split keeps a mirror pending until its own fenced report completes",
     fences[1].Release();
     REQUIRE_FALSE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
     REQUIRE_FALSE(split.QueuedSemaphoreWriteAt(0x2000).has_value());
+}
+
+namespace {
+
+/// Turns a render thread switch on for a test that depends on it, whatever the environment says.
+class ScopedRenderSwitch {
+public:
+    explicit ScopedRenderSwitch(const char* name_) : name{name_} {
+        if (const char* const value = std::getenv(name)) {
+            previous = value;
+        }
+        Set("1");
+    }
+    ~ScopedRenderSwitch() {
+        Set(previous ? previous->c_str() : nullptr);
+    }
+    ScopedRenderSwitch(const ScopedRenderSwitch&) = delete;
+    ScopedRenderSwitch& operator=(const ScopedRenderSwitch&) = delete;
+
+private:
+    void Set(const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+#endif
+    }
+
+    const char* name;
+    std::optional<std::string> previous;
+};
+
+} // namespace
+
+TEST_CASE("Split holds a posted fence's entry before GPURender makes the fence",
+          "[video_core][gpu_split_dependencies][render_follower]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using VideoCommon::GpuSplit;
+    auto& split = GpuSplit::Get();
+    REQUIRE_FALSE(split.Active());
+    // The back posts past an unplayed packet, and Drain waits for GPURender.
+    const ScopedRenderSwitch ring{"EDEN_NX2_RENDER_RING"};
+    const ScopedRenderSwitch played_position{"EDEN_NX2_RENDER_PLAYED"};
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    std::latch play{1};
+    GpuSplit::FencedHold fence;
+    bool played = false;
+    SCOPE_EXIT {
+        if (!played) {
+            play.count_down();
+        }
+        split.Stop();
+        split.ConfigureRenderFollower(false, false, false);
+        Settings::values.renderer_backend.SetValue(backend);
+        Tegra::g_nx2_ampere.store(ampere);
+    };
+    split.ConfigureRenderFollower(true, true, true);
+    split.MaybeStart(system);
+    REQUIRE(split.Active());
+
+    split.Defer([&] {
+        split.PostOp(GpuSplit::PostedOp::SignalFence, [&] {
+            play.wait();
+            fence = split.TrackFencedWrite();
+        });
+    });
+    split.NoteSemaphoreWrite(0x1000, 7, true, false, GpuSplit::Landing::Fenced);
+    split.Publish();
+    // The back is done with the entry while GPURender has yet to play it.
+    while (Access::Consumed(split) != Access::End(split)) {
+        std::this_thread::yield();
+    }
+    REQUIRE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
+    play.count_down();
+    played = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    // GPURender made the fence: the write lands once it ran, not before.
+    const auto queued = split.QueuedSemaphoreWriteAt(0x1000);
+    REQUIRE(queued.has_value());
+    REQUIRE(queued->fenced);
+    fence.Release();
+    REQUIRE_FALSE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
+}
+
+TEST_CASE("Split lowers a fence list's hold to a posted fence's entry",
+          "[video_core][gpu_split_dependencies][render_follower]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using VideoCommon::GpuSplit;
+    auto& split = GpuSplit::Get();
+    REQUIRE_FALSE(split.Active());
+    // The back posts past an unplayed packet, and Drain waits for GPURender.
+    const ScopedRenderSwitch ring{"EDEN_NX2_RENDER_RING"};
+    const ScopedRenderSwitch played_position{"EDEN_NX2_RENDER_PLAYED"};
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    std::latch play{1};
+    GpuSplit::FencedHold uncommitted;
+    // As FenceManager::HoldUncommitted.
+    const auto hold_uncommitted = [&] { split.TrackFencedWrite(uncommitted); };
+    SCOPE_EXIT {
+        split.Stop();
+        split.ConfigureRenderFollower(false, false, false);
+        Settings::values.renderer_backend.SetValue(backend);
+        Tegra::g_nx2_ampere.store(ampere);
+    };
+    split.ConfigureRenderFollower(true, true, true);
+    split.MaybeStart(system);
+    REQUIRE(split.Active());
+    // A reset takes no hold when it is posted, so it starts the list with the sealed position.
+    split.Defer([&] {
+        split.PostOp(GpuSplit::PostedOp::QueryReset, [&] {
+            play.wait();
+            hold_uncommitted();
+        });
+    });
+    split.Defer([&] { split.PostOp(GpuSplit::PostedOp::SignalFence, hold_uncommitted); });
+    split.NoteSemaphoreWrite(0x1000, 7, true, false, GpuSplit::Landing::Fenced);
+    split.Defer([] {});
+    split.Publish();
+    while (Access::Consumed(split) != Access::End(split)) {
+        std::this_thread::yield();
+    }
+    play.count_down();
+    split.Drain(VideoCommon::DrainSite::Other);
+    CHECK(static_cast<bool>(uncommitted));
+    // The fence that owns `uncommitted` has not completed.
+    CHECK(split.QueuedSemaphoreWriteAt(0x1000).has_value());
+    uncommitted.Release();
+    CHECK_FALSE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
 }
 
 TEST_CASE("Split seals fenced reports and discards stale completions across starts",

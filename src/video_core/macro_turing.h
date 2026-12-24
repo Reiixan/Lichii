@@ -565,6 +565,39 @@ public:
     /// Instructions a call may run before it fails.
     Word step_limit{1000000};
     using DataRam = std::array<Word, 0xc00>;
+
+    /// Applies an Ampere MME_DMA_REDUCTION (method 0x15a): bits 2:0 select the op
+    /// (ADD/MIN/MAX/INC/DEC/AND/OR/XOR), bits 5:4 select the format (0=unsigned, 1=signed).
+    template <typename Unsigned, typename Signed>
+    static constexpr Unsigned ApplyDmaReduction(Word control, Unsigned current,
+                                                Unsigned operand) noexcept {
+        const Word op = control & 7;
+        const bool is_signed = ((control >> 4) & 3) == 1;
+        switch (op) {
+        case 0: // ADD
+            return current + operand;
+        case 1: // MIN
+            return is_signed ? static_cast<Unsigned>(std::min(static_cast<Signed>(current),
+                                                              static_cast<Signed>(operand)))
+                             : std::min(current, operand);
+        case 2: // MAX
+            return is_signed ? static_cast<Unsigned>(std::max(static_cast<Signed>(current),
+                                                              static_cast<Signed>(operand)))
+                             : std::max(current, operand);
+        case 3: // INC (wrapping at operand)
+            return current >= operand ? Unsigned{0} : current + 1;
+        case 4: // DEC (wrapping at operand)
+            return (current == 0 || current > operand) ? operand : current - 1;
+        case 5: // AND
+            return current & operand;
+        case 6: // OR
+            return current | operand;
+        case 7: // XOR
+            return current ^ operand;
+        default:
+            return current;
+        }
+    }
     DataRam dram{};
     // The data RAM DREAD/DWRITE use: a channel's own copy when the caller sets one. Macro code is
     // shared by the channels of a process, but each channel keeps its own data RAM (title 1's

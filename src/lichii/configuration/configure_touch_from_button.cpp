@@ -17,6 +17,7 @@
 #include "input_common/main.h"
 #include "ui_configure_touch_from_button.h"
 #include "lichii/configuration/configure_touch_from_button.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/configuration/configure_touch_widget.h"
 #include "lichii/spotlight/theme.h"
 
@@ -105,7 +106,28 @@ ConfigureTouchFromButton::ConfigureTouchFromButton(
     binding_list_model->setHorizontalHeaderLabels(
         {tr("Button"), tr("X", "X axis"), tr("Y", "Y axis")});
     ui->binding_list->setModel(binding_list_model);
-    layout()->setSizeConstraint(QLayout::SetFixedSize);
+    const bool phone = Spotlight::IsBigPictureActive() &&
+                       Spotlight::FormFactorForSize(parent->window()->size()) ==
+                           Spotlight::BigPictureFormFactor::Phone;
+    if (Spotlight::IsBigPictureActive()) {
+        ui->mapping->setMinimumWidth(0);
+        ui->mapping->setMaximumWidth(QWIDGETSIZE_MAX);
+        ui->mapping->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        ui->mapping->setAccessibleName(ui->label->text());
+        ui->bottom_screen->setMinimumWidth(0);
+        ui->label_2->setWordWrap(true);
+        if (phone) {
+            auto* actions = new QHBoxLayout;
+            ui->mainLayout->insertLayout(1, actions);
+            actions->addWidget(ui->button_new);
+            actions->addWidget(ui->button_delete);
+            actions->addWidget(ui->button_rename);
+            ui->mainLayout->insertWidget(2, ui->bottom_screen);
+            ui->horizontalLayout_3->setDirection(QBoxLayout::TopToBottom);
+        }
+    } else {
+        layout()->setSizeConstraint(QLayout::SetFixedSize);
+    }
     SetIcon(QStringLiteral("hand-tap"), Spotlight::Color::Info());
     ui->button_delete_bind->setIcon(
         Spotlight::Icon(QStringLiteral("trash"), Spotlight::Color::Destructive(), 15));
@@ -114,7 +136,7 @@ ConfigureTouchFromButton::ConfigureTouchFromButton(
     header->setSectionResizeMode(0, QHeaderView::Stretch);
     for (int column : {1, 2}) {
         header->setSectionResizeMode(column, QHeaderView::Fixed);
-        header->resizeSection(column, 118);
+        header->resizeSection(column, phone ? 60 : 118);
     }
     header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
@@ -514,6 +536,15 @@ void TouchScreenPreview::MoveDot(const int id, const int device_x, const int dev
     iter->second->setProperty(PropX, device_x);
     iter->second->setProperty(PropY, device_y);
     PositionDot(iter->second, device_x, device_y);
+}
+
+void TouchScreenPreview::resizeEvent(QResizeEvent* event) {
+    QFrame::resizeEvent(event);
+    if (Spotlight::IsBigPictureActive()) {
+        for (const auto& [id, dot] : dots) {
+            PositionDot(dot);
+        }
+    }
 }
 
 void TouchScreenPreview::mouseMoveEvent(QMouseEvent* event) {

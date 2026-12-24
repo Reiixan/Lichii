@@ -1400,6 +1400,9 @@ std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& comput
     if (offset % 4 || offset > buffer.size || buffer.size - offset < sizeof(u32) ||
         address < buffer.Address() || !memory.IsFullyMappedRange(address, sizeof(u32)))
         return std::nullopt;
+    if (const auto saved = compute.ReplayConstant<u32>(address)) {
+        return saved;
+    }
     u32 value{};
     memory.ReadBlock(address, &value, sizeof(value));
     return value;
@@ -1418,7 +1421,9 @@ u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     const auto& cbuf{qmd.const_buffer_config[cbuf_index]};
     u32 value{};
     if (cbuf_offset < cbuf.size) {
-        value = gpu_memory->Read<u32>(cbuf.Address() + cbuf_offset);
+        const auto address = cbuf.Address() + cbuf_offset;
+        const auto saved = kepler_compute->ReplayConstant<u32>(address);
+        value = saved ? *saved : gpu_memory->Read<u32>(address);
     }
     cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), value);
     return value;

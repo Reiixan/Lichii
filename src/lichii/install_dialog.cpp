@@ -7,7 +7,6 @@
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -16,10 +15,12 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QVBoxLayout>
+#include "lichii/game_dialog_layout.h"
 #include "lichii/install_dialog.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
 
@@ -48,26 +49,37 @@ protected:
 // rows after the first draw a divider above them.
 class FileRow : public QWidget {
 public:
-    FileRow(QCheckBox* check_, const QString& name, const QString& details, bool divider_)
+    FileRow(QCheckBox* check_, const QString& name, const QString& details, bool divider_,
+            const Spotlight::GameDialogLayout& metrics)
         : check{check_}, divider{divider_} {
-        setMinimumHeight(RowHeight);
+        setMinimumHeight(metrics.Px(82, RowHeight));
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(14, 8, 14, 8);
         layout->setSpacing(12);
-        layout->addWidget(check);
+        if (!metrics.active) {
+            layout->addWidget(check);
+        }
 
         auto* text = new QVBoxLayout;
         text->setSpacing(2);
         auto* title = new QLabel(name);
-        title->setFont(Spotlight::Font(14, 600));
+        title->setFont(Spotlight::Font(metrics.ButtonText(), 600));
         Spotlight::SetTextColor(title, Spotlight::Color::Text());
         title->setMinimumWidth(1);
+        if (metrics.active) {
+            title->setTextFormat(Qt::PlainText);
+            title->setToolTip(name);
+            check->setFocusPolicy(Qt::StrongFocus);
+        }
         auto* subtitle = new QLabel(details);
-        subtitle->setFont(Spotlight::Font(12, 400));
+        subtitle->setFont(Spotlight::Font(metrics.active ? metrics.Text() : 12, 400));
         Spotlight::SetTextColor(subtitle, Spotlight::Color::TextSecondary());
         text->addWidget(title);
         text->addWidget(subtitle);
         layout->addLayout(text, 1);
+        if (metrics.active) {
+            layout->addWidget(check);
+        }
         check->setAccessibleName(name);
     }
 
@@ -96,11 +108,12 @@ InstallDialog::InstallDialog(QWidget* parent, const QStringList& files)
     setWindowTitle(tr("Install to the system"));
     SetSubtitle(tr("Copies games, updates and DLC into Lichii\u2019s system storage (NAND)."));
     SetIcon(u"download-simple", Spotlight::Color::Accent());
-    SetCardWidth(600);
+    const Spotlight::GameDialogLayout metrics(this);
+    metrics.Apply(this, 600);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(metrics.Gap());
 
     auto* panel = new FilePanel;
     auto* panel_layout = new QVBoxLayout(panel);
@@ -120,10 +133,17 @@ InstallDialog::InstallDialog(QWidget* parent, const QStringList& files)
     for (const QString& file : files) {
         AddFile(file);
     }
-    const auto fit_rows = [this, scroll] {
+    const auto fit_rows = [this, scroll, metrics] {
         const int shown = std::min(static_cast<int>(entries.size()), VisibleRows);
-        scroll->setFixedHeight(shown * RowHeight +
-                               (shown < static_cast<int>(entries.size()) ? RowHeight / 2 : 0));
+        const int row_height = metrics.Px(82, RowHeight);
+        const int height =
+            shown * row_height + (shown < static_cast<int>(entries.size()) ? row_height / 2 : 0);
+        if (metrics.active) {
+            scroll->setMaximumHeight(height);
+            scroll->setMinimumHeight(qMin(height, row_height * 2));
+        } else {
+            scroll->setFixedHeight(height);
+        }
     };
     fit_rows();
 
@@ -143,20 +163,33 @@ InstallDialog::InstallDialog(QWidget* parent, const QStringList& files)
         AddMoreFiles();
         fit_rows();
     });
-    layout->addWidget(add, 0, Qt::AlignHCenter);
+    if (!metrics.active) {
+        layout->addWidget(add, 0, Qt::AlignHCenter);
+    }
 
     auto* footer = new QHBoxLayout;
     footer->setContentsMargins(0, 6, 0, 0);
     summary = new QLabel;
-    summary->setFont(Spotlight::Font(13, 400));
+    summary->setFont(Spotlight::Font(metrics.active ? metrics.ButtonText() : 13, 400));
     Spotlight::SetTextColor(summary, Spotlight::Color::TextSecondary());
-    footer->addWidget(summary, 1);
+    if (metrics.active) {
+        notice->setFont(Spotlight::Font(metrics.Text(), 400));
+        layout->addWidget(summary);
+        metrics.StyleButton(add, false);
+        layout->addWidget(add, 0, Qt::AlignLeft);
+        footer->addStretch();
+    } else {
+        footer->addWidget(summary, 1);
+    }
     auto* buttons = new QDialogButtonBox;
     buttons->addButton(QDialogButtonBox::Cancel);
     install = buttons->addButton(tr("Install"), QDialogButtonBox::AcceptRole);
     install->setIcon(Spotlight::Icon(u"download-simple", Spotlight::Color::OnAccent(), 15));
     install->setIconSize({15, 15});
     install->setDefault(true);
+    for (auto* button : buttons->buttons()) {
+        metrics.StyleButton(button, true);
+    }
     connect(buttons, &QDialogButtonBox::accepted, this, &InstallDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &InstallDialog::reject);
     footer->addWidget(buttons);
@@ -174,7 +207,7 @@ void InstallDialog::AddFile(const QString& path) {
     check->setChecked(true);
     connect(check, &QCheckBox::toggled, this, &InstallDialog::UpdateSummary);
     rows->addWidget(new FileRow(check, info.fileName(), QtCommon::ReadableByteSize(info.size()),
-                                !entries.empty()));
+                                !entries.empty(), Spotlight::GameDialogLayout(this)));
     entries.push_back({path, info.size(), check});
 }
 
@@ -186,7 +219,7 @@ void InstallDialog::AddMoreFiles() {
     const QString folder = entries.empty() ? QString::fromStdString(UISettings::values.roms_path)
                                            : QFileInfo(entries.back().path).path();
     for (const QString& file :
-         QFileDialog::getOpenFileNames(this, tr("Install Files"), folder, file_filter)) {
+         QtCommon::FilePicker::GetOpenFileNames(this, tr("Install Files"), folder, file_filter)) {
         const bool listed = std::ranges::any_of(
             entries, [&file](const Entry& entry) { return entry.path == file; });
         if (!listed) {

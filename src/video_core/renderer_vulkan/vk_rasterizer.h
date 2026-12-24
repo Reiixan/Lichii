@@ -292,7 +292,8 @@ private:
     /// EDEN_NX2_RENDER_QUERY_SYNC_E (the back): a report since the last lent sync whose value
     /// GPURender syncs where the back named no buffer for it (a lent report).
     bool query_sync_lent_only{};
-    /// The back: the device addresses of the Z-pass reports it posted since the last sync.
+    /// The back: the device addresses of the Z-pass reports it posted, and of the payload releases
+    /// whose timestamps the query cache defers, since the last sync.
     std::vector<DAddr> samples_slots;
     /// 1-slot page cache for ZPassPixelCount64 reports on GPUBack.
     GPUVAddr last_zpass_gpu_page{~GPUVAddr{0}};
@@ -338,6 +339,20 @@ private:
     void FlushWork(bool ends_pass = false);
 
     void TraceRenderState(bool is_indexed, const char* outcome, const Framebuffer* framebuffer);
+
+    struct ComputeStorageWrite {
+        VkBuffer buffer{};
+        VkDeviceSize buffer_offset{};
+        DAddr device_addr{};
+        GPUVAddr gpu_addr{};
+        u32 size{};
+        bool exact_size{};
+    };
+    using ComputeStorageWrites = boost::container::small_vector<ComputeStorageWrite, 4>;
+
+    void CollectComputeStorageWrites(ComputeStorageWrites& writes) const;
+    bool PrepareComputeStorageWrites(const ComputeStorageWrites& writes);
+    void SyncComputeStorageWrites(const ComputeStorageWrites& writes);
 
     /// Records the copies of the command list pages the work just recorded wrote and submits, so
     /// the GPU makes them now (BufferCache::Nx2CopyListPages).

@@ -22,7 +22,7 @@ add_library(lichii-android SHARED
 set_property(TARGET lichii-android PROPERTY IMPORTED_LOCATION ${FFmpeg_LIBRARY_DIR})
 
 target_link_libraries(lichii-android PRIVATE audio_core common core input_common frontend_common video_core)
-target_link_libraries(lichii-android PRIVATE android camera2ndk EGL glad jnigraphics log GLESv2)
+target_link_libraries(lichii-android PRIVATE android camera2ndk jnigraphics log)
 if (ARCHITECTURE_arm64)
     target_link_libraries(lichii-android PRIVATE adrenotools)
 endif()
@@ -31,7 +31,5 @@ target_link_libraries(lichii-android PRIVATE ${FFmpeg_LIBRARIES} OpenSSL::SSL cp
 if (ENABLE_UPDATE_CHECKER)
     target_compile_definitions(lichii-android PUBLIC ENABLE_UPDATE_CHECKER)
 endif()
-
-set(CPACK_PACKAGE_EXECUTABLES ${CPACK_PACKAGE_EXECUTABLES} lichii-android)
 
 target_link_options(lichii-android PRIVATE "-Wl,-Bsymbolic")

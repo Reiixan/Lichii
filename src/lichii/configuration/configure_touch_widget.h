@@ -31,6 +31,7 @@ signals:
     void DotMoved(int dot_id, const QPoint& pos);
 
 protected:
+    void resizeEvent(QResizeEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void leaveEvent(QEvent*) override;
     void mousePressEvent(QMouseEvent*) override;

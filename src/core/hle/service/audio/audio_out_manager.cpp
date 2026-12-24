@@ -83,8 +83,8 @@ Result IAudioOutManager::OpenAudioOutAuto(
     LOG_DEBUG(Service_Audio, "Opening new AudioOut, sessionid={}, free sessions={}", new_session_id,
               impl->num_free_sessions);
 
-    auto audio_out = std::make_shared<IAudioOut>(system, *impl, new_session_id, device_name,
-                                                 parameter, process_handle.Get(), aruid.pid);
+    auto audio_out = std::make_shared<IAudioOut>(system, *impl, new_session_id,
+                                                 process_handle.Get());
     R_TRY(audio_out->GetImpl()->GetSystem().Initialize(device_name, parameter, process_handle.Get(),
                                                        aruid.pid));
 

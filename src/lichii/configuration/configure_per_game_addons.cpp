@@ -221,7 +221,7 @@ void ConfigurePerGameAddons::InstallModPath(const QString& path, const QString& 
     if (mods.size() > 1) {
         ModSelectDialog* dialog = new ModSelectDialog(mods, this);
         connect(dialog, &ModSelectDialog::modsSelected, this, &ConfigurePerGameAddons::InstallMods);
-        dialog->show();
+        dialog->ShowWithControllerFocus();
     } else if (!mods.empty()) {
         InstallMods(mods);
     }

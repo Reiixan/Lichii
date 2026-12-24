@@ -115,6 +115,10 @@ public:
     [[nodiscard]] bool HasStorageImages() const noexcept {
         return !info.image_descriptors.empty();
     }
+    [[nodiscard]] bool HasWrittenStorageBuffers() const noexcept {
+        return std::ranges::any_of(info.storage_buffers_descriptors,
+                                   [](const auto& desc) { return desc.is_written; });
+    }
     struct HandleCbufRange {
         u32 cbuf_index;
         u32 offset;

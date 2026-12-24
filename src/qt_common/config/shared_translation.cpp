@@ -679,17 +679,10 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(VramUsageMode, Conservative, tr("Conservative")),
                               PAIR(VramUsageMode, Aggressive, tr("Aggressive")),
                           }});
-    translations->insert(
-        {Settings::EnumMetadata<Settings::RendererBackend>::Index(),
-         {PAIR(RendererBackend, Vulkan, tr("Vulkan")),
-#ifdef HAS_OPENGL
-          PAIR(RendererBackend, OpenGL_GLSL, tr("OpenGL GLSL (Switch 1 only)")),
-          PAIR(RendererBackend, OpenGL_GLASM,
-               tr("OpenGL GLASM (Switch 1 only, assembly shaders, NVIDIA only)")),
-          PAIR(RendererBackend, OpenGL_SPIRV,
-               tr("OpenGL SPIR-V (Switch 1 only, experimental, AMD/Mesa only)")),
-#endif
-         }});
+    translations->insert({Settings::EnumMetadata<Settings::RendererBackend>::Index(),
+                          {
+                              PAIR(RendererBackend, Vulkan, tr("Vulkan")),
+                          }});
     translations->insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {
                               PAIR(GpuAccuracy, Low, tr("Fast")),

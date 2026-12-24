@@ -20,6 +20,7 @@ add_executable(iidb_artwork_tests
     ../../lichii/game/iidb_client.cpp
     ../../lichii/spotlight/dialog.cpp
     ../../lichii/spotlight/notice.cpp
+    ../../lichii/spotlight/big_picture.cpp
     ../../lichii/spotlight/theme.cpp
     ../../lichii/spotlight/widgets.cpp
     ../../../dist/qt_themes/lichii/spotlight.qrc

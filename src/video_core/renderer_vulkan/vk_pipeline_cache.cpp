@@ -93,6 +93,7 @@
 #include "video_core/shader_notify.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "video_core/surface.h"
+#include "video_core/vulkan_common/push_descriptor_policy.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -2779,24 +2780,28 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
 }
 
 namespace {
-/// The precache marker's variant: the build's SPIR-V emission stamp and the settings that change
-/// what the driver gets for a precache build. Resolution scaling bakes the scale into the
-/// rescaling code of the shaders; the loop safety checks and the bloom fix change the SPIR-V; the
-/// debug setting adds a create flag. `persisted`: whether the builds outlive the run, so neither
-/// the marker nor the progress of a run whose builds were dropped is taken by one that keeps them.
-u64 WarmVariant(bool persisted) {
+/// The precache marker's variant: the build's SPIR-V emission stamp, the settings that change
+/// what the driver gets for a precache build, and the effective descriptor-layout extensions
+/// (`VK_KHR_push_descriptor` and `VK_EXT_descriptor_buffer`) that choose compute pipeline layouts.
+/// Resolution scaling bakes the scale into the rescaling code of the shaders; the loop safety
+/// checks and the bloom fix change the SPIR-V; the debug setting adds a create flag. `persisted`:
+/// whether the builds outlive the run, so neither the marker nor the progress of a run whose
+/// builds were dropped is taken by one that keeps them.
+u64 WarmVariant(bool persisted, const Device& device) {
     const auto& resolution = Settings::values.resolution_info;
-    const std::array<u64, 8> inputs{
-        VideoCommon::ShaderWarm::EmissionStamp(),
-        resolution.active ? 1ULL : 0ULL,
-        resolution.up_scale,
-        resolution.down_shift,
-        Settings::values.disable_shader_loop_safety_checks.GetValue() ? 1ULL : 0ULL,
-        Settings::values.fix_bloom_effects.GetValue() ? 1ULL : 0ULL,
-        Settings::values.renderer_debug.GetValue() ? 1ULL : 0ULL,
-        persisted ? 1ULL : 0ULL,
-    };
-    return Common::CityHash64(reinterpret_cast<const char*>(inputs.data()), sizeof(inputs));
+    return ComputePrecacheWarmVariant({
+        .emission_stamp = VideoCommon::ShaderWarm::EmissionStamp(),
+        .resolution_active = resolution.active,
+        .resolution_up_scale = resolution.up_scale,
+        .resolution_down_shift = resolution.down_shift,
+        .disable_shader_loop_safety_checks =
+            Settings::values.disable_shader_loop_safety_checks.GetValue(),
+        .fix_bloom_effects = Settings::values.fix_bloom_effects.GetValue(),
+        .renderer_debug = Settings::values.renderer_debug.GetValue(),
+        .persisted = persisted,
+        .push_descriptor_supported = device.IsKhrPushDescriptorSupported(),
+        .descriptor_buffer_supported = device.IsExtDescriptorBufferSupported(),
+    });
 }
 } // Anonymous namespace
 
@@ -2818,7 +2823,7 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     const auto stamp = [&](u64 entries) {
         return ShaderWarm::CurrentWarmStamp(warm_file, entries, device.GetDriverVersion(),
                                             device.GetDeviceID(), CACHE_VERSION,
-                                            WarmVariant(persisted));
+                                            WarmVariant(persisted, device));
     };
     // Compute programs of the precache file, unless a matching marker says they were built.
     size_t file_entries = 0;

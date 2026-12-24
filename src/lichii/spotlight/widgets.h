@@ -3,12 +3,16 @@
 
 #pragma once
 
+#include <optional>
+
 #include <QAbstractButton>
 #include <QColor>
 #include <QKeySequence>
 #include <QStringList>
 #include <QVariantAnimation>
 #include <QWidget>
+
+#include "lichii/spotlight/big_picture.h"
 
 // Controls shared by the Spotlight screens. Each paints itself from Spotlight's tokens.
 namespace Spotlight {
@@ -53,6 +57,7 @@ class CircleButton : public QAbstractButton {
 public:
     explicit CircleButton(QString icon, int diameter = 38, QWidget* parent = nullptr);
     void SetIcon(QString icon);
+    void SetDiameter(int next_diameter);
     /// Draws the icon in `tint` on a fill tinted with it, such as Color::Destructive() for clear.
     void SetTint(const QColor& tint);
     QSize sizeHint() const override;
@@ -78,6 +83,11 @@ public:
                         int height = 36, QWidget* parent = nullptr);
     void SetKind(Kind kind);
     void SetIcon(QString icon);
+    void SetButtonHeight(int height, int picture_font_px = 0);
+    void SetExternalFocusRing(bool external) {
+        external_focus_ring = external;
+    }
+    void SetTrailingGlyph(std::optional<ControllerGlyph> glyph);
     void SetForegroundColor(const QColor& color);
     QSize sizeHint() const override;
 
@@ -90,6 +100,8 @@ private:
     QString icon_name;
     Kind kind;
     QColor foreground;
+    std::optional<ControllerGlyph> trailing_glyph;
+    bool external_focus_ring = false;
     int height;
     HoverFade hover{this};
 };
@@ -103,11 +115,13 @@ public:
     explicit SegmentedControl(QStringList options, Kind kind = Kind::Accent, int height = 40,
                               QWidget* parent = nullptr);
     int CurrentIndex() const { return current; }
+    bool CanStep(int delta) const;
     /// -1 selects no option.
     void SetCurrentIndex(int index);
     /// Selects no option, for a state none of the options describes.
     void ClearSelection();
     void SetOptions(QStringList options);
+    void SetControlHeight(int next_height);
     /// Greys out an option that the current game or hardware does not support.
     void SetOptionEnabled(int index, bool enabled);
     QSize sizeHint() const override;
@@ -155,8 +169,10 @@ private:
 class KeyCap : public QWidget {
     Q_OBJECT
 public:
-    explicit KeyCap(QString text, QWidget* parent = nullptr);
+    explicit KeyCap(QString text, QWidget* parent = nullptr,
+                    std::optional<ControllerGlyph> glyph = {});
     void SetText(QString text);
+    void SetScale(int font_px, int height_px, int pad_x = 8);
     QSize sizeHint() const override;
 
 protected:
@@ -164,6 +180,9 @@ protected:
 
 private:
     QString text;
+    std::optional<ControllerGlyph> glyph;
+    int cap_height = 24;
+    int pad_x = 8;
 };
 
 } // namespace Spotlight

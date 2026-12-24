@@ -3,6 +3,9 @@
 
 add_executable(qt_settings_tests
     settings.cpp
+    ../../lichii/bug_report_dialog.cpp
+    ../../lichii/bug_report_privacy.qrc
+    ../../lichii/bug_report_privacy_dialog.cpp
     ../../lichii/configuration/configuration_shared.cpp
     ../../lichii/configuration/shared_widget.cpp
     ../../lichii/game/search_field.cpp
@@ -13,14 +16,16 @@ add_executable(qt_settings_tests
     ../../lichii/spotlight/quick_settings.cpp
     ../../lichii/spotlight/settings_page.cpp
     ../../lichii/spotlight/style.cpp
+    ../../lichii/spotlight/big_picture.cpp
     ../../lichii/spotlight/theme.cpp
     ../../lichii/spotlight/top_bar.cpp
     ../../lichii/spotlight/widgets.cpp
+    ../../lichii/util/controller_navigation.cpp
     ../../../dist/qt_themes/lichii/spotlight.qrc
 )
 target_include_directories(qt_settings_tests PRIVATE ../..)
 target_link_libraries(qt_settings_tests PRIVATE
-    common core qt_common frontend_common input_common video_core Qt6::Widgets Qt6::Test ${PLATFORM_LIBRARIES}
+    common core qt_common frontend_common input_common video_core Qt6::Widgets Qt6::Test SDL3::SDL3 ${PLATFORM_LIBRARIES}
 )
 if(WIN32)
     target_link_libraries(qt_settings_tests PRIVATE dwmapi)

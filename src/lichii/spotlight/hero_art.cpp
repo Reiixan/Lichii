@@ -230,8 +230,8 @@ void HeroArt::LookUpAgain(u64 program_id, const QString& title) {
         requested.insert(program_id);
         return;
     }
-    emit Ready(program_id);
     Request(program_id, title);
+    emit Ready(program_id);
 }
 
 void HeroArt::StartNext() {
@@ -348,8 +348,8 @@ void HeroArt::Finish(const Lookup& lookup, const QImage& image, const QStringLis
     pending.remove(id);
     if (redo.remove(id)) {
         RemoveArt(id, {"jpg", "none"});
-        emit Ready(id);
         Request(id, lookup.title);
+        emit Ready(id);
         StartNext();
         return;
     }

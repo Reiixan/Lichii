@@ -15,12 +15,15 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QStandardItemModel>
 #include <QTextStream>
 #include <QtTest/QtTest>
 
 #include "lichii/multiplayer/lobby_room_view.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/style.h"
 #include "lichii/spotlight/theme.h"
@@ -118,6 +121,50 @@ private slots:
     void initTestCase() {
         Spotlight::LoadFonts();
         Spotlight::InstallMenuStyle(*qApp);
+    }
+
+    void BigPictureFullscreenHints() {
+        using Spotlight::FullscreenHint;
+        const auto restore = qScopeGuard(
+            [active = Spotlight::IsBigPictureActive()] { Spotlight::SetBigPictureActive(active); });
+        QWidget game;
+        game.resize(1280, 720);
+        game.show();
+        Spotlight::SetBigPictureActive(false);
+        FullscreenHint shaders(FullscreenHint::Kind::Shaders, &game);
+        FullscreenHint controls(FullscreenHint::Kind::Controls, &game);
+        shaders.ShowShaders(&game, 190);
+        QCOMPARE(shaders.windowType(), Qt::Tool);
+        shaders.hide();
+
+        Spotlight::SetBigPictureActive(true);
+        shaders.ShowShaders(&game, 190);
+        QVERIFY(shaders.isVisible());
+        QCOMPARE(shaders.windowType(), Qt::ToolTip);
+        QVERIFY(!QApplication::activePopupWidget());
+        QVERIFY(shaders.windowFlags().testFlag(Qt::WindowTransparentForInput));
+        QVERIFY(shaders.windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus));
+        const auto corner = game.mapToGlobal(game.rect().topRight());
+        QVERIFY(shaders.geometry().right() < corner.x());
+        QVERIFY(shaders.geometry().right() > corner.x() - 40);
+        QVERIFY(shaders.geometry().top() > corner.y());
+        QVERIFY(shaders.geometry().top() < corner.y() + 40);
+        shaders.SetShaderCount(1);
+        QVERIFY(shaders.isVisible());
+        shaders.SetShaderCount(0);
+        QVERIFY(!shaders.isVisible());
+
+        controls.ShowControls(&game, {}, QStringLiteral("Guide"), {});
+        QCOMPARE(controls.windowType(), Qt::ToolTip);
+        QVERIFY(!QApplication::activePopupWidget());
+        QTest::mouseClick(&controls, Qt::LeftButton, Qt::NoModifier,
+                          controls.DismissRect().center());
+        QVERIFY(!controls.isVisible());
+
+        Spotlight::SetBigPictureActive(false);
+        shaders.ShowShaders(&game, 103);
+        QCOMPARE(shaders.windowType(), Qt::Tool);
+        QVERIFY(shaders.isVisible());
     }
 
     void ResolvedRoundedBorderTokensAreOpaque() {

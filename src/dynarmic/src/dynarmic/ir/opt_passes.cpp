@@ -548,6 +548,18 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
             }
+        } else if (is_valid && !info.register_value.IsEmpty()
+            && tracking_type == TrackingType::D
+            && info.tracking_type == TrackingType::Q) {
+            // GetD is the low half of the register, zero-extended. LDR and LDP of a D register
+            // have already cleared the upper half.
+            if (info.register_value.GetInstRecursive()->GetOpcode() == IR::Opcode::ZeroExtendLongToQuad) {
+                get_inst->ReplaceUsesWith(info.register_value);
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
+            }
         } else {
             info.register_value = IR::Value(&*get_inst);
             info.tracking_type = tracking_type;
